@@ -172,7 +172,7 @@ struct Shared {
   std::atomic<char> state[1]; // one for each file and unit
 };
 
-// Which file emits each function that several files share. The key is a hash of the linker's name.
+// Which file emits each function that several files share. The key is a hash of the linker name.
 struct Claims {
   std::atomic<uint64_t> *keys = nullptr;
   // The file + 1, or 0 for none. With `common` if a compiler had the function to emit, so that others may too.
@@ -233,7 +233,7 @@ struct Layer {
 
 constexpr int restart = 100; // reply: this server does not fit the command
 
-// Clang's side of patches/0003.
+// The Clang side of patches/0003.
 namespace clang {
 extern bool (*EmittedElsewhere)(llvm::StringRef MangledName);
 extern void (*InstantiateNow)(FunctionDecl *FD);
@@ -319,7 +319,7 @@ static struct {
   bool in_bodies = false;
   bool parse_bodies = false; // this layer parses the function bodies that the ones below have only stored
   int bad_item = -1;
-  Paths headers, new_headers; // read so far; read by this layer
+  Paths headers, new_headers; // read so far, and read by this layer
   string edges;               // who includes whom, for the server
   llvm::DenseSet<const IdentifierInfo *> names;
 
@@ -344,7 +344,7 @@ static struct {
     part::Range range;
   };
   vector<Function> functions;
-  llvm::StringMap<bool> names; // the linker's names of these functions
+  llvm::StringMap<bool> names; // linker names of these functions
   llvm::StringMap<string> twins; // constructors and destructors that are the same as another one
   part::Object old;
   bool other_errors = false; // errors outside of these functions
@@ -428,7 +428,7 @@ static bool wait_ok(pid_t p, rusage *use = nullptr) {
 
 // ---------------------------------------------------------------------------------------------
 // Profile: CWK_PROFILE=all or CWK_PROFILE=user, with -once. Every few milliseconds of CPU time, a
-// layer or compiler notes its call chain. The difference between the two runs is the kernel's work.
+// layer or compiler notes its call chain. The difference between the two runs is the work of the kernel.
 // The result goes to objdir/samples: words of 64 bits, each sample being its length, 1 for a
 // compiler, and the chain from the inside out. The first word is the address of run_clang, to find where
 // the program was loaded.
@@ -544,7 +544,7 @@ struct UsedHeaders : RecursiveASTVisitor<UsedHeaders> {
   }
 };
 
-// Clang's own steps at the end of a file. Done once for the shared headers.
+// The steps that Clang takes at the end of a file. Done once for the shared headers.
 static void finish_templates(Sema &S) {
   do {
     S.DefineUsedVTables();
@@ -590,7 +590,7 @@ static bool emit(llvm::Module &M, const string &path) {
   std::unique_ptr<TargetMachine> TM(T->createTargetMachine(M.getTargetTriple(), g.ci->getTargetOpts().CPU,
                                                            join(g.ci->getTargetOpts().Features, ","), llvm::TargetOptions(),
                                                            Reloc::PIC_, std::nullopt, CodeGenOptLevel::None));
-  if (!g.windows) { // TPDE needs these passes first; emitBackendOutput runs its own
+  if (!g.windows) { // TPDE needs these passes first, and emitBackendOutput runs its own
     LoopAnalysisManager LAM;
     FunctionAnalysisManager FAM;
     CGSCCAnalysisManager CGAM;
@@ -608,7 +608,7 @@ static bool emit(llvm::Module &M, const string &path) {
   const bool debug = g.ci->getCodeGenOpts().getDebugInfo() != llvm::codegenoptions::NoDebugInfo; // TPDE writes none
   if (auto C = tpde_llvm::LLVMCompiler::create(M.getTargetTriple()); !comparable && !debug && !g.windows && C && C->compile_to_elf(M, buf))
     return write_file(path, reinterpret_cast<char *>(buf.data()), buf.size());
-  // Clang's own way, so that every code generation option is the one Clang would use.
+  // The way of Clang itself, so that every code generation option is the one Clang would use.
   auto OS = std::make_unique<raw_fd_ostream>(path, *new std::error_code);
   if (OS->has_error()) return false;
   emitBackendOutput(*g.ci, g.ci->getCodeGenOpts(), g.ci->getTarget().getDataLayoutString(), &M, Backend_EmitObj,
@@ -947,7 +947,7 @@ struct StepHandler : PragmaHandler {
   }
 };
 
-// The linker's names of a function.
+// The linker names of a function.
 static void add_names(CodeGenerator &G, FunctionDecl *F, llvm::StringMap<bool> &names) {
   auto add = [&](GlobalDecl D) { names[G.GetMangledName(D)] = false; };
   if (auto *C = dyn_cast<CXXConstructorDecl>(F)) {
@@ -1154,7 +1154,7 @@ struct Action : EmitLLVMOnlyAction {
   }
 };
 
-// Moves the code and constants of this program from its file to large pages in memory. Clang's code is large
+// Moves the code and constants of this program from its file to large pages in memory. The code of Clang is large
 // and runs all over the place, so with small pages the processor often waits for addresses. Also, a
 // forked process has to look up every small page of a file again, one page fault each.
 static void use_large_pages_for_code() {
@@ -1192,7 +1192,7 @@ static void use_large_pages_for_code() {
 [[noreturn]] static void run_clang() {
   use_large_pages_for_code();
   profile::start();
-  // Layers keep Clang's large hash tables half as full as usual. A table that grows rewrites every node
+  // Layers keep the large hash tables of Clang half as full as usual. A table that grows rewrites every node
   // in it, and in a compiler each rewritten page is a page to copy, so compilers should find room.
   llvm::FoldingSetSparse = true;
   // Clang leaves out an exception guard if it has already generated the called function and saw that it does
@@ -2524,7 +2524,7 @@ static void cancel_confirming() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The command and the server's socket
+// The command and the server socket
 
 static sockaddr_un address() {
   sockaddr_un a{};

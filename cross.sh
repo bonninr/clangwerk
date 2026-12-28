@@ -1,14 +1,14 @@
 #!/bin/bash
-# Builds cwk for arm64 Linux on an x86-64 machine that has run build.sh (without --pgo), and needs the arm64 cross
-# compiler of GCC 13 or newer, its sysroot, and qemu-aarch64-static, which runs what the build itself has to run.
+# Builds cwk for arm64 Linux on x86-64 Linux
 #
-#   ./cross.sh [--host-work DIR] [--work DIR] [--prefix DIR] [--at DIR] [-j N]
+# Usage: ./cross.sh [--host-work DIR] [--work DIR] [--prefix DIR] [--at DIR] [-j N]
 #
-# --host-work  the work directory of build.sh. Default: ./work
-# --work       builds, 3 GB. Default: ./work-arm64
-# --prefix     gets bin/cwk and lib/cwk, to copy to the arm64 machine. Default: ./work-arm64/out
-# --at         where the content of --prefix will be on that machine. Default: /usr/local
-# The arm64 machine needs mold, in PATH or as lib/cwk/bin/ld.mold, and the headers and libraries of GCC.
+# --host-work  Build folder of an earlier build.sh without --pgo (./work)
+# --work       Build folder, 3 GB (./work-arm64)
+# --prefix     Output folder, to copy to the arm64 machine (./work-arm64/out)
+# --at         Place of that folder on the arm64 machine (/usr/local)
+#
+# Needs the arm64 cross compiler of GCC 13 or newer and qemu-aarch64-static
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); from=$here/work work=$here/work-arm64 prefix= at=/usr/local jobs=$(nproc)
 while [ $# -gt 0 ]; do

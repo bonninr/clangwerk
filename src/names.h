@@ -61,7 +61,7 @@ public:
       if (words[t.id]) library.insert(t.id);
   }
 
-  // The names in the linker's name for a function or variable. It writes each one after its length.
+  // The names in the linker name of a function or variable. It writes each one after its length.
   void names_in(llvm::StringRef symbol, vector<Id> &out) const {
     for (size_t i = 0; i < symbol.size(); ++i) {
       if (!isdigit(symbol[i]) || (i && isdigit(symbol[i - 1]))) continue;

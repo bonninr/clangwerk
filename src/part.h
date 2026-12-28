@@ -124,7 +124,7 @@ inline unsigned old_offset(const vector<Hunk> &hunks, unsigned at) {
   return at;
 }
 
-// Reads on from the end of a function's parameters to the end of its body. The text ends with a zero.
+// Reads on from the end of the parameters of a function to the end of its body. The text ends with a zero.
 inline std::optional<Range> definition(llvm::StringRef text, unsigned from, const clang::LangOptions &options) {
   using namespace clang;
   Lexer lexer(SourceLocation(), options, text.data(), text.data() + from, text.data() + text.size());
@@ -298,7 +298,7 @@ public:
 };
 
 // Changes the module with the new code of the changed functions so that it goes with the old object, and that object
-// so that it goes with the module. `changed` has the linker's names of the functions, `id` tells files apart.
+// so that it goes with the module. `changed` has the linker names of the functions, `id` tells files apart.
 struct Fit {
   llvm::Module &M;
   Object &old;
@@ -448,7 +448,7 @@ struct Share {
   llvm::Module &M;
   const bool first;
   const string id;                         // tells files apart
-  const llvm::StringMap<bool> &own;        // the linker's names of the functions of this share
+  const llvm::StringMap<bool> &own;        // the linker names of the functions of this share
   const llvm::StringMap<string> &twins;    // see Fit
   const llvm::StringMap<bool> &hidden;     // names from this file that only it sees
   const llvm::StringMap<bool> &computed;   // variables that start-up code sets

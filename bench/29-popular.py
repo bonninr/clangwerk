@@ -2,7 +2,7 @@
 # Usage: 29-popular.py fetch|test DIR NAMES.txt [OUT.json]
 # NAMES.txt has one GitHub owner/name per line. It was written before the first run, and every result counts
 # A project is skipped if it does not configure with CMake, or if Clang fails on 5 % of the files of its largest target
-# Environment: CLANG, FTLC, CWK, JOBS
+# Environment: CLANG, FTLC, CWK, JOBS, FTLC_FLAGS (paths of installed libraries)
 import collections, concurrent.futures, json, os, re, shlex, shutil, subprocess, sys, time
 
 stage, base, names = sys.argv[1], os.path.abspath(sys.argv[2]), open(sys.argv[3]).read().split()
@@ -73,7 +73,7 @@ def test(name):
     if len(refused) > len(files) * .05: return {'skipped': f'Clang compiles {len(files) - len(refused)} of {len(files)} files', 'why': next(iter(refused.values()))}
     files = [f for f in files if f not in refused]
     o = d + '/o'; shutil.rmtree(o, ignore_errors=True); os.mkdir(o)
-    ftlc = each(lambda k: [FTLC, '-j', '1', '-c', '-O0', '-w', *flags, '-o', f'{o}/{k}.f.o'], files, b)
+    ftlc = each(lambda k: [FTLC, '-j', '1', '-c', '-O0', '-w', *flags, *shlex.split(os.environ.get('FTLC_FLAGS', '')), '-o', f'{o}/{k}.f.o'], files, b)
     # Files of one target may not form a program, so the objects count and not the link.
     _, text = run([CWK, '-once', '-objdir', o + '/cwk', '-o', o + '/app', '--', *flags, '-O0', '-w', *files], 300, cwd=b, env={**os.environ, 'CWK_CACHE': ''})
     missing = [f for k, f in enumerate(files) if not os.path.exists(f'{o}/cwk/{k}.o')]
