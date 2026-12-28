@@ -1,0 +1,93 @@
+name: Build
+
+on:
+  push:
+    branches: [main, ci]
+    paths: [build.sh, 'src/**', 'patches/**', 'bench/**', '.github/workflows/build.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: # a Clang build without a cache takes hours, so a new push waits for it
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CWK: /opt/cwk/bin/cwk
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86-64, runner: ubuntu-24.04 }
+          - { name: arm64, runner: ubuntu-24.04-arm }
+    name: Ubuntu 24.04, ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 355
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_MAXSIZE: 1500M
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@v7
+      - name: Packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq git cmake ninja-build mold python3 g++ ccache
+          sudo install -d -o "$USER" /opt/cwk
+          lscpu | head -20; free -h; df -h /
+      - name: Restore the compiler cache
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-ubuntu-24.04-${{ matrix.name }}-${{ hashFiles('build.sh', 'patches/**') }}
+          restore-keys: ccache-ubuntu-24.04-${{ matrix.name }}-
+      - name: Build
+        id: build
+        timeout-minutes: 320
+        run: ./build.sh --prefix /opt/cwk
+      - name: Cache statistics
+        if: always()
+        run: ccache -s
+      - name: Save the compiler cache
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with: # an unfinished build gets a name of its own, and the next run starts from it
+          path: ~/.cache/ccache
+          key: ${{ steps.cache.outputs.cache-primary-key }}${{ steps.build.outcome != 'success' && format('-part-{0}-{1}', github.run_id, github.run_attempt) || '' }}
+      - name: Logs of a failed build
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-${{ matrix.name }}
+          path: work/*.log
+          retention-days: 7
+      - name: Pack
+        run: tar -C / --zstd -cf cwk-${{ matrix.name }}.tar.zst opt/cwk && ls -l cwk-*.tar.zst
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cwk-${{ matrix.name }}
+          path: cwk-${{ matrix.name }}.tar.zst
+          compression-level: 0
+          retention-days: 14
+      # Every test runs, also after one that failed
+      - name: Order of initializers
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash bench/36-initialization-order.sh
+      - name: Late bodies in headers
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash bench/33-late-bodies.sh
+      - name: C programs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash bench/31-c.sh
+      - name: Function edits
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: CWK_CASES=$RUNNER_TEMP/cases python3 bench/26-part-cases.py $CWK
+      - name: SQLite
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash bench/32-sqlite.sh $RUNNER_TEMP/sqlite
