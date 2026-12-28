@@ -104,8 +104,8 @@ The objects of two builds are compared function by function, taking the copy tha
 - Both rows were repeated with patch 0004, with the same result: 0 different.
 - 42 random edits of function bodies in all files (`bench/25-parts.py`), 41 of them compiled function by function: the program gave the right answer after each one. After the confirmation, no function differs from a build from nothing.
 - 55 edits of a file with static variables, lambdas, exceptions, threads and virtual functions (`bench/26-part-cases.py`): the same output as a whole compile each time.
-- A file also initialises its own copy of `static` variables from shared headers that it does not include. This start-up
-  code is the one known difference to plain Clang, and it is left out of the second row.
+- The second row leaves out the start-up code of header variables. The version measured here also put it into files that do
+  not include the header. The current version runs the same start-up code as Clang (`bench/45-header-variables.sh`).
 
 ## Popular projects
 
