@@ -37,7 +37,7 @@ jobs:
       - name: Tools
         run: |
           dnf install -yq epel-release && dnf install -yq ccache git zstd xz python3.12 gcc-toolset-13-gcc-c++
-          dnf install -yq ninja-build || pipx install ninja
+          pipx install ninja # LLVM needs a newer one than the system has
           export PATH=/opt/rh/gcc-toolset-13/root/usr/bin:$PATH; echo /opt/rh/gcc-toolset-13/root/usr/bin >> "$GITHUB_PATH" # the newest one that Clang 23 looks for
           dnf install -yq mold # the one in the package needs a newer system on arm64
           c++ --version | sed -n 1p; cmake --version | sed -n 1p; ninja --version; mold --version; python3 --version; ldd --version | sed -n 1p; nproc; free -g; df -h .
