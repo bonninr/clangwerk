@@ -46,19 +46,17 @@
 
 #include <fcntl.h>
 #include <poll.h>
-#include <semaphore.h>
 #include <signal.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
-#include <ucontext.h>
 #include <execinfo.h>
 #include <unistd.h>
+
+#include "system.h"
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
@@ -91,8 +89,10 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Host.h"
+#ifndef __APPLE__
 #include "spdlog/spdlog.h"
 #include "tpde-llvm/LLVMCompiler.hpp"
+#endif
 
 namespace llvm {
 extern bool FoldingSetSparse; // patches/0002
@@ -103,6 +103,7 @@ extern bool FoldingSetSparse; // patches/0002
 #include "memory.h"
 #endif
 #include "coff.h"
+#include "macho.h"
 #include "names.h"
 #include "part.h"
 
@@ -254,6 +255,7 @@ static struct {
   vector<string> c_part;         // the command for the C files of a C++ program: a server of their own compiles them
   uint64_t key = 0;
   bool windows = false;          // the program is for Windows, with COFF objects
+  bool elf = true;               // the program has ELF objects, which TPDE, mold and part.h need
 
   // All processes
   vector<File> files;
@@ -412,7 +414,7 @@ static pid_t run(const vector<string> &cmd, const string &messages = "") {
   fflush(nullptr);
   pid_t p = fork();
   if (p == 0) {
-    unsetenv("GLIBC_TUNABLES");
+    unsetenv("GLIBC_TUNABLES"), before_exec();
     if (int fd = messages.empty() ? -1 : open(messages.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644); fd >= 0) dup2(fd, 1), dup2(fd, 2);
     execvp(argv[0], argv.data());
     perror(argv[0]);
@@ -590,7 +592,7 @@ static bool emit(llvm::Module &M, const string &path) {
   std::unique_ptr<TargetMachine> TM(T->createTargetMachine(M.getTargetTriple(), g.ci->getTargetOpts().CPU,
                                                            join(g.ci->getTargetOpts().Features, ","), llvm::TargetOptions(),
                                                            Reloc::PIC_, std::nullopt, CodeGenOptLevel::None));
-  if (!g.windows) { // TPDE needs these passes first, and emitBackendOutput runs its own
+  if (g.elf) { // TPDE needs these passes first, and emitBackendOutput runs its own
     LoopAnalysisManager LAM;
     FunctionAnalysisManager FAM;
     CGSCCAnalysisManager CGAM;
@@ -606,7 +608,7 @@ static bool emit(llvm::Module &M, const string &path) {
   vector<uint8_t> buf;
   static const bool comparable = getenv("CWK_COMPARABLE"); // the same back end for all, to compare builds
   const bool debug = g.ci->getCodeGenOpts().getDebugInfo() != llvm::codegenoptions::NoDebugInfo; // TPDE writes none
-  if (auto C = tpde_llvm::LLVMCompiler::create(M.getTargetTriple()); !comparable && !debug && !g.windows && C && C->compile_to_elf(M, buf))
+  if (auto C = tpde_llvm::LLVMCompiler::create(M.getTargetTriple()); !comparable && !debug && g.elf && C && C->compile_to_elf(M, buf))
     return write_file(path, reinterpret_cast<char *>(buf.data()), buf.size());
   // The way of Clang itself, so that every code generation option is the one Clang would use.
   auto OS = std::make_unique<raw_fd_ostream>(path, *new std::error_code);
@@ -707,6 +709,7 @@ static bool receive(int fd, void *data, size_t n) {
 // A layer that writes to memory it shares with the one before breaks large pages into small ones, and a
 // fork copies an entry for each small page. Puts the memory back on large pages.
 static void collapse_memory() {
+#ifdef __linux__
   if (std::exchange(g.collapsed, true)) return;
   constexpr uintptr_t large = 2 << 20;
 #ifndef MADV_COLLAPSE
@@ -726,6 +729,7 @@ static void collapse_memory() {
   for (auto [begin, end] : parts)
     for (uintptr_t p = begin; p < end; p += large) size += !madvise(reinterpret_cast<void *>(p), large, MADV_COLLAPSE);
   if (g.verbose) fprintf(stderr, "cwk: layer %d: %zu MB on large pages in %.3f s\n", g.layer, size * 2, now() - t);
+#endif
 }
 
 // Forks a compiler for each file. Returns true in the compilers.
@@ -1158,6 +1162,7 @@ struct Action : EmitLLVMOnlyAction {
 // and runs all over the place, so with small pages the processor often waits for addresses. Also, a
 // forked process has to look up every small page of a file again, one page fault each.
 static void use_large_pages_for_code() {
+#ifdef __linux__
   // CWK_SMALL_PAGES is there to measure the difference. A profile needs the name of the file in the maps.
   if (getenv("CWK_SMALL_PAGES") || getenv("CWK_PROFILE")) return;
   constexpr uintptr_t large = 2 << 20;
@@ -1186,6 +1191,7 @@ static void use_large_pages_for_code() {
     // One system call swaps the pages under the running code, which stays the same byte for byte.
     mremap(copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, reinterpret_cast<void *>(begin));
   }
+#endif
 }
 
 // The process that becomes layer 0. Every other layer and every compiler is a fork of it.
@@ -1287,8 +1293,6 @@ static void use_large_pages_for_code() {
 
 // ---------------------------------------------------------------------------------------------
 // The server: layers
-
-static int open_pidfd(pid_t p) { return syscall(SYS_pidfd_open, p, 0); }
 
 // Waits for an answer of a layer. Returns 0 if the layer ended instead.
 static char answer(int i) {
@@ -1619,7 +1623,7 @@ static void choose_headers() {
 static unsigned shares_of(unsigned i, unsigned spare) {
   static const char *each = getenv("CWK_SHARES"); // so many for every file
   static const bool never = [] {
-    if (g.c || g.windows || getenv("CWK_WHOLE") || (getenv("CWK_COMPARABLE") && !each)) return true; // part.h changes ELF objects of C++
+    if (g.c || !g.elf || getenv("CWK_WHOLE") || (getenv("CWK_COMPARABLE") && !each)) return true; // part.h changes ELF objects of C++
     return std::any_of(g.flags.begin(), g.flags.end(), [](llvm::StringRef f) { return f.starts_with("-fprofile") || f.starts_with("-fcoverage") || f == "--coverage" || f.starts_with("-fsanitize"); });
   }();
   const File &f = g.files[i];
@@ -1831,9 +1835,9 @@ static vector<string> target_flags() {
   for (size_t i = 0; i < g.flags.size(); ++i) {
     llvm::StringRef f = g.flags[i];
     auto any = [&](auto... prefix) { return (f.starts_with(prefix) || ...); };
-    if ((f == "-target" || f == "--sysroot" || f == "--gcc-toolchain" || f == "-B") && i + 1 < g.flags.size())
+    if ((f == "-target" || f == "--sysroot" || f == "--gcc-toolchain" || f == "-B" || (!g.elf && (f == "-isysroot" || f == "-arch" || f == "-F"))) && i + 1 < g.flags.size())
       chosen.push_back(g.flags[i]), chosen.push_back(g.flags[++i]);
-    else if (any("--target=", "--sysroot=", "--gcc-toolchain=", "--gcc-install-dir=", "--gcc-triple=", "-B", "-m", "-static", "-stdlib=", "-rtlib=", "-unwindlib="))
+    else if (any("--target=", "--sysroot=", "--gcc-toolchain=", "--gcc-install-dir=", "--gcc-triple=", "-B", "-m", "-static", "-stdlib=", "-rtlib=", "-unwindlib=") || (!g.elf && any("-F")))
       chosen.push_back(g.flags[i]);
   }
   return chosen;
@@ -1842,7 +1846,7 @@ static vector<string> target_flags() {
 static bool link_program() {
   // A copy of the program may be running, so the new one replaces the file instead of its content.
   string made = g.out + ".new";
-  vector<string> cmd = {CWK_CLANG, g.windows ? "-fuse-ld=lld" : "-fuse-ld=mold", "-Qunused-arguments", "-pthread", "-o", made}; // mold writes ELF only
+  vector<string> cmd = {CWK_CLANG, g.elf ? "-fuse-ld=mold" : g.windows ? "-fuse-ld=lld" : "-fuse-ld=", "-Qunused-arguments", "-pthread", "-o", made}; // mold writes ELF only
   for (auto &f : target_flags()) cmd.push_back(f);
   if (g.c) cmd.insert(cmd.begin() + 1, "--driver-mode=gcc");
   const size_t first = cmd.size();
@@ -2033,6 +2037,10 @@ static void read_symbols(unsigned i) {
       coff::each_symbol(*o, [&](const coff::Symbol &y) { add(y.name, y.local, y.defined, y.shared); });
     return finish();
   }
+  if (!g.elf) {
+    macho::each_symbol((*buffer)->getBuffer(), [&](const macho::Symbol &y) { add(y.name, y.local, y.defined, y.shared); });
+    return finish();
+  }
   using namespace llvm::ELF;
   const char *data = (*buffer)->getBufferStart();
   auto *head = reinterpret_cast<const Elf64_Ehdr *>(data);
@@ -2096,6 +2104,7 @@ static bool remove_from_object(unsigned i, const std::set<string> &names) {
     return write_file(made, data.data(), data.size()) && !rename(made.c_str(), object(i).c_str());
   };
   if (g.windows) return coff::remove(data, names) && replace();
+  if (!g.elf) return macho::remove(data, names) && replace();
   if (data.size() < sizeof(Elf64_Ehdr)) return false;
   auto *head = reinterpret_cast<Elf64_Ehdr *>(data.data());
   auto *sections = reinterpret_cast<Elf64_Shdr *>(data.data() + head->e_shoff);
@@ -2146,7 +2155,7 @@ static void refresh_functions(vector<unsigned> &todo) {
     if (owner) g.claims.give(*owner, best + 1);
     if (!y.files.count(best)) g.given[entry.first().str()] = best;
     for (unsigned i : y.files) // the linker keeps the first copy
-      if (int(i) < best && g.files[i].built == Unconfirmed) old[i].insert(entry.first().str());
+      if ((int(i) < best || (!g.elf && !g.windows && int(i) != best)) && g.files[i].built == Unconfirmed) old[i].insert(entry.first().str());
     if (g.files[best].built == No || (g.files[best].built == Yes && y.files.count(best))) continue;
     g.files[best].built = No;
     todo.push_back(best);
@@ -2235,7 +2244,7 @@ static void learn_names() {
     for (auto &p : f.deps) {
       if (!seen.insert(p).second || p == f.path || g.names_of.knows(p) || g.library.count(p)) continue;
       llvm::StringRef ext = llvm::StringRef(p).rsplit('/').second.rsplit('.').second;
-      bool library = llvm::StringRef(p).starts_with("/usr/") || p.find("/lib/clang/") != string::npos;
+      bool library = llvm::StringRef(p).starts_with("/usr/") || p.find("/lib/clang/") != string::npos || in_sdk(p);
       if (library && g.library.insert(p).second && other_library(p)) g.names_of.add_library(read_file(p));
       if (library) continue;
       if ((ext == "h" || ext == "hh" || ext == "hpp" || ext == "hxx") && current(p, text)) g.names_of.set_header(p, text);
@@ -2341,7 +2350,7 @@ static int build() {
   };
   std::map<unsigned, Paths> avoided; // what each file avoided before this build
   // Files of which nothing but functions changed, perhaps.
-  static const bool parts = !getenv("CWK_WHOLE") && !g.c && !g.windows; // part.h changes ELF objects of C++
+  static const bool parts = !getenv("CWK_WHOLE") && !g.c && g.elf; // part.h changes ELF objects of C++
   std::set<unsigned> trying;
   if (parts && !any_unconfirmed() && rest.size() <= 8)
     for (unsigned i : rest)
@@ -2600,6 +2609,7 @@ static bool next_call() {
 
 [[noreturn]] static void serve() {
   g.start = now();
+  find_sdk();
   profile::init();
   signal(SIGPIPE, SIG_IGN); // a caller may leave before its answer
   g.shared = static_cast<Shared *>(mmap(nullptr, sizeof(Shared) + g.files.size() + max_units, PROT_READ | PROT_WRITE,
@@ -2620,6 +2630,9 @@ static bool next_call() {
   base.pid = fork();
   if (base.pid == 0) {
     prctl(PR_SET_PDEATHSIG, SIGKILL);
+#ifdef __APPLE__
+    for (auto &p : g.pipes) close(p[0]);
+#endif
     // Layers outlive the call that started them, so they must not hold its output open.
     int in = open("/dev/null", O_RDONLY), log = open((g.objdir + "/layers.log").c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, 0644);
     dup2(in, 0), dup2(log, 1), dup2(log, 2), close(in), close(log);
@@ -2694,6 +2707,13 @@ int main(int argc, char **argv) {
       g.libraries.push_back(a.str());
       continue;
     }
+#ifdef __APPLE__
+    if (a == "-framework" && i + 1 < argc) g.libraries.push_back(a.str()), a = argv[++i];
+    if ((i && string(argv[i - 1]) == "-framework") || a.ends_with(".dylib") || a.ends_with(".tbd")) {
+      g.libraries.push_back(a.str());
+      continue;
+    }
+#endif
     bool c_source = !a.starts_with("-") && a.ends_with(".c");
     if (!source && !c_source) {
       if (a.starts_with("-O") && a != "-O0") g.exact = true; // names.h relies on calls that stay calls
@@ -2713,7 +2733,7 @@ int main(int argc, char **argv) {
     g.flags = c_flags;
     for (auto &f : c_files) g.files.push_back({f});
   } else if (!c_files.empty()) {
-    g.c_part = {"/proc/self/exe", "-objects", "-objdir", g.objdir + "/c", "-o", c_objects(), "-j", std::to_string(g.jobs)};
+    g.c_part = {own_program, "-objects", "-objdir", g.objdir + "/c", "-o", c_objects(), "-j", std::to_string(g.jobs)};
     if (g.once) g.c_part.push_back("-once");
     g.c_part.push_back("--");
     g.c_part.insert(g.c_part.end(), c_flags.begin(), c_flags.end());
@@ -2724,10 +2744,11 @@ int main(int argc, char **argv) {
     if (llvm::StringRef f = g.flags[k]; f.consume_front("--target=")) target = f.str();
     else if (f == "-target" && k + 1 < g.flags.size()) target = g.flags[k + 1];
   g.windows = llvm::Triple(llvm::Triple::normalize(target)).isOSBinFormatCOFF();
+  g.elf = llvm::Triple(llvm::Triple::normalize(target)).isOSBinFormatELF();
   if (g.windows && g.out == "a.out") g.out = "a.exe";
   else if (g.windows && !g.list_only && !llvm::sys::path::has_extension(g.out)) g.out += ".exe";
   // A server fits one command in one directory, and one build of cwk.
-  string all = std::to_string(stamp("/proc/self/exe").time);
+  string all = std::to_string(stamp(own_program).time) + environment();
   if (char *cwd = getcwd(nullptr, 0)) all += cwd, free(cwd);
   for (int k = 1; k < argc; ++k)
     if (string(argv[k]) != "-v" && string(argv[k]) != "-fresh") all += string("\n") + argv[k];
@@ -2750,7 +2771,7 @@ int main(int argc, char **argv) {
   }
   if (g.files.empty()) return fprintf(stderr, "cwk: no source files\n"), 2;
   // Large pages make the page tables small, and so make forking cheap.
-#ifdef CWK_SYSTEM_MALLOC
+#if defined(CWK_SYSTEM_MALLOC) && defined(__GLIBC__)
   if (!getenv("GLIBC_TUNABLES")) {
     setenv("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1", 1);
     execv("/proc/self/exe", argv);
@@ -2770,7 +2791,7 @@ int main(int argc, char **argv) {
     g.client = ends[1];
     // The server outlives the caller, so it must not hold what it inherited: a lock, a pipe of make.
     vector<int> open_files;
-    for (auto &e : std::filesystem::directory_iterator("/proc/self/fd")) open_files.push_back(atoi(e.path().filename().c_str()));
+    for (auto &e : std::filesystem::directory_iterator(own_files)) open_files.push_back(atoi(e.path().filename().c_str()));
     for (int fd : open_files)
       if (fd > 2 && fd != g.listener && fd != g.client) close(fd);
     serve();

@@ -1,0 +1,114 @@
+name: macOS
+on:
+  push:
+    branches: [macos]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  syntax:
+    name: The sources compile on macOS
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          brew install -q llvm
+          p=$(brew --prefix llvm); "$p/bin/llvm-config" --version
+          ls "$p"/lib/libclangSema.a "$p"/lib/libLLVMSupport.a || true
+          file "$p"/lib/libclangSema.a; mkdir x; cd x; ar x "$p"/lib/libclangSema.a; file * | head -3; cd ..
+          clang++ --version; ld -version_details | head -5 || true; sysctl -n hw.ncpu hw.memsize
+          clang++ $("$p/bin/llvm-config" --cxxflags) -std=c++20 -fno-rtti -w -DCWK_CLANG='"clang++"' -ferror-limit=0 -fsyntax-only src/cwk.cpp
+  linux:
+    name: The sources stay the same for Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew install -q llvm
+          p=$(brew --prefix llvm)
+          rev=$(sed -n 's/^tpde_rev=//p' build.sh)
+          git clone -q https://github.com/tpde2/tpde ../tpde && git -C ../tpde checkout -q "$rev"
+          git -C ../tpde submodule update -q --init --depth 1 deps/spdlog
+          git worktree add -q ../before origin/main
+          flags="$("$p/bin/llvm-config" --cxxflags) -std=c++20 -O2 -march=x86-64-v3 -fno-rtti -w -DSPDLOG_COMPILED_LIB -DSPDLOG_NO_EXCEPTIONS
+            -DSPDLOG_USE_STD_FORMAT -DCWK_CLANG=\"clang++\" -I../tpde/tpde-llvm/include -I../tpde/deps/spdlog/include"
+          clang++ $flags -ferror-limit=0 -fsyntax-only src/cwk.cpp
+          clang++ $flags -E -P src/cwk.cpp > after.txt; clang++ $flags -E -P ../before/src/cwk.cpp > before.txt
+          # Only what follows the includes is of interest
+          for f in before after; do sed -n '/^static double now()/,$p' $f.txt > $f.own; wc -l $f.own; done
+          diff before.own after.own || true
+  clang:
+    name: Clang and LLVM libraries
+    runs-on: macos-26
+    timeout-minutes: 355
+    concurrency:
+      group: macos-clang
+      cancel-in-progress: false
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: key
+        run: echo "key=macos-26-clang-1-$(cat patches/*.patch <(grep -E '^llvm_tag=' build.sh) | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - id: built
+        uses: actions/cache/restore@v6
+        with:
+          path: work-macos
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+      - if: steps.built.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/ccache
+          key: macos-26-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: macos-26-ccache-
+      - if: steps.built.outputs.cache-hit != 'true'
+        name: Build
+        timeout-minutes: 320 # leaves time to save the cache
+        run: |
+          brew install -q ccache ninja
+          export CCACHE_DIR=$HOME/ccache CCACHE_MAXSIZE=3G CMAKE_MORE="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          ./macos.sh --only clang
+          ccache -s; du -sh work-macos
+      - if: always() && steps.built.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/ccache
+          key: macos-26-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: steps.built.outputs.cache-hit != 'true'
+        name: Keep what cwk needs
+        run: |
+          cd work-macos
+          mkdir keep keep/llvm-project keep/clang keep/clang/bin keep/clang/lib keep/clang/tools keep/clang/tools/clang keep/llvm-project/llvm keep/llvm-project/clang
+          mv llvm-project/llvm/include keep/llvm-project/llvm/; mv llvm-project/clang/include keep/llvm-project/clang/
+          cp -L clang/bin/clang keep/clang/bin/clang; mv clang/bin/llvm-config keep/clang/bin/
+          mv clang/lib/*.a clang/lib/clang keep/clang/lib/; mv clang/include keep/clang/; mv clang/tools/clang/include keep/clang/tools/clang/
+          find keep/clang/include keep/clang/tools -name '*.o' -delete
+          mv keep/* ../; cd ..; rm -rf work-macos; mkdir work-macos; mv llvm-project clang work-macos/; du -sh work-macos
+      - if: steps.built.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: work-macos
+          key: ${{ steps.key.outputs.key }}
+  cwk:
+    name: cwk on macOS
+    needs: clang
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache/restore@v6
+        with:
+          path: work-macos
+          key: ${{ needs.clang.outputs.key }}
+          fail-on-cache-miss: true
+      - run: brew install -q ninja
+      - name: Build
+        run: ./macos.sh --only cwk --prefix "$PWD/out"
+      - name: Libraries
+        run: otool -L out/bin/cwk
