@@ -290,10 +290,16 @@ static struct {
   llvm::StringMap<Symbol> symbols;
   struct Object {
     vector<string> defines, uses; // its symbols
+    vector<string> inlined;       // functions that are part of its code even without optimization
     vector<uint64_t> shared;      // the functions it has for all files, sorted
     size_t size = 0;
   };
   vector<Object> objects;
+  struct Inlined {
+    vector<NameIndex::Id> names;
+    std::set<unsigned> files;
+  };
+  std::unordered_map<string, Inlined> inlined;
   NameIndex::Reach reach;         // of the changes since every file was last up to date
   vector<unsigned> learn;         // files whose names and symbols to read
   std::set<string> orphans;       // functions that may have lost their only definition
@@ -614,6 +620,34 @@ static bool emit(llvm::Module &M, const string &path) {
   emitBackendOutput(*g.ci, g.ci->getCodeGenOpts(), g.ci->getTarget().getDataLayoutString(), &M, Backend_EmitObj,
                     g.ci->getVirtualFileSystemPtr(), std::move(OS));
   return !g.ci->getDiagnostics().hasErrorOccurred();
+}
+
+// Functions that become part of their callers even without optimization, so that a change of one has to reach those. Clang
+// inlines them before the module gets here, so this looks before its first pass.
+static std::set<string> inlined_names;
+struct FindInlined : llvm::PassInfoMixin<FindInlined> {
+  llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &) {
+    using namespace llvm;
+    for (auto &F : M) {
+      if (F.isIntrinsic() || F.use_empty() || F.getName().starts_with("_mm")) continue;
+      bool inside = F.hasFnAttribute(Attribute::AlwaysInline) || any_of(F.users(), [&](User *U) {
+        auto *C = dyn_cast<CallBase>(U);
+        return C && C->getCalledOperand() == &F && C->getAttributes().hasFnAttr(Attribute::AlwaysInline);
+      });
+      if (inside) inlined_names.insert(F.getName().str());
+    }
+    return PreservedAnalyses::all();
+  }
+  static bool isRequired() { return true; }
+};
+static void write_inlined(const string &path, bool add = false) {
+  auto names = inlined_names;
+  if (string old = add ? read_file(path) : ""; !old.empty())
+    for (llvm::StringRef rest = old, l; !rest.empty();) std::tie(l, rest) = rest.split('\n'), names.insert(l.str());
+  string text;
+  for (auto &name : names) text += name + "\n";
+  if (text.empty()) unlink(path.c_str());
+  else write_file(path, text.data(), text.size());
 }
 
 // Writes the files that this one includes or uses. The server adds what those include.
@@ -1227,6 +1261,9 @@ static void use_large_pages_for_code() {
   inv->getCodeGenOpts().ClearASTBeforeBackend = false;
   CompilerInstance CI(inv);
   g.ci = &CI;
+  CI.getCodeGenOpts().PassBuilderCallbacks.push_back([](llvm::PassBuilder &PB) {
+    PB.registerPipelineStartEPCallback([](llvm::ModulePassManager &MPM, llvm::OptimizationLevel) { MPM.addPass(FindInlined()); });
+  });
   CI.createVirtualFileSystem();
   CI.createDiagnostics(new Messages(llvm::errs(), CI.getDiagnosticOpts()));
   // Clang maps large files into memory. An edit would change the text under a process that has read it, and with it
@@ -1243,6 +1280,7 @@ static void use_large_pages_for_code() {
     if (!ok && !changes.other_errors) g.shared->state[g.unit] = Failed, fflush(nullptr), _exit(1);
     std::unique_ptr<llvm::Module> M = act.takeModule();
     if (!ok || !M) whole_file("an error elsewhere");
+    write_inlined(object(g.file, ".in"), true);
     part::Fit fit{*M, changes.old, std::to_string(g.file), changes.names, changes.twins};
     if (!fit.run()) whole_file(fit.why);
     string &old = changes.old.write();
@@ -1255,6 +1293,7 @@ static void use_large_pages_for_code() {
     if (!ok) fflush(nullptr), _exit(1);
     std::unique_ptr<llvm::Module> M = act.takeModule();
     if (!M) whole_file("no module");
+    write_inlined(output(g.unit, ".in"));
     part::Share fit{*M, share.unit.number == 0, std::to_string(g.file), share.names, share.twins, share.hidden, share.computed};
     if (!fit.run()) whole_file(fit.why);
     ok = emit(*M, output(g.unit, ".o")) && write_deps(CI.getSourceManager());
@@ -1265,6 +1304,7 @@ static void use_large_pages_for_code() {
   if (ok) {
     std::unique_ptr<llvm::Module> M = act.takeModule();
     string made = object(g.file, ".new"), path = object(g.file);
+    if (M) write_inlined(object(g.file, ".in"));
     ok = M && emit(*M, made) && write_deps(CI.getSourceManager());
     M.release();
     string text = object(g.file, ".text"), new_text = text + ".new";
@@ -1990,6 +2030,16 @@ static void read_symbols(unsigned i) {
   g.objects[i] = {};
   for (auto &name : before.defines) g.symbols[name].files.erase(i);
   for (auto &name : before.uses) g.symbols[name].users.erase(i);
+  for (auto &name : before.inlined) g.inlined[name].files.erase(i);
+  string inlined = read_file(object(i, ".in"));
+  for (unsigned k = 0; k < g.files[i].shares && g.files[i].part == File::Shares; ++k) inlined += read_file(object(i, share_ext(k, ".in").c_str()));
+  for (llvm::StringRef rest = inlined, name; !rest.empty();) {
+    std::tie(name, rest) = rest.split('\n');
+    if (name.empty() || (!name.starts_with("_Z") && !g.names_of.known(name))) continue;
+    auto &x = g.inlined[name.str()];
+    if (x.names.empty()) g.names_of.names_in(name, x.names);
+    if (x.files.insert(i).second) g.objects[i].inlined.push_back(name.str());
+  }
   auto finish = [&] {
     auto &shared = g.objects[i].shared;
     std::sort(shared.begin(), shared.end());
@@ -2207,6 +2257,13 @@ static vector<unsigned> find_changes() {
     if (f.built != No && !there) f.built = No, f.part = File::None, f.base = false, g.linked = false; // someone deleted it
     if (f.built == No) todo.push_back(i);
   }
+  if (any_unconfirmed())
+    for (auto &entry : g.inlined) {
+      auto &x = entry.second;
+      if (x.files.empty() || std::none_of(x.names.begin(), x.names.end(), [](auto id) { return g.reach.contains(id); })) continue;
+      for (unsigned i : x.files)
+        if (g.files[i].built == Unconfirmed) g.files[i].built = No, todo.push_back(i);
+    }
   refresh_functions(todo);
   for (auto &f : g.files) later += f.built == Unconfirmed;
   if (g.verbose && later) fprintf(stderr, "cwk: %u files wait until after the answer\n", later);
@@ -2483,7 +2540,7 @@ static void end_confirming(bool link) {
       if (done) f.proven = g.generation, f.proven_layer = layer, g.compiled.push_back(i);
       if (s != Same || f.part) g.linked = false;
       for (unsigned k = 0; k < f.shares && f.part == File::Shares; ++k)
-        for (const char *ext : {".o", ".d", ".log"}) unlink(object(i, share_ext(k, ext).c_str()).c_str());
+        for (const char *ext : {".o", ".d", ".in", ".log"}) unlink(object(i, share_ext(k, ext).c_str()).c_str());
       f.part = File::None, f.base = done;
     }
   g.confirming.clear();
