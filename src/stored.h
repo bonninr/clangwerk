@@ -4,6 +4,10 @@
 // from there on everything is as if the whole file had been compiled: it is cut into the same parts, and the parts
 // without a changed function have the objects of the last build.
 //
+// Loading all of it takes longer than the few functions of an edit need. So most of it stays in its compact form, and an
+// index tells which functions use what. The new functions go into a small file of their own, and the server puts them into
+// the kept code after the answer.
+//
 // Everything here gives up, by returning false or nothing, as soon as something is out of the ordinary. The whole file
 // is then compiled at once.
 #pragma once
@@ -13,6 +17,7 @@
 #include <vector>
 
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/Bitcode/BitcodeReader.h"
@@ -37,11 +42,194 @@ inline string bitcode(const Module &M) {
   return code;
 }
 
+// Which functions use what, for functions that stay in their compact form.
+struct Index {
+  vector<GlobalValue *> values;                   // functions, variables and aliases of the module, in its order
+  DenseMap<const GlobalValue *, unsigned> number; // of each of them
+  vector<unsigned> sizes;                         // instructions of each function
+  // What each function uses, and by which functions each value is used. Both hold number * 2 + whether it is only read.
+  vector<unsigned> uses_of, uses, users_of, users;
+
+  static vector<GlobalValue *> all(Module &M) {
+    vector<GlobalValue *> v;
+    for (auto &F : M) v.push_back(&F);
+    for (auto &V : M.globals()) v.push_back(&V);
+    for (auto &A : M.aliases()) v.push_back(&A);
+    return v;
+  }
+  // The functions that refer to it, but not through another variable. As in changed::Recorder::users.
+  static MapVector<const Function *, bool> direct_users(const GlobalValue &G) {
+    MapVector<const Function *, bool> all;
+    SmallPtrSet<const Value *, 16> done;
+    SmallVector<const Value *, 16> open{&G};
+    while (!open.empty())
+      for (const User *U : open.pop_back_val()->users()) {
+        if (!done.insert(U).second) continue;
+        if (auto *I = dyn_cast<Instruction>(U)) {
+          auto [it, added] = all.insert({I->getFunction(), true});
+          if (isa<GetElementPtrInst>(I)) open.push_back(I);
+          else if (!isa<LoadInst>(I)) it->second = false;
+        } else if (auto *F = dyn_cast<Function>(U)) all[F] = false;
+        else if (!isa<GlobalValue>(U)) open.push_back(U);
+      }
+    return all;
+  }
+
+  // Nothing if the module has something that the index cannot tell.
+  static string write(Module &M) {
+    if (!M.ifunc_empty()) return "";
+    const auto values = all(M);
+    DenseMap<const Function *, unsigned> number;
+    for (auto &F : M) {
+      number[&F] = number.size();
+      for (auto &B : F)
+        if (B.hasAddressTaken()) return "";
+    }
+    vector<vector<unsigned>> uses(number.size());
+    for (unsigned k = 0; k < values.size(); ++k)
+      for (auto &[F, reads] : direct_users(*values[k])) uses[number[F]].push_back(k * 2 + reads);
+    vector<unsigned> out = {unsigned(values.size()), unsigned(uses.size())};
+    unsigned k = 0;
+    for (auto &F : M) {
+      out.push_back(F.getInstructionCount()), out.push_back(uses[k].size());
+      out.insert(out.end(), uses[k].begin(), uses[k].end()), ++k;
+    }
+    return string(reinterpret_cast<const char *>(out.data()), out.size() * sizeof out[0]);
+  }
+  bool read(StringRef text, Module &M) {
+    *this = Index();
+    vector<unsigned> in(text.size() / sizeof(unsigned));
+    if (in.size() < 2) return false;
+    memcpy(in.data(), text.data(), in.size() * sizeof(unsigned));
+    auto of = all(M);
+    if (in[0] != of.size() || in[1] != M.size()) return false;
+    size_t at = 2;
+    uses_of.push_back(0), users_of.assign(of.size() + 1, 0);
+    for (unsigned k = 0; k < in[1]; ++k) {
+      if (at + 2 > in.size() || at + 2 + in[at + 1] > in.size()) return false;
+      sizes.push_back(in[at]);
+      for (unsigned n = in[at + 1], j = 0; j < n; ++j) {
+        const unsigned u = in[at + 2 + j];
+        if (u / 2 >= of.size()) return false;
+        uses.push_back(u), ++users_of[u / 2 + 1];
+      }
+      at += 2 + in[at + 1], uses_of.push_back(uses.size());
+    }
+    if (at != in.size()) return false;
+    for (size_t k = 1; k < users_of.size(); ++k) users_of[k] += users_of[k - 1];
+    users.resize(uses.size());
+    vector<unsigned> next(users_of.begin(), users_of.end() - 1);
+    for (unsigned f = 0; f < in[1]; ++f)
+      for (unsigned j = uses_of[f]; j < uses_of[f + 1]; ++j) users[next[uses[j] / 2]++] = f * 2 + (uses[j] & 1);
+    number.reserve(of.size());
+    for (unsigned k = 0; k < of.size(); ++k) number[of[k]] = k;
+    values = std::move(of);
+    return true;
+  }
+
+  bool on() const { return !values.empty(); }
+  unsigned size(const Function &F) const { return on() && F.isMaterializable() ? sizes[number.lookup(&F)] : F.getInstructionCount(); }
+  // From here on its instructions show what it uses.
+  static bool load(const Function &F) {
+    if (!F.isMaterializable()) return true;
+    if (auto e = const_cast<Function &>(F).materialize()) return consumeError(std::move(e)), false;
+    return true;
+  }
+  template <class Visit> void each_use(const Function &F, Visit visit) const {
+    if (!on() || !F.isMaterializable()) return;
+    const unsigned f = number.lookup(&F);
+    for (unsigned j = uses_of[f]; j < uses_of[f + 1]; ++j) visit(*values[uses[j] / 2]);
+  }
+  template <class Visit> void each_user(const GlobalValue &G, Visit visit) const {
+    auto it = number.find(&G);
+    if (it == number.end()) return;
+    for (unsigned j = users_of[it->second]; j < users_of[it->second + 1]; ++j)
+      if (auto *F = cast<Function>(values[users[j] / 2]); F->isMaterializable()) visit(*F, bool(users[j] & 1));
+  }
+  void replace(const GlobalValue *old, GlobalValue *G) {
+    auto it = number.find(old);
+    if (it == number.end()) return;
+    const unsigned k = it->second;
+    number.erase(it), number[G] = k, values[k] = G;
+  }
+};
+
+inline void put(string &out, StringRef text) {
+  const uint64_t size = text.size();
+  out.append(reinterpret_cast<const char *>(&size), sizeof size), out += text;
+}
+inline bool get(StringRef &in, string &text) {
+  uint64_t size;
+  if (in.size() < sizeof size) return false;
+  memcpy(&size, in.data(), sizeof size), in = in.drop_front(sizeof size);
+  if (in.size() < size) return false;
+  text = in.take_front(size).str(), in = in.drop_front(size);
+  return true;
+}
+
+// What the file with the kept code has.
+struct File {
+  string code, index;
+  uint64_t id = 0, text = 0; // of this code, and of the text that it was made from
+
+  string write() const {
+    string out;
+    put(out, code), put(out, index);
+    return out.append(reinterpret_cast<const char *>(&id), sizeof id).append(reinterpret_cast<const char *>(&text), sizeof text);
+  }
+  bool read(StringRef in) {
+    if (!get(in, code) || !get(in, index) || in.size() != sizeof id + sizeof text) return false;
+    memcpy(&id, in.data(), sizeof id), memcpy(&text, in.data() + sizeof id, sizeof text);
+    return true;
+  }
+};
+
+// The new functions of an edit, for the kept code that has the number `base`. What it has then has the number `id`.
+struct Change {
+  uint64_t base = 0, id = 0, text = 0;
+  bool nameless = false; // local values have no names
+  StringMap<bool> names, needed; // see Merge
+  StringMap<string> twins;
+  vector<string> wanted;
+  string code;
+
+  string write() const {
+    string out, list;
+    auto numbers = std::to_string(base) + " " + std::to_string(id) + " " + std::to_string(text) + " " + std::to_string(nameless);
+    put(out, numbers);
+    for (auto *all : {&names, &needed}) {
+      list.clear();
+      for (auto &n : *all) put(list, n.first());
+      put(out, list);
+    }
+    list.clear();
+    for (auto &t : twins) put(list, t.first()), put(list, t.second);
+    put(out, list), list.clear();
+    for (auto &w : wanted) put(list, w);
+    put(out, list), put(out, code);
+    return out;
+  }
+  bool read(StringRef in) {
+    string numbers, one, two, list[4];
+    if (!get(in, numbers) || !get(in, list[0]) || !get(in, list[1]) || !get(in, list[2]) || !get(in, list[3]) || !get(in, code) || !in.empty()) return false;
+    unsigned long long b, i, t;
+    int n;
+    if (sscanf(numbers.c_str(), "%llu %llu %llu %d", &b, &i, &t, &n) != 4) return false;
+    base = b, id = i, text = t, nameless = n;
+    for (StringRef l = list[0]; get(l, one);) names[one] = true;
+    for (StringRef l = list[1]; get(l, one);) needed[one] = true;
+    for (StringRef l = list[2]; get(l, one) && get(l, two);) twins[one] = two;
+    for (StringRef l = list[3]; get(l, one);) wanted.push_back(one);
+    return true;
+  }
+};
+
 // The kept code of one file. It has a context of its own, so that its types keep their names.
 struct Code {
   std::unique_ptr<LLVMContext> context;
   string data;
   std::unique_ptr<Module> M;
+  Index index;
 
   bool read(string all, LLVMContext &like) {
     data = std::move(all);
@@ -55,7 +243,7 @@ struct Code {
     M = std::move(*got);
     return true;
   }
-  void drop() { M.reset(), context.reset(), data.clear(); } // in this order
+  void drop() { index = Index(), M.reset(), context.reset(), data.clear(); } // in this order
   bool has(StringRef name) const {
     auto *G = M->getNamedValue(name);
     return G && !G->isDeclaration();
@@ -313,7 +501,7 @@ struct Merge {
       D->copyAttributesFrom(V);
       if (T) {
         if (auto *X = dyn_cast<GlobalVariable>(T); X && X->hasInitializer() && isa<ConstantData>(X->getInitializer()) && X->getAlign() == D->getAlign() && X->isConstant() == D->isConstant()) values[D] = X->getInitializer();
-        D->takeName(T), T->replaceAllUsesWith(D);
+        D->takeName(T), T->replaceAllUsesWith(D), old.index.replace(T, D);
         if (auto *X = dyn_cast<GlobalVariable>(T)) X->eraseFromParent();
         else return fail("a variable that was a function");
       } else {
@@ -364,6 +552,7 @@ struct Merge {
       return true;
     }
     auto *F = cast<Function>(G), *T = cast<Function>(static_cast<Value *>(map[F]));
+    if (!Index::load(*T)) return fail("the kept code");
     if (T->getFunctionType() != F->getFunctionType()) return fail("a function of another type");
     for (auto &B : *F)
       if (B.hasAddressTaken()) return fail("a computed goto");
@@ -407,11 +596,13 @@ struct Merge {
     }
   }
 
-  // `fresh` has the new functions. It belongs to another context.
-  bool run(const Module &fresh) {
+  // `fresh` has the new functions. With an index, the others stay as they are and nothing is cleaned.
+  bool run(StringRef fresh) {
     S = old.M.get();
-    if (auto e = S->materializeAll()) return consumeError(std::move(e)), fail("the kept code");
-    auto got = parseBitcodeFile(MemoryBufferRef(bitcode(fresh), "new"), *old.context);
+    const bool all = !old.index.on();
+    if (all)
+      if (auto e = S->materializeAll()) return consumeError(std::move(e)), fail("the kept code");
+    auto got = parseBitcodeFile(MemoryBufferRef(fresh, "new"), *old.context);
     if (!got) return consumeError(got.takeError()), fail("the new code");
     std::unique_ptr<Module> hold = std::move(*got);
     N = hold.get();
@@ -445,9 +636,25 @@ struct Merge {
     for (auto &[F, W] : before) W->eraseFromParent();
     map.clear();
     hold.reset();
-    clean();
-    if (getenv("CWK_VERIFY") && verifyModule(*S, &errs())) return fail("code that is not valid");
+    if (all) clean();
+    if (all && getenv("CWK_VERIFY") && verifyModule(*S, &errs())) return fail("code that is not valid");
     return true;
   }
 };
+
+// Puts a change into the kept code. Returns the new file, or nothing if they do not fit.
+inline string update(StringRef kept, StringRef edit) {
+  File file;
+  Change change;
+  if (!file.read(kept) || !change.read(edit) || change.base != file.id) return "";
+  LLVMContext like;
+  like.setDiscardValueNames(change.nameless);
+  Code code;
+  if (!code.read(std::move(file.code), like)) return "";
+  Merge merge{code, change.names, change.twins, change.needed, change.wanted};
+  if (!merge.run(change.code)) return "";
+  file.code = bitcode(*code.M), file.index = Index::write(*code.M), file.id = change.id, file.text = change.text;
+  merge.values.clear(), code.drop();
+  return file.write();
+}
 } // namespace stored

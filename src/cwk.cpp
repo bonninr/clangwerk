@@ -392,6 +392,7 @@ static struct {
   std::set<unsigned> undivided;   // files that this build compiles whole
   bool linked = false, unsaved = false;
   bool few_threads = false; // for the linker
+  pid_t updating = 0;       // see update_kept_code
   bool backed_up = false; // the backup has the same objects as objdir
   vector<unsigned> compiled; // by the last build
   int64_t began = 0;         // when it began
@@ -445,6 +446,8 @@ static struct {
   part::Object old;
   stored::Code code; // with optimization, instead of the old object
   uint64_t code_id = 0;
+  bool compact = false; // most of that code is not loaded, see stored::Index
+  string new_code;      // of these functions
   vector<string> touched; // functions in it that come from a changed header
   vector<string> wanted;  // and those that the object has to have for others
   llvm::StringMap<bool> needed; // functions and variables that only this file can define
@@ -717,6 +720,7 @@ template <class Visit> static void reach(llvm::Module &M, Visit visit) {
     if (F && !F->isDeclaration()) visit(*F);
     if (isa<User>(V)) for (const Use &U : cast<User>(V)->operands()) add(U);
     if (!F) continue;
+    changes.code.index.each_use(*F, [&](GlobalValue &G) { add(&G); });
     for (const Instruction &I : instructions(*F))
       for (const Use &U : I.operands()) add(U);
   }
@@ -725,6 +729,7 @@ template <class Visit> static void reach(llvm::Module &M, Visit visit) {
 constexpr const char *light = "cwk-light"; // a function that still has to get the other passes
 constexpr const char *claimed = "cwk-claimed"; // one that this file has claimed
 static bool in_parts = false; // another process has the rest of this file
+static bool only_changed = false; // the module has only the functions that an edit reaches
 // The functions that any file which uses them can define.
 struct Shareable {
   llvm::SmallPtrSet<const llvm::GlobalObject *, 16> aliased;
@@ -756,6 +761,18 @@ static void drop_unused(llvm::Module &M, const llvm::DenseSet<llvm::Function *> 
     if (!F.isDeclaration() && (F.hasAvailableExternallyLinkage() || F.hasLinkOnceLinkage()) && !used.count(&F) && !F.hasAddressTaken()) define_elsewhere(F);
 }
 
+// Drops them and loads the rest, if this is kept code.
+static void load_used(llvm::Module &M) {
+  bool loaded = true;
+  llvm::DenseSet<llvm::Function *> used;
+  reach(M, [&](llvm::Function &F) { loaded &= stored::Index::load(F), used.insert(&F); });
+  drop_unused(M, used);
+  for (auto &F : M)
+    if (F.isMaterializable()) define_elsewhere(F);
+  if (auto e = M.materializeAll(); e || !loaded) consumeError(std::move(e)), whole_file("the kept code");
+  if (only_changed && getenv("CWK_VERIFY") && verifyModule(M, &llvm::errs())) whole_file("a part that is not valid");
+}
+
 // Nobody will inline this function, so it belongs to one file and the others have a declaration.
 static void share_large(llvm::Function &F) {
   auto key = Claims::key(F.getName());
@@ -771,6 +788,7 @@ static bool known_large(const llvm::Function &F) {
 
 // With optimisation, sharing has two steps. Before: a function that is too large to be inlined belongs to one file, and
 // the others have a declaration. Every file that uses a small one has its body.
+static llvm::DenseSet<const llvm::Function *> reached_functions; // with changes.compact, else the others are gone
 static void share_large_functions(llvm::Module &M) {
   using namespace llvm;
   if (!may_share()) return;
@@ -785,10 +803,15 @@ static void share_large_functions(llvm::Module &M) {
   reach(M, [&](Function &F) {
     used.insert(&F);
     if (!shared(F)) return;
-    if (F.hasFnAttribute(Attribute::AlwaysInline) || (F.getInstructionCount() <= small && !known_large(F))) return F.addFnAttr(light);
+    if (F.hasFnAttribute(Attribute::AlwaysInline) || (changes.code.index.size(F) <= small && !known_large(F))) return F.addFnAttr(light);
     share_large(F);
   });
-  drop_unused(M, used);
+  if (changes.compact) reached_functions.insert(used.begin(), used.end());
+  else drop_unused(M, used);
+}
+// The rest of the kept code, if more than a few functions compile after all.
+static void load_rest(llvm::Module &M) {
+  if (changes.compact) load_used(M);
 }
 // The first passes remove most loads and stores, so only now it shows which functions are really small.
 struct ShareCleanFunctions : llvm::PassInfoMixin<ShareCleanFunctions> {
@@ -892,6 +915,7 @@ static std::set<string> local_names;
 static void find_inlined(const llvm::Module &M) {
   for (auto &F : M) {
     llvm::StringRef name = F.getName();
+    if (changes.compact && (F.hasLinkOnceLinkage() || F.hasAvailableExternallyLinkage()) && !reached_functions.count(&F)) continue;
     if (F.isDeclaration() || F.hasExternalLinkage() || name.starts_with("_ZSt") || name.starts_with("_ZNSt") || name.starts_with("_ZNKSt") || name.starts_with("_ZN9__gnu_cxx") || name.starts_with("_mm")) continue;
     inlined_names.insert(name.str());
     if (F.hasLocalLinkage()) local_names.insert(name.str());
@@ -1056,11 +1080,14 @@ struct Parts {
 };
 static uint64_t *part_hashes = nullptr; // shared with the processes of the parts
 
-static bool only_changed = false; // the module has only the functions that an edit reaches
 // About how many instructions the optimiser has to deal with for this function, with those that it inlines.
 static size_t cost_of(const llvm::Function &F, std::unordered_map<const llvm::Function *, size_t> &known) {
   if (auto it = known.find(&F); it != known.end()) return it->second;
-  size_t cost = known[&F] = F.getInstructionCount(); // also what a recursive call counts
+  size_t cost = known[&F] = changes.code.index.size(F); // also what a recursive call counts
+  changes.code.index.each_use(F, [&](llvm::GlobalValue &G) {
+    if (auto *D = llvm::dyn_cast<llvm::Function>(&G); D && !D->isDeclaration())
+      if (size_t more = cost_of(*D, known); more <= 400 || D->hasFnAttribute(llvm::Attribute::AlwaysInline)) cost += more;
+  });
   for (auto &B : F)
     for (auto &I : B)
       if (auto *C = llvm::dyn_cast<llvm::CallBase>(&I))
@@ -1068,6 +1095,7 @@ static size_t cost_of(const llvm::Function &F, std::unordered_map<const llvm::Fu
           if (size_t more = cost_of(*D, known); more <= 400 || D->hasFnAttribute(llvm::Attribute::AlwaysInline)) cost += more;
   return known[&F] = cost;
 }
+static const changed::Object *last_code = nullptr; // from before the edit
 static vector<llvm::DenseSet<llvm::Function *>> cut(llvm::Module &M) {
   using namespace llvm;
   const unsigned size = getenv("CWK_PART") ? atoi(getenv("CWK_PART")) : g.shared->part_size.load();
@@ -1079,18 +1107,25 @@ static vector<llvm::DenseSet<llvm::Function *>> cut(llvm::Module &M) {
     for (auto &B : F)
       if (B.hasAddressTaken()) return {};
     functions.push_back(&F);
-    total += F.getInstructionCount();
+    total += changes.code.index.size(F);
   }
   // Each part has to clean up the small functions again, so this only pays for files that would end after all others.
   size_t n = std::min<size_t>(max_shares, total / size);
-  std::unordered_map<const Function *, size_t> costs;
+  std::unordered_map<const Function *, size_t> costs, weights;
+  auto weight = [&](Function *F) { // the size of the last machine code tells best how long a function takes
+    auto [it, fresh] = weights.try_emplace(F);
+    if (!fresh) return it->second;
+    auto *y = last_code ? last_code->find(joining::base(F->getName())) : nullptr;
+    return it->second = y && y->size ? std::max<size_t>(y->size, changes.code.index.size(*F)) : cost_of(*F, costs);
+  };
   if (only_changed) { // a part that takes longer than all files do on all threads is the last one to end. None can be smaller than a function
     static const size_t least = getenv("CWK_PART_COST") ? atoi(getenv("CWK_PART_COST")) : 6000;
     size_t all = 0, largest = 0;
-    for (auto *F : functions) all += cost_of(*F, costs), largest = std::max(largest, cost_of(*F, costs));
+    for (auto *F : functions) all += weight(F), largest = std::max(largest, weight(F));
     const size_t seen = g.shared->costs += all, share = seen / ++g.shared->costed * g.shared->files / g.jobs;
-    largest = std::max({largest, share, least});
-    n = std::min<size_t>(2 * max_shares, (all + largest / 2) / largest);
+    // The largest function starts first and has a part of its own. The other parts start later, so they get less.
+    const size_t each = std::max({largest * 2 / 3, share, least}), rest = all - std::min(all, std::max(largest, each));
+    n = std::min<size_t>(2 * max_shares, 1 + (rest + each / 2) / each);
     if (g.verbose) fprintf(stderr, "cwk: cost %zu, largest %zu: %s\n", all, largest, g.files[g.file].path.c_str());
   }
   if (n < 2) return {};
@@ -1117,11 +1152,11 @@ static vector<llvm::DenseSet<llvm::Function *>> cut(llvm::Module &M) {
     vector<size_t> load(n);
     vector<std::pair<size_t, Function *>> order;
     for (auto *F : functions)
-      if (fixed(F)) parts[0].insert(F), load[0] += cost_of(*F, costs);
-      else order.push_back({cost_of(*F, costs), F});
+      if (fixed(F)) parts[0].insert(F), load[0] += weight(F);
+      else order.push_back({weight(F), F});
     std::stable_sort(order.begin(), order.end(), [](auto &a, auto &b) { return a.first > b.first; });
-    for (auto &[cost, F] : order) {
-      const size_t least = std::min_element(load.begin(), load.end()) - load.begin();
+    for (auto &[cost, F] : order) { // part 1 starts first and part 0 last, so the largest function goes to part 1
+      const size_t least = F == order[0].second ? 1 : std::min_element(load.begin(), load.end()) - load.begin();
       parts[least].insert(F), load[least] += cost;
     }
     erase_if(parts, [](auto &p) { return p.empty(); });
@@ -1195,6 +1230,7 @@ static void keep_part(llvm::Module &M, const llvm::DenseSet<llvm::Function *> &m
       D->setDSOLocal(A.isDSOLocal());
       D->takeName(&A);
       A.replaceAllUsesWith(D);
+      changes.code.index.replace(&A, D);
       A.eraseFromParent();
     }
     for (auto &V : M.globals())
@@ -1203,12 +1239,10 @@ static void keep_part(llvm::Module &M, const llvm::DenseSet<llvm::Function *> &m
   for (auto &F : M)
     if (!F.isDeclaration() && !F.hasLinkOnceLinkage() && !F.hasAvailableExternallyLinkage() && !mine.count(&F)) {
       // This part can still inline it, unless it is too large for that.
-      if (F.getInstructionCount() > 60 && !F.hasFnAttribute(Attribute::AlwaysInline)) define_elsewhere(F);
+      if (changes.code.index.size(F) > 60 && !F.hasFnAttribute(Attribute::AlwaysInline)) define_elsewhere(F);
       else F.setLinkage(GlobalValue::AvailableExternallyLinkage), F.setComdat(nullptr);
     }
-  DenseSet<Function *> used;
-  reach(M, [&](Function &F) { used.insert(&F); });
-  drop_unused(M, used);
+  load_used(M);
 }
 
 static bool emit(llvm::Module &M, const string &path);
@@ -1327,31 +1361,44 @@ static uint64_t text_key(llvm::StringRef text) { return llvm::xxh3_64bits(text) 
 // Writes the code of a file for the next edit (see stored.h). With a free thread, another process does it. After an edit
 // most threads wait for the last file.
 static pid_t keeper = 0;
-static void keep_code(const llvm::Module &M) {
+static uint64_t new_code_id() { return llvm::xxh3_64bits(std::to_string(now()) + "." + std::to_string(getpid())) | 1; }
+static void keep_code(llvm::Module &M) {
   static const size_t least = getenv("CWK_KEEP_CODE") ? atoi(getenv("CWK_KEEP_CODE")) : 500; // instructions
   if (!may_share() || share.on || M.debug_compile_units_begin() != M.debug_compile_units_end()) return;
   size_t size = 0;
   for (auto &F : M) size += F.getInstructionCount();
   if (size < least) return;
-  code_id = llvm::xxh3_64bits(std::to_string(now()) + "." + std::to_string(getpid())) | 1;
+  code_id = new_code_id();
   const bool aside = g.shared->spare || (changes.on && !g.shared->background);
   if (aside && (fflush(nullptr), keeper = fork())) return;
-  string code = stored::bitcode(M), path = object(g.file, ".new.bc");
-  const uint64_t key = text_key(g.ci->getSourceManager().getBufferData(g.first));
-  code.append(reinterpret_cast<const char *>(&code_id), sizeof code_id);
-  code.append(reinterpret_cast<const char *>(&key), sizeof key);
+  const string code = stored::File{stored::bitcode(M), stored::Index::write(M), code_id, text_key(g.ci->getSourceManager().getBufferData(g.first))}.write();
+  const string path = object(g.file, ".new.bc");
   const bool ok = write_file(path, code.data(), code.size());
   if (aside) _exit(!ok);
   if (!ok) unlink(path.c_str());
 }
+// Only the new functions. The server puts them into the kept code after the answer.
+static void keep_change() {
+  stored::Change c;
+  c.base = changes.code_id, c.id = new_code_id(), c.text = text_key(g.ci->getSourceManager().getBufferData(g.first)), c.nameless = g.context->shouldDiscardValueNames();
+  c.names = changes.names, c.twins = changes.twins, c.needed = changes.needed, c.wanted = changes.wanted, c.code = std::move(changes.new_code);
+  const string all = c.write();
+  if (write_file(object(g.file, ".new.add"), all.data(), all.size())) code_id = c.id;
+}
 // The code takes the place of the old one together with the object.
 static void end_keeping(bool ok) {
+  if (changes.compact) {
+    const string made = object(g.file, ".new.add"), path = object(g.file, ".add");
+    if (!ok || !code_id || rename(made.c_str(), path.c_str())) unlink(made.c_str());
+    return;
+  }
   int status = 0;
   if (keeper > 0)
     while (waitpid(keeper, &status, 0) < 0 && errno == EINTR) {}
   const string made = object(g.file, ".new.bc"), path = object(g.file, ".bc");
   if (!ok) return void(unlink(made.c_str()));
   if (!code_id || status || rename(made.c_str(), path.c_str())) unlink(made.c_str()), unlink(path.c_str());
+  unlink(object(g.file, ".add").c_str());
 }
 
 static bool emit(llvm::Module &M, const string &path) {
@@ -1359,7 +1406,8 @@ static bool emit(llvm::Module &M, const string &path) {
   static bool divided = false;
   if (g.optimised && !divided) {
     divided = true;
-    keep_code(M);
+    if (changes.compact) keep_change();
+    else keep_code(M);
     g.ci->getCodeGenOpts().DisableLLVMPasses = g.passes_disabled;
     separate_groups(M);
     share_large_functions(M);
@@ -1367,6 +1415,7 @@ static bool emit(llvm::Module &M, const string &path) {
     write_inlined(::object(g.file, ".new.in"));
     if (code_id) g.ci->getCodeGenOpts().FunctionSections = true; // so that a function can leave the object
     if (changes.on && code_id && emit_changed(M, path)) return true;
+    load_rest(M);
     if (auto parts = cut(M); !parts.empty()) return emit_parts(M, path, parts);
   }
   std::string err;
@@ -1440,7 +1489,7 @@ static bool emit_changed(llvm::Module &M, const string &path) {
   changed::Notes before;
   changed::Object old;
   if (!before.add(rest) || !old.read(last)) return no("the last object");
-  changed::Plan plan{M, before, old, joining::shared_mark + std::to_string(g.file), std::to_string(code_id), 60};
+  changed::Plan plan{M, before, old, joining::shared_mark + std::to_string(g.file), std::to_string(code_id), 60, changes.code.index};
   static const bool explain = getenv("CWK_WHY");
   if (explain) plan.because = new StringMap<string>;
   const bool possible = plan.run(edited, changes.wanted);
@@ -1449,20 +1498,18 @@ static bool emit_changed(llvm::Module &M, const string &path) {
   if (!possible) return no(plan.why);
   // From here on, the module is no longer complete.
   steps.push_back(PassTimes::cpu());
-  only_changed = in_parts = true;
+  only_changed = in_parts = true, last_code = &old;
   plan.reduce();
-  DenseSet<Function *> used;
+  if (auto e = M.materializeMetadata()) consumeError(std::move(e)), whole_file("the kept code");
   size_t size = 0;
-  reach(M, [&](Function &F) { used.insert(&F); });
-  drop_unused(M, used);
-  for (auto *F : plan.again) size += F->getInstructionCount();
-  if (g.verbose) fprintf(stderr, "cwk: %zu functions again, %zu instructions, %zu to inline, %.3f s: %s\n", plan.again.size(), size, M.getInstructionCount() - size, now() - t, g.files[g.file].path.c_str());
-  if (getenv("CWK_VERIFY") && verifyModule(M, &errs())) whole_file("a part that is not valid");
+  for (auto *F : plan.again) size += changes.code.index.size(*F);
+  if (g.verbose) fprintf(stderr, "cwk: %zu functions again, %zu instructions, %.3f s: %s\n", plan.again.size(), size, now() - t, g.files[g.file].path.c_str());
   const string part = path + ".again";
   vector<string> objects;
   StringSet<> &replaced = plan.gone;
   if (!plan.again.empty()) {
-    auto parts = cut(M);
+    auto parts = cut(M); // each loads its own functions
+    if (parts.empty()) load_used(M);
     if (!(parts.empty() ? emit(M, part) : emit_parts(M, part, parts))) return whole_file("a part that does not compile"), false;
     steps.push_back(PassTimes::cpu());
     objects.push_back(read_file(part));
@@ -1929,20 +1976,23 @@ static void find_changed_functions(SourceManager &SM) {
   auto give_up = [&](const char *why) {
     if (!g.optimised || g.shared->swapped) whole_file(why);
     if (g.verbose) fprintf(stderr, "cwk: the whole file: %s\n", why); // this compiler goes on with it
-    changes.code.drop(), changes.touched.clear(), changes.wanted.clear();
+    changes.code.drop(), changes.compact = false, changes.touched.clear(), changes.wanted.clear();
     g.shared->state[g.unit] = Unknown;
   };
   if (!hunks) return give_up("a preprocessor line or a long comment");
   if (g.optimised) {
-    string kept = read_file(object(g.file, ".bc"));
-    uint64_t key = 0;
-    if (kept.size() > 2 * sizeof key) {
-      memcpy(&key, kept.data() + kept.size() - sizeof key, sizeof key);
-      memcpy(&changes.code_id, kept.data() + kept.size() - 2 * sizeof key, sizeof key);
-      kept.resize(kept.size() - 2 * sizeof key);
-    }
-    if (key != text_key(changes.base)) return give_up("no kept code");
-    if (!changes.code.read(std::move(kept), *g.context)) return give_up("the kept code");
+    stored::File kept;
+    stored::Change last; // of an edit that the server has not put into the kept code
+    if (!kept.read(read_file(object(g.file, ".bc")))) return give_up("no kept code");
+    const string edit = read_file(object(g.file, ".add"));
+    const bool pending = !edit.empty() && last.read(edit) && last.base == kept.id;
+    if (pending) kept.id = last.id, kept.text = last.text;
+    if (kept.text != text_key(changes.base)) return give_up("no kept code");
+    changes.code_id = kept.id;
+    if (!changes.code.read(std::move(kept.code), *g.context)) return give_up("the kept code");
+    if (stored::Merge merge{changes.code, last.names, last.twins, last.needed, last.wanted}; pending && !merge.run(last.code)) return give_up("the last edit");
+    static const bool whole = getenv("CWK_WHOLE_CODE");
+    changes.compact = !pending && !whole && changes.code.index.read(kept.index, *changes.code.M);
     if (const auto touched = stored::Touched::read(read_file(g.objdir + "/touched")); !touched.empty())
       for (auto &F : *changes.code.M)
         if (!F.isDeclaration() && llvm::any_of(touched, [&](auto &t) { return t.matches(F.getName()); })) changes.touched.push_back(F.getName().str());
@@ -2524,7 +2574,7 @@ static void use_large_pages_for_code() {
     std::unique_ptr<llvm::Module> M = act.takeModule();
     if (!ok || !M) whole_file("an error elsewhere");
     stored::Merge merge{changes.code, changes.names, changes.twins, changes.needed, changes.wanted};
-    if (!merge.run(*M)) whole_file(merge.why);
+    if (changes.new_code = stored::bitcode(*M); !merge.run(changes.new_code)) whole_file(merge.why);
     edited = merge.edited, steps.push_back(PassTimes::cpu());
     if (g.verbose) fprintf(stderr, "cwk: %zu new functions in the kept code in %.3f s, %zu as before\n", merge.moved.size(), now() - t, merge.moved.size() - edited.size());
   } else if (changes.on) {
@@ -3750,6 +3800,7 @@ static unsigned take_back(std::set<unsigned> finished) {
         if (!finished.erase(i)) continue;
         auto &l = g.last_objects[i];
         if (rename(object(i, ".was.o").c_str(), object(i).c_str())) continue;
+        unlink(object(i, ".add").c_str());
         for (auto [kind, was] : last_kinds) // the code and the notes go with the object
           if (string(kind) != ".o" && rename(object(i, was).c_str(), object(i, kind).c_str())) unlink(object(i, kind).c_str());
         if (l.inlined.empty()) unlink(object(i, ".in").c_str());
@@ -4227,7 +4278,13 @@ static void new_round(size_t files, bool spare) {
   g.shared->files = files, g.shared->costed = 0, g.shared->costs = 0;
 }
 
+static void finish_updating() {
+  if (const pid_t p = std::exchange(g.updating, 0); p > 0)
+    while (waitpid(p, nullptr, 0) < 0 && errno == EINTR) {}
+}
+
 static int build() {
+  finish_updating();
   g.idle = false;
   double t = now();
   int64_t began = clock_ns();
@@ -4254,7 +4311,7 @@ static int build() {
     note("read the objects", t);
   }
   if (first_build && g.optimised) // the last server knew which functions of headers changed since
-    for (unsigned i : todo) unlink(object(i, ".bc").c_str()), unlink(object(i, ".want").c_str());
+    for (unsigned i : todo) unlink(object(i, ".bc").c_str()), unlink(object(i, ".add").c_str()), unlink(object(i, ".want").c_str());
   if (first_build && !todo.empty()) drop_kept(); // it is not known whether the functions in them are still right
   drop_stale_claims();
   vector<unsigned> rest = todo, unread = todo;
@@ -4444,7 +4501,36 @@ static int build() {
 // Files that a header change does not seem to reach compile now, with idle priority, so that the
 // program always ends up as a full build would make it.
 
+// Puts the new functions of the last build into the kept code of their files.
+static void update_kept_code() {
+  const std::set<unsigned> all(g.compiled.begin(), g.compiled.end());
+  vector<unsigned> files;
+  for (unsigned i : all)
+    if (i < g.files.size() && !access(object(i, ".add").c_str(), F_OK)) files.push_back(i);
+  if (files.empty() || g.once) return;
+  finish_updating();
+  auto *next = static_cast<std::atomic<unsigned> *>(mmap(nullptr, sizeof(unsigned), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+  if (next == MAP_FAILED) return;
+  fflush(nullptr);
+  if ((g.updating = fork())) return void(munmap(next, sizeof(unsigned)));
+  prctl(PR_SET_PDEATHSIG, SIGKILL);
+  for (unsigned k = 1; k < std::min<size_t>(g.jobs, files.size()); ++k)
+    if (!fork()) {
+      prctl(PR_SET_PDEATHSIG, SIGKILL);
+      break;
+    }
+  for (unsigned k; (k = next->fetch_add(1)) < files.size();) {
+    const string path = object(files[k], ".bc"), edit = object(files[k], ".add"), made = object(files[k], ".new.bc");
+    const string code = stored::update(read_file(path), read_file(edit));
+    if (code.empty() || !write_file(made, code.data(), code.size()) || rename(made.c_str(), path.c_str())) unlink(path.c_str()), unlink(made.c_str());
+    unlink(edit.c_str());
+  }
+  while (wait(nullptr) > 0 || errno == EINTR) {}
+  _exit(0);
+}
+
 static void start_confirming() {
+  finish_updating();
   std::map<int, vector<unsigned>> by_layer;
   for (unsigned i = 0; i < g.files.size(); ++i)
     if (g.files[i].built == Unconfirmed) by_layer[layer_for(g.files[i])].push_back(i);
@@ -4650,10 +4736,12 @@ static bool next_call() {
     code = build();
     reply(code);
     g.idle = true;
+    update_kept_code();
     if (!g.once) load_next();
     learn_dependencies();
     if (g.unsaved) save_state(), back_up();
   } while (!g.once && next_call());
+  finish_updating();
   drop_layers(0);
   profile::save(reinterpret_cast<uint64_t>(&run_clang));
   _exit(code);
@@ -4758,7 +4846,7 @@ int main(int argc, char **argv) {
 
   if (!g.once) {
     int code = ask(stop);
-    if (stop || code != restart) return code;
+    if (stop || code != restart) fflush(nullptr), _exit(code); // nothing to clean up
   }
   if (g.files.empty()) return fprintf(stderr, "cwk: no source files\n"), 2;
   // Large pages make the page tables small, and so make forking cheap.

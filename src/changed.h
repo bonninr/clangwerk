@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "join.h"
+#include "stored.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringMap.h"
@@ -265,6 +266,7 @@ struct Plan {
   const string suffix;   // for what is local to the file
   const string unique;   // for copies
   const unsigned most;   // instructions of a function that others can inline
+  stored::Index &index;  // for functions that are not loaded
   const char *why = nullptr;
   StringMap<string> *because = nullptr; // for each function, what leads to it
 
@@ -289,13 +291,29 @@ struct Plan {
   void reach_users(const Value &G) {
     SmallPtrSet<const Value *, 16> done;
     SmallVector<const Value *, 16> values{&G};
-    while (!values.empty())
-      for (const User *U : values.pop_back_val()->users()) {
+    while (!values.empty()) {
+      const Value *A = values.pop_back_val();
+      if (auto *O = dyn_cast<GlobalValue>(A)) index.each_user(*O, [&](const Function &F, bool) { reach(F.getName(), (G.getName() + ", which it uses").str()); });
+      for (const User *U : A->users()) {
         if (!done.insert(U).second) continue;
         if (auto *I = dyn_cast<Instruction>(U)) reach(I->getFunction()->getName(), (G.getName() + ", which it uses").str());
         else if (auto *F = dyn_cast<Function>(U)) reach(F->getName(), G.getName());
         else if (auto *V = dyn_cast<GlobalValue>(U); !V || !V->getName().starts_with("llvm.")) values.push_back(U);
       }
+    }
+  }
+  // As Recorder::users, also for functions that are not loaded.
+  MapVector<const Function *, bool> users(const GlobalVariable &V) const {
+    auto all = Recorder::users(V);
+    SmallPtrSet<const Value *, 16> done;
+    SmallVector<const Value *, 16> values{&V};
+    while (index.on() && !values.empty()) {
+      const Value *A = values.pop_back_val();
+      if (auto *O = dyn_cast<GlobalValue>(A)) index.each_user(*O, [&](const Function &F, bool reads) { all.insert({&F, true}).first->second &= reads; });
+      for (const User *U : A->users())
+        if (!isa<Instruction>(U) && (!isa<GlobalVariable>(U) || !U->getName().starts_with("llvm.")) && done.insert(U).second) values.push_back(U);
+    }
+    return all;
   }
   // Whether code in the old object uses more of this function than its type, in a way that the new code may not fit.
   bool relied_on(const Function &F, const Notes::Entry *e) const {
@@ -304,7 +322,8 @@ struct Plan {
     if (old.copies.contains(F.getName())) return true;
     if (!e) return false;
     if (e->flags & (Notes::Facts | Notes::Constant) || (F.hasLocalLinkage() && e->flags & Notes::Fitted)) return true;
-    return any_of(e->unused, [&](unsigned k) { return k >= F.arg_size() || !F.getArg(k)->use_empty(); });
+    if (e->unused.empty()) return false;
+    return !stored::Index::load(F) || any_of(e->unused, [&](unsigned k) { return k >= F.arg_size() || !F.getArg(k)->use_empty(); });
   }
   bool spread() {
     while (!todo.empty()) {
@@ -329,25 +348,29 @@ struct Plan {
   }
 
   // Whether the initializer or the body refers to something that is local to the file.
+  static bool is_local(const GlobalValue &G, SmallPtrSetImpl<const Value *> &done) {
+    if (!G.hasLocalLinkage()) return false;
+    auto *V = dyn_cast<GlobalVariable>(&G);
+    return !V || !plain_constant(*V) || (V->hasInitializer() && uses_local(*V, done));
+  }
   static bool uses_local(const User &U, SmallPtrSetImpl<const Value *> &done) {
     for (const Use &X : U.operands()) {
       auto *C = dyn_cast<Constant>(X.get());
       if (!C || isa<ConstantData>(C) || !done.insert(C).second) continue;
-      if (auto *G = dyn_cast<GlobalValue>(C)) {
-        if (!G->hasLocalLinkage()) continue;
-        auto *V = dyn_cast<GlobalVariable>(G);
-        if (!V || !plain_constant(*V) || (V->hasInitializer() && uses_local(*V, done))) return true;
-      } else if (uses_local(*C, done)) return true;
+      if (auto *G = dyn_cast<GlobalValue>(C); G ? is_local(*G, done) : uses_local(*C, done)) return true;
     }
     return false;
   }
-  static bool uses_local(const GlobalValue &G) {
+  bool uses_local(const GlobalValue &G) const {
     SmallPtrSet<const Value *, 16> done;
     if (auto *V = dyn_cast<GlobalVariable>(&G)) return V->hasInitializer() && uses_local(*V, done);
-    if (auto *F = dyn_cast<Function>(&G))
-      for (auto &I : instructions(*F))
-        if (uses_local(I, done)) return true;
-    return false;
+    auto *F = dyn_cast<Function>(&G);
+    if (!F) return false;
+    bool local = false;
+    index.each_use(*F, [&](const GlobalValue &used) { local |= done.insert(&used).second && is_local(used, done); });
+    for (auto &I : instructions(*F))
+      if (local || uses_local(I, done)) return true;
+    return local;
   }
 
   // Looks at everything that the new code can use. Returns whether that reached more functions.
@@ -378,7 +401,7 @@ struct Plan {
           if (startup.count(F)) return fail("code that runs at the start and has two uses");
           return copies.insert(F), open.push_back(F), true;
         }
-        if (uses_local(*F) || F->isInterposable() || (F->getInstructionCount() > most && !F->hasFnAttribute(Attribute::AlwaysInline))) bare.insert(F);
+        if (F->isInterposable() || (index.size(*F) > most && !F->hasFnAttribute(Attribute::AlwaysInline)) || uses_local(*F)) bare.insert(F);
         else open.push_back(F);
         return true;
       }
@@ -393,7 +416,7 @@ struct Plan {
         return true;
       }
       auto *e = notes.find(V->getName());
-      const auto users = Recorder::users(*V);
+      const auto users = this->users(*V);
       // What the optimizer knew is still true if the new functions only read it, as before.
       const bool known = !there || (e && e->flags & Notes::Known && any_of(users, [&](auto &u) {
         if (!edited.contains(u.first->getName())) return false;
@@ -425,9 +448,13 @@ struct Plan {
         return true;
       };
       if (!look(*G)) return false;
-      if (auto *F = dyn_cast<Function>(G))
+      if (auto *F = dyn_cast<Function>(G)) {
+        bool fine = true;
+        index.each_use(*F, [&](const GlobalValue &used) { fine = fine && visit(&used); });
         for (auto &I : instructions(*F))
-          if (!look(I)) return false;
+          if (!fine || !look(I)) return false;
+        if (!fine) return false;
+      }
     }
     return true;
   }
@@ -473,7 +500,7 @@ struct Plan {
       if (auto *T = dyn_cast<FunctionType>(A.getValueType())) D = Function::Create(T, GlobalValue::ExternalLinkage, A.getAddressSpace(), "", &M);
       else D = new GlobalVariable(M, A.getValueType(), false, GlobalValue::ExternalLinkage, nullptr, "", nullptr, A.getThreadLocalMode(), A.getAddressSpace());
       D->setVisibility(A.getVisibility()), D->setDSOLocal(A.isDSOLocal());
-      D->takeName(&A), A.replaceAllUsesWith(D), A.eraseFromParent();
+      D->takeName(&A), A.replaceAllUsesWith(D), index.replace(&A, D), A.eraseFromParent();
     }
     auto open_up = [&](GlobalValue &G) {
       G.setName(G.getName() + suffix), G.setLinkage(GlobalValue::ExternalLinkage), G.setVisibility(GlobalValue::HiddenVisibility);
