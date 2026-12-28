@@ -7,7 +7,8 @@
 // - In its signature, its type or its value: the names it declares are dirty too.
 // - In the body of a function: only the code of that function changes, not that of its callers, since
 //   without optimization a call stays a call. The function is touched. The linker keeps the first copy of
-//   such a function, so it is enough that the first copy is new.
+//   such a function, so it is enough that the first copy is new. With optimization a caller may have the
+//   body inside its own code, so a body counts as part of the signature.
 //
 // Names have no scope here, so two functions called `size` count as one: that only adds files. When a
 // declaration is of a kind whose users need not mention it, such as a specialization, the answer is
@@ -33,15 +34,36 @@ public:
   using Id = unsigned;
   using Names = llvm::DenseSet<Id>;
 
+
   // The code of constructors and destructors has the name of the class, so it gets a mark.
   static constexpr Id structor = 1u << 31;
   static constexpr Id unknown = ~0u; // a linker name that does not show the name in the source
 
   struct Reach {
     Names dirty, touched;
-    bool contains(Id id) const {
-      if (id == unknown) return !dirty.empty() || !touched.empty();
-      return dirty.contains(id & ~structor) || touched.contains(id);
+    // The classes that a touched function is in, so that one of another class with the same name stays. None for any.
+    std::unordered_map<Id, std::set<Id>> classes;
+    bool vague = false; // an operator is touched, which the names cannot tell from other functions of its class
+    void touch(Id id, Id cls) {
+      const bool fresh = touched.insert(id).second;
+      if (auto it = classes.find(id); !cls) classes.erase(id);
+      else if (fresh || it != classes.end()) classes[id].insert(cls);
+    }
+    void add(const Reach &more) {
+      dirty.insert(more.dirty.begin(), more.dirty.end());
+      for (Id id : more.touched)
+        if (auto it = more.classes.find(id); it == more.classes.end()) touch(id, 0);
+        else for (Id cls : it->second) touch(id, cls);
+    }
+    // Whether it reaches a function or variable, by the names in its linker name.
+    bool contains(const std::vector<Id> &names) const {
+      return std::any_of(names.begin(), names.end(), [&](Id id) {
+        if (id == unknown) return !dirty.empty() || !touched.empty();
+        if (dirty.contains(id & ~structor)) return true;
+        if (!touched.contains(id)) return false;
+        auto it = classes.find(id);
+        return it == classes.end() || std::any_of(names.begin(), names.end(), [&](Id cls) { return it->second.count(cls); });
+      });
     }
   };
 
@@ -97,43 +119,47 @@ public:
   // Takes the new text of a header. Returns false for "everyone".
   bool change(const std::string &path, const std::string &text, Reach &r) {
     auto it = headers.find(path);
+    why = "its names are not known";
     if (it == headers.end()) return false;
     Header now = parse(text);
     Header &old = it->second;
     bool clear = now.conditions == old.conditions;
+    why = clear ? "" : "its conditions";
     vector<const Declaration *> gone, fresh;
     compare(old.declarations, now.declarations, gone, fresh);
     // A function of which only the body changed
     for (auto *&a : gone)
       for (auto *&b : fresh)
         if (a && b && a->same_signature(*b)) {
-          touch(*a, r);
+          if (!touch(*a, r)) clear = false, why = show(*a);
           a = b = nullptr;
         }
     for (auto *list : {&gone, &fresh})
       for (auto *d : *list)
-        if (d) clear &= !d->check && !d->everyone && mark(*d, false, r.dirty, nullptr);
+        if (d && (d->check || d->everyone || !mark(*d, false, r.dirty, nullptr))) clear = false, why = show(*d);
     replaced.push_back(std::move(old));
     old = std::move(now);
     return clear;
   }
 
-  // Adds everything that depends on the dirty names. Returns false for "everyone".
-  bool spread(Reach &r) {
+  // Adds everything that depends on the dirty names. Returns false for "everyone". `apart` tells of a header that it
+  // compiles without the changed ones, so the same names in it are other ones.
+  template <class Apart> bool spread(Reach &r, Apart apart) {
     struct Mention {
       Id id;
       unsigned at; // the position in the declaration
       const Declaration *in;
+      const std::string *header; // none for an old version
     };
     vector<Mention> all;
-    auto collect = [&](const Header &h) {
+    auto collect = [&](const Header &h, const std::string *path) {
       for (auto &d : h.declarations)
         if (!d.check && !d.inert)
           for (unsigned k = 0; k < d.text.size(); ++k)
-            if (words[d.text[k]]) all.push_back({d.text[k], k, &d});
+            if (words[d.text[k]]) all.push_back({d.text[k], k, &d, path});
     };
-    for (auto &h : headers) collect(h.second);
-    for (auto &h : replaced) collect(h);
+    for (auto &h : headers) collect(h.second, &h.first);
+    for (auto &h : replaced) collect(h, nullptr);
     vector<unsigned> begin(words.size() + 1);
     for (auto &m : all) ++begin[m.id + 1];
     for (size_t i = 1; i < begin.size(); ++i) begin[i] += begin[i - 1];
@@ -149,9 +175,11 @@ public:
       todo.pop_back();
       for (unsigned k = begin[id]; clear && k < begin[id + 1]; ++k) {
         const Declaration &d = *by[k]->in;
+        if (!d.open && by[k]->header && apart(*by[k]->header)) continue;
         unsigned at = by[k]->at;
         size_t before = todo.size();
-        if (at >= d.signature) touch(d, r);
+        if (at >= d.signature) clear = touch(d, r);
+        else if (!d.open && macros.count(id) && std::find(d.declares.begin(), d.declares.end(), id) != d.declares.end()) clear = false; // struct S BODY;
         else clear = !d.everyone && mark(d, points(d, at), r.dirty, &todo);
         for (size_t n = before; n < todo.size(); ++n) from[todo[n]] = id;
         if (!clear) why = show(d) + " <- " + trail(from, id);
@@ -159,6 +187,18 @@ public:
     }
     replaced.clear();
     return clear;
+  }
+
+  // The touched functions in words, for stored::Touched.
+  std::string list(const Reach &r) const {
+    std::string s;
+    for (Id id : r.touched) {
+      s += spelling[id & ~structor].str() + (id & structor ? "()" : "");
+      if (auto it = r.classes.find(id); it != r.classes.end())
+        for (Id cls : it->second) s += "\t" + spelling[cls].str();
+      s += "\n";
+    }
+    return s;
   }
 
   std::string why; // the reason for the last "everyone"
@@ -206,6 +246,7 @@ private:
     bool function = false;
     bool check = false; // a static_assert, which nothing depends on
     bool inert = false; // a friend or a forward declaration, which passes nothing on
+    bool open = false;  // a template or a macro: its names can mean something that only the file with its use knows
     bool same_signature(const Declaration &o) const {
       return function && o.function && signature == o.signature && signature < text.size() && o.signature < o.text.size() &&
              scope == o.scope && place == o.place && std::equal(text.begin(), text.begin() + signature, o.text.begin());
@@ -227,11 +268,13 @@ private:
   Names library, virtuals;
   // Macros can build a name with ##, so that a file that uses the name does not show it.
   vector<vector<Id>> pastes;                       // for each a ## b in a macro, its parts, 0 for a parameter
+  Names classes, aliases;                          // names of classes, and names that stand for something else
   Names pasting;                                   // the macros with ## in them
   std::unordered_map<Id, vector<Id>> macros;       // the names in each macro
   std::unordered_map<Id, Names> arguments;         // the names given to each macro that is in capitals
   Names pasted_arguments;                          // those given to a macro that leads to ##
   size_t macros_seen = 0;
+  Names labelled;                                  // functions whose linker name does not have their name
 
   Id intern(llvm::StringRef s, bool identifier = false) {
     if (spelling.empty()) spelling.push_back(""), words.push_back(0);
@@ -295,6 +338,7 @@ private:
     Tokens t;
     Header out;
     unsigned place = 0;
+    mutable std::unordered_map<Id, bool> templates; // by scope
 
     bool directive(size_t i) const { return t[i].kind == clang::tok::hash && t[i].line; }
 
@@ -307,6 +351,7 @@ private:
         for (size_t k = i + 1; k < end; ++k) d.text.push_back(t[k].id);
         d.place = place;
         d.declares = {t[i + 2].id};
+        d.open = true;
         d.everyone = !x.word(t[i + 2]);
         d.signature = d.text.size();
         out.declarations.push_back(d);
@@ -341,6 +386,7 @@ private:
       using namespace clang::tok;
       Tokens cur;
       auto flush = [&] {
+        plain_class(cur);
         if (!cur.empty()) add(cur, cls, scope);
         cur.clear();
       };
@@ -362,10 +408,17 @@ private:
           flush(), ++i;
           continue;
         }
+        if (cur.size() == 1 && t[i].line && cur[0].line && (t[i].kind == raw_identifier || k == l_square) && alone(x.spelling[cur[0].id])) { // NAMESPACE_BEGIN
+          Declaration d = make(cur, cls, scope);
+          d.everyone = true;
+          out.declarations.push_back(d);
+          cur.clear();
+        }
         if (k != l_brace) {
           cur.push_back(t[i++]);
           continue;
         }
+        plain_class(cur);
         size_t h = after_template(cur);
         auto starts = [&](const char *s) { return h < cur.size() && x.is(cur[h], s); };
         bool space = starts("namespace") || (starts("inline") && h + 1 < cur.size() && x.is(cur[h + 1], "namespace")) ||
@@ -380,6 +433,7 @@ private:
           bool special = specialized(cur, h, name);
           Declaration d = make(cur, name ? name : cls, scope);
           d.declares = {name ? name : cls};
+          if (name) x.classes.insert(name);
           d.everyone = special || !d.declares[0];
           out.declarations.push_back(d);
           // Members of an anonymous class belong to the class around it. Those of a specialization
@@ -400,7 +454,7 @@ private:
           continue;
         }
         // A function body, an initializer or an enumeration
-        bool value = has(cur, h, equal) || starts("enum") || starts("typedef") || starts("using");
+        bool value = assigns(cur, h) || starts("enum") || starts("typedef") || starts("using");
         bool initializers = has(cur, h, colon);
         for (int depth = 0; i < t.size();) {
           if (directive(i)) {
@@ -423,8 +477,37 @@ private:
       return i;
     }
 
+    // ALIGNED(class) Vector {...} reads as class alignas(ALIGNED) Vector {...}.
+    void plain_class(Tokens &c) {
+      using namespace clang::tok;
+      const size_t h = after_template(c);
+      if (h + 4 >= c.size() || !x.word(c[h]) || c[h + 1].kind != l_paren || c[h + 3].kind != r_paren || !x.word(c[h + 4])) return;
+      if (!x.is(c[h + 2], "class") && !x.is(c[h + 2], "struct")) return;
+      Token align = c[h + 2];
+      align.id = x.intern("alignas");
+      const Tokens now = {c[h + 2], align, c[h + 1], c[h], c[h + 3]};
+      c.erase(c.begin() + h, c.begin() + h + 4);
+      c.insert(c.begin() + h, now.begin(), now.end());
+    }
+
+    // Whether a word on a line of its own looks like a macro that is complete without a semicolon.
+    static bool alone(llvm::StringRef s) {
+      return s.size() > 2 && !s.contains("INLINE") && llvm::all_of(s, [](char c) { return isupper(c) || isdigit(c) || c == '_'; });
+    }
+
     static bool has(const Tokens &c, size_t from, Kind k) {
       return std::any_of(c.begin() + std::min(from, c.size()), c.end(), [&](auto &t) { return t.kind == k; });
+    }
+
+    // Whether these tokens set something to a value, unlike `operator=` and default arguments.
+    bool assigns(const Tokens &c, size_t from) const {
+      using namespace clang::tok;
+      int depth = 0;
+      for (size_t k = from; k < c.size(); ++k) {
+        depth += (c[k].kind == l_paren) - (c[k].kind == r_paren);
+        if (depth == 0 && c[k].kind == equal && !(k > from && x.is(c[k - 1], "operator"))) return true;
+      }
+      return false;
     }
 
     Id inner(Id scope, const Tokens &head) {
@@ -485,6 +568,13 @@ private:
       Declaration d;
       for (auto &t : c) d.text.push_back(t.id);
       d.cls = cls, d.scope = scope, d.place = place, d.signature = d.text.size();
+      auto [in, fresh] = templates.try_emplace(scope, false);
+      if (fresh) in->second = x.spelling[scope].contains("template");
+      d.open = in->second;
+      for (size_t k = 0; k < c.size() && !d.open; ++k) {
+        size_t n = k + 1 + (k + 1 < c.size() && x.is(c[k + 1], "const"));
+        d.open = x.is(c[k], "template") || ((c[k].kind == clang::tok::l_paren || c[k].kind == clang::tok::comma) && n < c.size() && x.is(c[n], "auto"));
+      }
       return d;
     }
 
@@ -512,6 +602,8 @@ private:
       if (at(h, "template") || (at(h, "extern") && at(h + 1, "template")) || at(h, "requires")) return everyone(); // explicit instantiation
       d.inert = at(h, "friend") || (c.size() == h + 2 && (at(h, "class") || at(h, "struct") || at(h, "union")) && x.word(c[h + 1]));
       if (at(h, "friend")) return d.cls ? void(d.declares = {d.cls}) : everyone();
+      if (at(h, "using") && h + 1 < c.size()) x.aliases.insert(c[h + 1].id);
+      if (at(h, "typedef")) x.aliases.insert(c.back().id);
       if (at(h, "using")) {
         if (at(h + 1, "namespace") || h + 1 >= c.size()) return everyone();
         if (h + 2 < c.size() && x.word(c[h + 1]) && !has(c, h, coloncolon)) return void(d.declares = {c[h + 1].id});
@@ -553,6 +645,8 @@ private:
           if (d.cls && (name == d.cls || (i > h + 1 && c[i - 2].kind == tilde))) return void(d.declares = {d.cls});
           if (i == h + 1) return everyone(); // a macro
           d.declares = {name};
+          for (size_t k = i; k < c.size() && c[k].kind != l_brace; ++k)
+            if (at(k, "asm") || at(k, "__asm__") || at(k, "__asm")) x.labelled.insert(name);
           if (i > h + 2 && c[i - 2].kind == coloncolon) d.declares.push_back(x.word(c[i - 3]) ? c[i - 3].id : 0);
           if (anywhere("virtual")) x.virtuals.insert(name);
           if (d.cls && (anywhere("virtual") || anywhere("override") || anywhere("final"))) d.declares.push_back(d.cls);
@@ -584,8 +678,7 @@ private:
       using namespace clang::tok;
       for (size_t i = 0; i < open; ++i) {
         llvm::StringRef s = x.spelling[c[i].id];
-        if (s == "constexpr" || s == "consteval" || s == "auto" || s.contains("always_inline") ||
-            (s.contains("INLINE") && !s.contains("NOINLINE")))
+        if (s == "constexpr" || s == "consteval" || s == "auto")
           return c.size();
       }
       int depth = 0;
@@ -642,17 +735,22 @@ private:
     return k < d.text.size() && (spelling[d.text[k]] == "*" || spelling[d.text[k]] == "&");
   }
 
-  // The code of this function changes, but nothing that its callers depend on.
-  void touch(const Declaration &d, Reach &r) {
+  // The code of this function changes, but nothing that its callers depend on. Returns false for "everyone".
+  bool touch(const Declaration &d, Reach &r) {
+    if (d.function && std::any_of(d.declares.begin(), d.declares.end(), [&](Id id) { return labelled.contains(id); })) return false;
     if (d.function && !d.everyone && !(d.declares.size() == 1 && d.declares[0] == d.cls)) {
-      r.touched.insert(d.declares[0]);
+      // `float Vec3::Dot(...)` is a function of that class, unless the name stands for another one.
+      const Id around = d.cls || d.declares.size() < 2 ? d.cls : d.declares[1];
+      r.touch(d.declares[0], d.cls || (classes.contains(around) && !aliases.contains(around) && !macros.count(around)) ? around : 0);
     } else if (d.function && d.cls && !d.everyone) {
-      r.touched.insert(d.cls | structor);
+      r.touch(d.cls | structor, 0);
     } else { // an operator: its symbol has the names of its class or of its parameters
-      if (d.cls) r.touched.insert(d.cls);
+      r.vague = true;
+      if (d.cls) r.touch(d.cls, 0);
       for (unsigned k = 0; !d.cls && k < d.signature; ++k)
-        if (words[d.text[k]]) r.touched.insert(d.text[k]);
+        if (words[d.text[k]]) r.touch(d.text[k], 0);
     }
+    return true;
   }
 
   // Makes what a declaration declares dirty. Returns false for "everyone".

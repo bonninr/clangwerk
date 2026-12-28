@@ -1,8 +1,8 @@
 # An edit inside each kind of function in a header has to be in the program that the build makes
-# Usage: 37-every-kind-of-function.py CWK [LEVEL]. DIR is the work folder, CLANG the compiler to compare with.
+# Usage: 37-every-kind-of-function.py CWK [LEVEL]. LEVEL can be several flags, as in -O3+-g. DIR is the work folder, CLANG the compiler to compare with.
 import os, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
-os.environ['CWK_CACHE'] = ''
+os.environ.update(CWK_CACHE='', CWK_VERIFY='1'); os.environ.setdefault('CWK_KEEP_CODE', '1') # keeps the code of small files too
 cwk, level, W = os.path.abspath(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else '-O0', os.environ.get('DIR', '/root/w/t37')
 clang = os.environ.get('CLANG', '/root/llvm-rel/bin/clang++')
 shutil.rmtree(W, ignore_errors=True); os.makedirs(W)
@@ -11,6 +11,17 @@ CASES = { # what: header, where the edit changes 1111 to 2222, and an expression
  'function template': ('template <class T> T f(T x) { return x + 1111; }', 'f(1)'),
  'method': ('struct S { int f() { return 1111; } };', 'S().f()'),
  'method outside of its class': ('struct S { int f(); };\ninline int S::f() { return 1111; }', 'S().f()'),
+ 'method outside of its class with a namesake': ('struct R { int f(); };\ninline int R::f() { return 5; }\nstruct S { int f(); };\ninline int S::f() { return 1111; }', 'S().f() + R().f()'),
+ 'method outside of its class by another name': ('struct S { int f(); };\nusing T = S;\ninline int T::f() { return 1111; }', 'S().f()'),
+ 'method outside of its class by a macro': ('#define T S\nstruct S { int f(); };\ninline int T::f() { return 1111; }', 'S().f()'),
+ 'template in a function of the header': ('template <class T> T g(T x) { return x + 1111; }\ninline int f() { return g(1) + g(2L); }', 'f()'),
+ 'constructor with more than one step': ('struct S { int a, b; S() : a(1), b(a + 1111) { a = b; } ~S() { a = 0; } };', 'S().a'),
+ 'method of a class after a macro': ('#define NS_BEGIN namespace n {\n#define NS_END }\nNS_BEGIN\nstruct S { int f() { return 1111; } };\nstruct R { int f(); };\ninline int R::f() { return 5; }\nNS_END', 'n::S().f() + n::R().f()'),
+ 'method outside of a class after a macro': ('#define NS_BEGIN namespace n {\n#define NS_END }\nNS_BEGIN\nstruct S { int f(); };\nNS_END\nNS_BEGIN\ninline int S::f() { return 1111; }\nNS_END', 'n::S().f()'),
+ 'constant after a macro': ('#define NS_BEGIN namespace n {\n#define NS_END }\nNS_BEGIN\nconstexpr int a = 1111;\nNS_END', 'n::a'),
+ 'function after a macro': ('#define SHARED inline __attribute__((always_inline))\nSHARED\nint f() { return 1111; }', 'f()'),
+ 'method of a class in a macro': ('#define ALIGNED(a) a __attribute__((aligned(16)))\nALIGNED(struct) S;\nALIGNED(struct) S { int f() { return 1111; } };\nstruct R { int f() { return 5; } };', 'S().f() + R().f()'),
+ 'member of a class in a macro': ('#define ALIGNED(a) a __attribute__((aligned(16)))\nALIGNED(class) S { public: int a = 1111; };', 'S().a'),
  'method of a template': ('template <class T> struct S { int f() { return 1111; } };', 'S<int>().f()'),
  'method of a template outside': ('template <class T> struct S { int f(); };\ntemplate <class T> int S<T>::f() { return 1111; }', 'S<int>().f()'),
  'method of a class with a digit': ('struct Vec3 { int length() const { return 1111; } };', 'Vec3().length()'),
@@ -55,6 +66,12 @@ CASES = { # what: header, where the edit changes 1111 to 2222, and an expression
  'function in an unnamed namespace': ('namespace { int f() { return 1111; } }', 'f()'),
  'function from a macro': ('#define MAKE(name) inline int name##_get() { return 1111; }\nMAKE(f)', 'f_get()'),
  'function of a macro argument': ('#define FN(name) inline int name()\nFN(f) { return 1111; }', 'f()'),
+ 'method after an assignment operator': ('#define FORCE inline __attribute__((always_inline))\nstruct S { FORCE S &operator=(const S &) { return *this; } FORCE int f() const { return 1111; } };\nstruct T { virtual S g(const S &s) const { return s; } };', 'S().f()'),
+ 'assignment operator': ('struct S { int a = 0; S &operator=(int x) { a = x + 1111; return *this; } int f() const { return a; } };', '(S() = 1).f()'),
+ 'function after one with a default argument': ('inline int g(int a = 1) { return a; }\ninline int f() { return 1111; }', 'f() + g()'),
+ 'function with a default argument': ('inline int f(int a = 1) { return a + 1111; }\ninline int g() { return 2; }', 'f() + g()'),
+ 'method after a constructor with a default argument': ('struct S { int a, b; S(int x = 1) : a(x), b{2} {} int f() const { return 1111 + a + b; } };', 'S().f()'),
+ 'constructor with a default argument': ('struct S { int a, b; S(int x = 1) : a(x + 1111), b{2} {} int f() const { return a + b; } };', 'S().f()'),
  'function inside its callers': ('#define FORCE inline __attribute__((always_inline))\nFORCE int f() { return 1111; }', 'f()'),
  'method inside its callers by its declaration': ('#define FORCE inline __attribute__((always_inline))\nstruct S { FORCE int f() const; };\ninline int S::f() const { return 1111; }', 'S().f()'),
  'function inside its callers two times': ('#define FORCE inline __attribute__((always_inline))\nFORCE int f() { return 1111; }\nFORCE int g() { return f(); }\ninline int h() { return g(); }', 'h() + g()'),
@@ -62,6 +79,11 @@ CASES = { # what: header, where the edit changes 1111 to 2222, and an expression
  'static variable inside the callers': ('#define FORCE inline __attribute__((always_inline))\nstruct S { FORCE int f() const; };\ninline int S::f() const { static int a = 1111; return a; }', 'S().f()'),
  'function inside a flat function': ('inline int f() { return 1111; }\n__attribute__((flatten)) inline int g() { return f(); }', 'g() + f()'),
  'function inside one statement': ('inline int f() { return 1111; }\ninline int g() { [[clang::always_inline]] return f(); }', 'g() + f()'),
+ 'method with a namesake in another class': ('struct R { int f() { return 5; } };\nstruct S { int f() { return 1111; } };', 'S().f() + R().f()'),
+ 'method of a class with a name from a macro': ('#define NAME S\nstruct R { int f() { return 5; } };\nstruct NAME { int f() { return 1111; } };', 'S().f() + R().f()'),
+ 'method of a class without a name': ('typedef struct { int f() { return 1111; } } S;\nstruct R { int f() { return 5; } };', 'S().f() + R().f()'),
+ 'method of a base class': ('struct B { int f() { return 1111; } };\nstruct S : B {};\nstruct R { int f() { return 5; } };', 'S().f() + R().f()'),
+ 'methods of two classes from one macro': ('#define BODY { int f() { return 1111; } }\nstruct S BODY;\nstruct R BODY;', 'S().f() + R().f()'),
  'constexpr function': ('constexpr int f() { return 1111; }', '([] { constexpr int k = f(); return k; }())'),
  'constexpr method in an array size': ('struct S { static constexpr int f() { return 1111; } };\nstruct A { char a[S::f()]; };', 'int(sizeof(A))'),
  'deduced return type': ('inline auto f() { return 1111; }', 'f()'),
@@ -108,7 +130,8 @@ def case(item):
     if right[0] == right[1]: return f'BAD CASE {what}: the edit changes nothing'
     for turn in range(5): # the old text, the new, the old after the check of the server, the new, and the old at once
         set_header((header, new)[turn % 2])
-        r = run([cwk, '-v', '-j', '8', '-objdir', 'o', '-o', 'app', '--', level, *flags, '-w', *files]); got = run(['./app']).stdout if not r.returncode else r.stderr[-200:]
+        r = run([cwk, '-v', '-j', '8', '-objdir', 'o', '-o', 'app', '--', *level.split('+'), *flags, '-w', *files]); got = run(['./app']).stdout if not r.returncode else r.stderr[-200:]
+        write(f'log.{turn + 1}', r.stderr)
         if got != right[turn % 2]: wrong.append(f'build {turn + 1}: {got.strip()} instead of {right[turn % 2].strip()}')
         if turn < 3: time.sleep(1.5)
     run([cwk, '-stop', '-objdir', 'o'])

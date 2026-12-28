@@ -121,10 +121,10 @@ printf '#include "h.h"\n#pragma pack(1)\n#define X(n) std::cout << #n " " << f_#
 for i in $(seq 60); do echo "#include \"h.h\"
 #define X(n) + f_##n()
 int g$i() { return 0 CASES(X); }"; done | split -l 3 --additional-suffix=.cc - g
-F="-std=c++17 -O0 -w"; $clang $F ./*.cc -o ref 2> log || { head -20 log; exit 1; }; $CWK_RUN ./ref > ref.txt
+F="-std=c++17 ${LEVEL:--O0} -w"; $clang $F ./*.cc -o ref 2> log || { head -20 log; exit 1; }; $CWK_RUN ./ref > ref.txt
 bad=0
 for mode in "" "-once"; do
-  $cwk -stop -objdir o > stop.log 2>&1; rm -rf o app; $cwk $mode -v -objdir o -o app -- $F $CWK_FLAGS ./*.cc > log 2>&1 || { grep -m5 error log; bad=1; }
+  $cwk -stop -objdir o > stop.log 2>&1; rm -rf o app; $cwk $mode -v -j 8 -objdir o -o app -- $F $CWK_FLAGS ./*.cc > log 2>&1 || { grep -m5 error log; bad=1; }
   grep -qE 'layers.* [1-9]:' log || { echo "WRONG: no headers were shared"; bad=1; }
   $CWK_RUN ./app > app.txt; diff ref.txt app.txt > diff.txt && echo "right: $(wc -l < app.txt) cases" || { echo "WRONG:"; join ref.txt app.txt | awk '$2 != $3 { print "  " $1 ": " $3 " instead of " $2 }'; bad=1; }
   grep -m3 'again,' log && { echo "WRONG: files compiled twice"; bad=1; }

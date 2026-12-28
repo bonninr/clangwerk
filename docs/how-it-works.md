@@ -25,11 +25,22 @@ After an edit, the server compares the new text with the last build and compiles
 | Other change in a source file | The file, on several threads if large |
 | Header | Files that mention a changed name |
 
-The new code of an edited function goes into a second object file, with a jump from the old code. A low-priority recompile of all dependent files starts after linking. It replaces these shortcuts, so the object files match a full build again. Until then, line numbers below the edit can be off. `-exact` recompiles everything before linking.
+In a debug build, the new code of an edited function goes into a second object file, with a jump from the old code. A low-priority recompile of all dependent files starts after linking. It replaces these shortcuts, so the object files match a full build again. Until then, line numbers below the edit can be off. `-exact` recompiles everything before linking.
+
+## Optimised builds
+
+With `-O1` and above, LLVM optimises the code and generates the machine code. This takes most of the time of a build, so Clangwerk avoids repeating it:
+
+- One file compiles each function that is too large for inlining. Smaller ones stay in every file that uses them until the inliner has run. Then one file keeps the copy that remains.
+- Several processes share a large file. Each one optimises some of its functions and can inline the others. Clangwerk keeps the machine code of each part under a hash of its input. Parts without changes need no work.
+- Each file keeps its code from before the optimiser. After an edit of a function body, Clang compiles that function alone and puts it into the kept code.
+- The optimiser reports which functions it inlined and what it assumed about others. Clangwerk stores this next to each object file. After an edit, LLVM optimises only the changed function and the functions that contain or rely on it. Their machine code replaces the old one in the object file.
+- An edited function body in a header goes to every file that inlines the function. The parsed headers stay in memory for the answer and load again after it.
+- A file that compiles again can lack a function that other files need. Clangwerk then takes it from the last object file.
 
 ## Code generation
 
-TPDE generates machine code in a single pass and handles most files. LLVM does the rest, including builds with `-g`, because TPDE writes no debug information. mold links the program.
+In a debug build, TPDE generates machine code in a single pass and handles most files. LLVM does the rest, including builds with `-g`, because TPDE writes no debug information. mold links the program.
 
 ## Memory
 
@@ -51,12 +62,18 @@ Measurements on RocksDB ruled out these ideas:
 
 ## Source
 
-The compiler is about 4,000 lines of C++ in four files, plus the patches:
+The compiler is about 8,000 lines of C++ in ten files, plus the patches:
 
 | File | Purpose |
 |---|---|
 | `src/cwk.cpp` | Server, layers and compilers |
 | `src/names.h` | Which files a header change affects |
-| `src/part.h` | Function-level compilation |
+| `src/part.h` | Function-level compilation in debug builds |
+| `src/stored.h` | Function-level compilation in optimised builds |
+| `src/changed.h` | Which optimised functions an edit affects |
+| `src/start_up.h` | Header variables that start-up code sets |
+| `src/keep.h` | Functions taken from the last object file |
+| `src/join.h` | Joins the parts of a file |
+| `src/coff.h` | Object files of Windows programs |
 | `src/memory.h` | Allocator |
 | `patches/` | Four patches for Clang and LLVM, one for TPDE |

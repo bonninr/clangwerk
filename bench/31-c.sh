@@ -29,8 +29,8 @@ printf '#include "c.h"\nint seen;\nint seen;\nint area(struct point *p) { int *k
 printf '#include "c.h"\nextern int seen;\nint sum(int a, int b);\nint sum(a, b) int a, b; { return a + b; }\nint total(void) { count(); return seen * 10 + count(); }\n' > b.c
 printf '#include <stdio.h>\n#include "c.h"\nint main(void) { struct point p = { .new = 6, .class = 7 }; printf("%%d %%d %%ld\\n", area(&p), total(), __STDC_VERSION__); return 0; }\n' > main.c
 printf '#include <iostream>\n#include "cpp.h"\nint main() { std::cout << sum(40, 2) << " " << total() << " " << __cplusplus << "\\n"; }\n' > main.cc
-C(){ "$cwk" -objdir o1 -o app1 -- -Wno-deprecated-non-prototype -std=gnu99 -O0 main.c a.c b.c 2>&1 && ./app1; }
-M(){ "$cwk" -objdir o2 -o app2 -- -Wno-deprecated-non-prototype -std=gnu99 -std=c++20 -O0 main.cc a.c b.c 2>&1 && ./app2; }
+C(){ "$cwk" -objdir o1 -o app1 -- -Wno-deprecated-non-prototype -std=gnu99 ${LEVEL:--O0} main.c a.c b.c 2>&1 && ./app1; }
+M(){ "$cwk" -objdir o2 -o app2 -- -Wno-deprecated-non-prototype -std=gnu99 -std=c++20 ${LEVEL:--O0} main.cc a.c b.c 2>&1 && ./app2; }
 is "C program" "$(C)" "42 12 199901"
 is "C++ program with C files" "$(M)" "42 2 202002"
 is "no C++ library in a C program" "$(readelf -d app1 | grep -c libstdc++)" 0
@@ -56,6 +56,6 @@ is "servers ended" "$(ls o1/cwk.sock o2/cwk.sock o2/c/cwk.sock 2>/dev/null | wc 
 sed -i 's/{ .new = 6/{ .new = 5/' main.c; sed -i 's/sum(40, 2)/sum(50, 2)/' main.cc
 is "new server, C" "$(C)" "35 106 199901"
 is "new server, both" "$(M)" "53 6 202002"
-"$cwk" -once -objdir o3 -o app3 -- -Wno-deprecated-non-prototype -std=gnu99 -std=c++20 -O0 main.cc a.c b.c 2>&1
+"$cwk" -once -objdir o3 -o app3 -- -Wno-deprecated-non-prototype -std=gnu99 -std=c++20 ${LEVEL:--O0} main.cc a.c b.c 2>&1
 is "one call without a server" "$(./app3)" "53 6 202002"
 "$cwk" -stop -objdir o1 -- main.c; "$cwk" -stop -objdir o2 -- main.cc a.c; cd /; rm -rf "$d"; exit $bad

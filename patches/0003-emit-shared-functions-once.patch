@@ -29,7 +29,7 @@ index a910e5e..7179911 100644
 +namespace clang {
 +/// Set by a tool that compiles all files of a program. Returns true if another
 +/// file emits the function with this name, so that a declaration is enough.
-+bool (*EmittedElsewhere)(llvm::StringRef MangledName) = nullptr;
++bool (*EmittedElsewhere)(llvm::StringRef MangledName, const FunctionDecl *FD) = nullptr;
 +
 +/// See Sema::PerformPendingInstantiations.
 +extern void (*InstantiateNow)(FunctionDecl *FD);
@@ -54,7 +54,7 @@ index a910e5e..7179911 100644
 +  return EmittedElsewhere && FD && !FD->hasAttr<AlwaysInlineAttr>() &&
 +         !FD->isMultiVersion() &&
 +         CGM.getFunctionLinkage(GD) == llvm::GlobalValue::LinkOnceODRLinkage &&
-+         EmittedElsewhere(CGM.getMangledName(GD));
++         EmittedElsewhere(CGM.getMangledName(GD), FD);
 +}
 +
 +/// Functions in use whose body is still to be instantiated.

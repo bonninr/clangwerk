@@ -2,10 +2,11 @@
 # Usage: 29-popular.py fetch|test DIR NAMES.txt [OUT.json]
 # NAMES.txt has one GitHub owner/name per line. It was written before the first run, and every result counts
 # A project is skipped if it does not configure with CMake, or if Clang fails on 5 % of the files of its largest target
-# Environment: CLANG, FTLC, CWK, JOBS, FTLC_FLAGS (paths of installed libraries)
+# Environment: CLANG, FTLC, CWK, JOBS, LEVEL (-O0), FTLC_FLAGS (paths of installed libraries)
 import collections, concurrent.futures, json, os, re, shlex, shutil, subprocess, sys, time
 
 stage, base, names = sys.argv[1], os.path.abspath(sys.argv[2]), open(sys.argv[3]).read().split()
+LEVEL = os.environ.get('LEVEL', '-O0')
 CLANG, FTLC, CWK = os.environ.get('CLANG', '/root/llvm-rel/bin/clang++'), os.environ.get('FTLC', 'ftlc'), os.environ.get('CWK', 'cwk')
 JOBS, LIMIT = int(os.environ.get('JOBS', os.cpu_count())), 1000
 os.makedirs(base, exist_ok=True)
@@ -69,13 +70,13 @@ def test(name):
     flags, files = largest_target(name)
     if not files: return {'skipped': 'no C++ files'}
     total = len(files); files = files[:LIMIT]
-    refused = each(lambda k: [CLANG, *flags, '-O0', '-w', '-fsyntax-only'], files, b)
+    refused = each(lambda k: [CLANG, *flags, LEVEL, '-w', '-fsyntax-only'], files, b)
     if len(refused) > len(files) * .05: return {'skipped': f'Clang compiles {len(files) - len(refused)} of {len(files)} files', 'why': next(iter(refused.values()))}
     files = [f for f in files if f not in refused]
     o = d + '/o'; shutil.rmtree(o, ignore_errors=True); os.mkdir(o)
-    ftlc = each(lambda k: [FTLC, '-j', '1', '-c', '-O0', '-w', *flags, *shlex.split(os.environ.get('FTLC_FLAGS', '')), '-o', f'{o}/{k}.f.o'], files, b)
+    ftlc = each(lambda k: [FTLC, '-j', '1', '-c', LEVEL, '-w', *flags, *shlex.split(os.environ.get('FTLC_FLAGS', '')), '-o', f'{o}/{k}.f.o'], files, b)
     # Files of one target may not form a program, so the objects count and not the link.
-    _, text = run([CWK, '-once', '-objdir', o + '/cwk', '-o', o + '/app', '--', *flags, '-O0', '-w', *files], 300, cwd=b, env={**os.environ, 'CWK_CACHE': '', 'CWK_WHOLE': '1'})  # one object for each file
+    _, text = run([CWK, '-once', '-objdir', o + '/cwk', '-o', o + '/app', '--', *flags, LEVEL, '-w', *files], 300, cwd=b, env={**os.environ, 'CWK_CACHE': '', 'CWK_WHOLE': '1'})  # one object for each file
     missing = [f for k, f in enumerate(files) if not os.path.exists(f'{o}/cwk/{k}.o')]
     commit = run(['git', '-C', d + '/src', 'rev-parse', '--short', 'HEAD'], 20)[1].strip()
     shutil.rmtree(o, ignore_errors=True)
