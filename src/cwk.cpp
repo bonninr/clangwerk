@@ -2898,7 +2898,7 @@ static void use_large_pages_for_code() {
 // ---------------------------------------------------------------------------------------------
 // The server: layers
 
-static int open_pidfd(pid_t p) { return syscall(SYS_pidfd_open, p, 0); }
+static int open_pidfd(pid_t p) { return syscall(434 /*SYS_pidfd_open, which older headers do not have*/, p, 0); }
 
 // Waits for an answer of a layer. Returns 0 if the layer ended instead.
 static char answer(int i) {
