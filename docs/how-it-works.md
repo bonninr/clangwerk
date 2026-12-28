@@ -51,12 +51,13 @@ Measurements on RocksDB ruled out these ideas:
 
 ## Source
 
-The compiler is about 4,000 lines of C++ in four files, plus the patches:
+The compiler is about 4,500 lines of C++ in six files, plus the patches:
 
 | File | Purpose |
 |---|---|
 | `src/cwk.cpp` | Server, layers and compilers |
 | `src/names.h` | Which files a header change affects |
 | `src/part.h` | Function-level compilation |
+| `src/start_up.h` | Header variables that start-up code sets |
 | `src/memory.h` | Allocator |
 | `patches/` | Four patches for Clang and LLVM, one for TPDE |

@@ -105,6 +105,7 @@ extern bool FoldingSetSparse; // patches/0002
 #include "coff.h"
 #include "names.h"
 #include "part.h"
+#include "start_up.h"
 
 using namespace clang;
 using std::string;
@@ -523,6 +524,7 @@ struct SharedHeaderGuard : PPCallbacks {
     if (!F) return;
     string to = path_of(F->getFileEntry());
     g.included.insert(to);
+    if (start_up::on) start_up::arrivals.push_back({Loc, to});
     if (!risky || SM.getFileID(Loc) != g.first || !g.headers.count(to)) return;
     g.shared->state[g.unit] = Unsafe;
     _exit(0);
@@ -698,6 +700,7 @@ struct IncludeRecorder : PPCallbacks {
     if (!F || g.file >= 0) return;
     FileID from = SM.getFileID(Loc);
     string to = path_of(F->getFileEntry());
+    if (start_up::on && from != g.items_file) start_up::includes[start_up::path(SM, Loc)].insert(to);
     if (from == g.items_file) g.edges += "I\t" + (Angled ? "<" + Name.str() + ">" : "\"" + Name.str() + "\"") + "\t" + to + "\n";
     else if (auto E = SM.getFileEntryRefForID(from)) g.edges += "E\t" + path_of(E->getFileEntry()) + "\t" + to + "\n";
   }
@@ -1088,7 +1091,22 @@ struct ChangesConsumer : MultiplexConsumer {
     changes.functions.push_back({F, *range});
     return false;
   }
+  void release(SourceLocation place) {
+    if (start_up::on && g.file >= 0) start_up::release(g.ci->getSourceManager(), place, [&](Decl *d) { return MultiplexConsumer::HandleTopLevelDecl(DeclGroupRef(d)); });
+  }
+  // A layer cannot keep these back, as nothing says which files need them. So every file depends on the header behind each.
+  void HandleCXXStaticMemberVarInstantiation(VarDecl *V) override {
+    if (start_up::on && g.file < 0 && start_up::has_one(V))
+      for (SourceLocation at : {V->getLocation(), V->getPointOfInstantiation()})
+        if (at.isValid()) g.used.insert(g.ci->getSourceManager().getFileID(g.ci->getSourceManager().getExpansionLoc(at)));
+    MultiplexConsumer::HandleCXXStaticMemberVarInstantiation(V);
+  }
   bool HandleTopLevelDecl(DeclGroupRef D) override {
+    if (start_up::on && g.file < 0 && std::any_of(D.begin(), D.end(), start_up::has_one))
+      return std::all_of(D.begin(), D.end(), [&](Decl *d) {
+        return start_up::keep(g.ci->getSourceManager(), d, [&](Decl *d) { return MultiplexConsumer::HandleTopLevelDecl(DeclGroupRef(d)); });
+      });
+    if (!D.isNull()) release((*D.begin())->getBeginLoc());
     if (share.on) {
       DelayInlineBodies = false;
       return std::all_of(D.begin(), D.end(), [&](Decl *d) { return forward(d); });
@@ -1103,6 +1121,7 @@ struct ChangesConsumer : MultiplexConsumer {
     return MultiplexConsumer::HandleTopLevelDecl(D);
   }
   void HandleTranslationUnit(ASTContext &C) override {
+    release({});
     if (changes.on && !g.ci->getDiagnostics().hasErrorOccurred()) {
       if (std::find(changes.found.begin(), changes.found.end(), false) != changes.found.end()) whole_file("a change outside of functions");
       for (auto &f : changes.functions) {
@@ -2799,6 +2818,7 @@ int main(int argc, char **argv) {
     if (llvm::StringRef f = g.flags[k]; f.consume_front("--target=")) target = f.str();
     else if (f == "-target" && k + 1 < g.flags.size()) target = g.flags[k + 1];
   g.windows = llvm::Triple(llvm::Triple::normalize(target)).isOSBinFormatCOFF();
+  start_up::on = !g.c;
   if (g.windows && g.out == "a.out") g.out = "a.exe";
   else if (g.windows && !g.list_only && !llvm::sys::path::has_extension(g.out)) g.out += ".exe";
   // A server fits one command in one directory, and one build of cwk.
