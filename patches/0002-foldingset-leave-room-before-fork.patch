@@ -1,0 +1,24 @@
+--- a/llvm/lib/Support/FoldingSet.cpp
++++ b/llvm/lib/Support/FoldingSet.cpp
+@@ -222,6 +222,12 @@
+   NumNodes = 0;
+ }
+ 
++namespace llvm {
++/// Grow at a load factor of 1 instead of 2, so that a process forked later finds
++/// room and does not rewrite every node.
++LLVM_ABI bool FoldingSetSparse = false;
++} // namespace llvm
++
+ void FoldingSetBase::GrowBucketCount(unsigned NewBucketCount,
+                                      const FoldingSetInfo &Info) {
+   assert((NewBucketCount > NumBuckets) &&
+@@ -305,7 +311,7 @@
+                                 const FoldingSetInfo &Info) {
+   assert(!N->getNextInBucket());
+   // Do we need to grow the hashtable?
+-  if (NumNodes+1 > capacity()) {
++  if (NumNodes+1 > (FoldingSetSparse ? NumBuckets : capacity())) {
+     GrowHashTable(Info);
+     FoldingSetNodeID TempID;
+     InsertPos = GetBucketFor(Info.ComputeNodeHash(this, N, TempID), Buckets,

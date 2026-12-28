@@ -1,0 +1,4 @@
+work/
+*.new.o
+cwk.o/
+a.out

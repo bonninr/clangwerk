@@ -1,0 +1,178 @@
+diff --git a/clang/lib/CodeGen/CodeGenFunction.cpp b/clang/lib/CodeGen/CodeGenFunction.cpp
+index 7629b42..02ac5f9 100644
+--- a/clang/lib/CodeGen/CodeGenFunction.cpp
++++ b/clang/lib/CodeGen/CodeGenFunction.cpp
+@@ -1403,7 +1403,15 @@ void CodeGenFunction::EmitBlockWithFallThrough(llvm::BasicBlock *BB,
+ /// Tries to mark the given function nounwind based on the
+ /// non-existence of any throwing calls within it.  We believe this is
+ /// lightweight enough to do at -O0.
++namespace clang {
++/// Cleared by a tool that wants the same code for a function in every file,
++/// whatever else the file has generated so far.
++bool InferNoThrow = true;
++} // namespace clang
++
+ static void TryMarkNoThrow(llvm::Function *F) {
++  if (!InferNoThrow)
++    return;
+   // LLVM treats 'nounwind' on a function as part of the type, so we
+   // can't do this on functions that can be overwritten.
+   if (F->isInterposable()) return;
+diff --git a/clang/lib/CodeGen/CodeGenModule.cpp b/clang/lib/CodeGen/CodeGenModule.cpp
+index a910e5e..7179911 100644
+--- a/clang/lib/CodeGen/CodeGenModule.cpp
++++ b/clang/lib/CodeGen/CodeGenModule.cpp
+@@ -3990,6 +3990,63 @@ void CodeGenModule::EmitModuleLinkOptions() {
+   }
+ }
+ 
++namespace clang {
++/// Set by a tool that compiles all files of a program. Returns true if another
++/// file emits the function with this name, so that a declaration is enough.
++bool (*EmittedElsewhere)(llvm::StringRef MangledName) = nullptr;
++
++/// See Sema::PerformPendingInstantiations.
++extern void (*InstantiateNow)(FunctionDecl *FD);
++} // namespace clang
++
++/// Without virtual bases, a complete constructor or destructor is replaced by
++/// the base one, so that no file has a function with its name.
++static GlobalDecl getEmittedVariant(GlobalDecl GD) {
++  const auto *MD = dyn_cast<CXXMethodDecl>(GD.getDecl());
++  if (!MD || MD->getParent()->getNumVBases())
++    return GD;
++  if (isa<CXXConstructorDecl>(MD) && GD.getCtorType() == Ctor_Complete)
++    return GD.getWithCtorType(Ctor_Base);
++  if (isa<CXXDestructorDecl>(MD) && GD.getDtorType() == Dtor_Complete)
++    return GD.getWithDtorType(Dtor_Base);
++  return GD;
++}
++
++/// Whether another file emits this function. Any file that uses it could.
++static bool isEmittedElsewhere(CodeGenModule &CGM, GlobalDecl GD) {
++  const auto *FD = dyn_cast<FunctionDecl>(GD.getDecl());
++  return EmittedElsewhere && FD && !FD->hasAttr<AlwaysInlineAttr>() &&
++         !FD->isMultiVersion() &&
++         CGM.getFunctionLinkage(GD) == llvm::GlobalValue::LinkOnceODRLinkage &&
++         EmittedElsewhere(CGM.getMangledName(GD));
++}
++
++/// Functions in use whose body is still to be instantiated.
++static std::vector<GlobalDecl> UninstantiatedDecls;
++
++static FunctionDecl *getPendingInstantiation(const Decl *D) {
++  for (auto *FD : cast<FunctionDecl>(D)->redecls())
++    if (FD->instantiationIsPending())
++      return FD;
++  return nullptr;
++}
++
++/// Instantiates a function that is in use, unless another file emits it. Sema
++/// then hands the definition to EmitGlobal.
++static void instantiateUsed(CodeGenModule &CGM, GlobalDecl GD) {
++  FunctionDecl *FD = getPendingInstantiation(GD.getDecl());
++  if (!FD || FD->isDefined())
++    return;
++  GlobalDecl Emitted = getEmittedVariant(GD);
++  if (!isEmittedElsewhere(CGM, Emitted)) {
++    FD->setInstantiationIsPending(false);
++    InstantiateNow(FD);
++  } else if (Emitted != GD) {
++    CGM.addReplacement(CGM.getMangledName(GD),
++                       cast<llvm::Constant>(CGM.GetAddrOfGlobal(Emitted)));
++  }
++}
++
+ void CodeGenModule::EmitDeferred() {
+   // Emit deferred declare target declarations.
+   if (getLangOpts().OpenMP && !getLangOpts().OpenMPSimd)
+@@ -4008,6 +4065,15 @@ void CodeGenModule::EmitDeferred() {
+     assert(DeferredVTables.empty());
+   }
+ 
++  // Instantiating a function can lead to vtables, and the other way round.
++  while (!UninstantiatedDecls.empty()) {
++    GlobalDecl D = UninstantiatedDecls.back();
++    UninstantiatedDecls.pop_back();
++    instantiateUsed(*this, D);
++    if (!DeferredVTables.empty())
++      EmitDeferredVTables();
++  }
++
+   // Emit CUDA/HIP static device variables referenced by host code only.
+   // Note we should not clear CUDADeviceVarODRUsedByHost since it is still
+   // needed for further handling.
+@@ -4063,6 +4129,9 @@ void CodeGenModule::EmitDeferred() {
+         continue;
+     }
+ 
++    if (getEmittedVariant(D) == D && isEmittedElsewhere(*this, D))
++      continue;
++
+     // We should call GetAddrOfGlobal with IsForDefinition set to true in order
+     // to get GlobalValue with exactly the type we need, not something that
+     // might had been created for another decl with the same mangled name but
+@@ -4092,7 +4161,8 @@ void CodeGenModule::EmitDeferred() {
+     // If we found out that we need to emit more decls, do that recursively.
+     // This has the advantage that the decls are emitted in a DFS and related
+     // ones are close together, which is convenient for testing.
+-    if (!DeferredVTables.empty() || !DeferredDeclsToEmit.empty()) {
++    if (!DeferredVTables.empty() || !DeferredDeclsToEmit.empty() ||
++        !UninstantiatedDecls.empty()) {
+       EmitDeferred();
+       assert(DeferredVTables.empty() && DeferredDeclsToEmit.empty());
+     }
+@@ -5694,6 +5764,8 @@ llvm::Constant *CodeGenModule::GetOrCreateLLVMFunction(
+           }
+         }
+       }
++      if (InstantiateNow && getPendingInstantiation(D))
++        UninstantiatedDecls.push_back(GD);
+     }
+   }
+ 
+diff --git a/clang/lib/Sema/SemaTemplateInstantiateDecl.cpp b/clang/lib/Sema/SemaTemplateInstantiateDecl.cpp
+index c2e9062..2a1aed3 100644
+--- a/clang/lib/Sema/SemaTemplateInstantiateDecl.cpp
++++ b/clang/lib/Sema/SemaTemplateInstantiateDecl.cpp
+@@ -7253,6 +7253,31 @@ NamedDecl *Sema::FindInstantiatedDecl(SourceLocation Loc, NamedDecl *D,
+   return D;
+ }
+ 
++namespace clang {
++/// Set by a tool that wants template functions instantiated only when CodeGen
++/// needs their body. CodeGen then calls this.
++void (*InstantiateNow)(FunctionDecl *FD) = nullptr;
++} // namespace clang
++
++/// Whether CodeGen will ask for the body of this function if it needs it.
++static bool waitsForCodeGen(FunctionDecl *FD) {
++  // Sema checks that functions without external linkage are defined.
++  if (!InstantiateNow || !FD->isExternallyVisible() || FD->isConstexpr() ||
++      FD->isMultiVersion() ||
++      FD->getReturnType()->isUndeducedType())
++    return false;
++  switch (FD->getTemplateSpecializationKind()) {
++  case TSK_ImplicitInstantiation:
++    return true;
++  case TSK_ExplicitInstantiationDeclaration:
++    // Without optimization, only the body of such a function is of use.
++    return !FD->hasAttr<AlwaysInlineAttr>() &&
++           !FD->getReturnType()->getContainedAutoType();
++  default:
++    return false;
++  }
++}
++
+ void Sema::PerformPendingInstantiations(bool LocalOnly, bool AtEndOfTU) {
+   std::deque<PendingImplicitInstantiation> DelayedImplicitInstantiations;
+   while (!PendingLocalImplicitInstantiations.empty() ||
+@@ -7273,6 +7298,8 @@ void Sema::PerformPendingInstantiations(bool LocalOnly, bool AtEndOfTU) {
+     if (FunctionDecl *Function = dyn_cast<FunctionDecl>(Inst.first)) {
+       bool DefinitionRequired = Function->getTemplateSpecializationKind() ==
+                                 TSK_ExplicitInstantiationDefinition;
++      if (!LocalInstantiation && waitsForCodeGen(Function))
++        continue;
+       if (Function->isMultiVersion()) {
+         getASTContext().forEachMultiversionedFunctionVersion(
+             Function,

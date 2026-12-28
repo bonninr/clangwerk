@@ -1,0 +1,147 @@
+# Measurements
+
+Date: 27-28 December 2026. Machine: Ryzen 9 5950X, 32 threads, 128 GB, Ubuntu 24.04 container (rented).
+Project: RocksDB 10.10.1, 351 files, `-O0` unless stated. Compilers: Clang 23.1.8, FTLC 0.4.28, TPDE 0f48fc6.
+All builds of the same program gave the same output. Scripts: `bench/`.
+
+## Clean build
+
+| Build | Wall time | CPU |
+|---|---|---|
+| Clang (apt package) | 55.9 s | 1,646 s |
+| Clang + PCH | 9.35 s | 244 s |
+| Clang + PCH, with patch 0001 | 7.25 s | 182 s |
+| Clang + PCH + TPDE | 8.6 s | 225 s |
+| cwk, one process per file, from nothing | 7.8 s | 90 s |
+| cwk, shared headers already loaded | 3.5 s | 86 s |
+| cwk with patches 0001-0003, Clang built with PGO and ThinLTO, from nothing | 4.0 s | 47 s in the compilers |
+| The same with patch 0004, from nothing | 3.3 s | 52 s in the compilers |
+| The same, all objects deleted, headers loaded | 2.8 s | 54 s in the compilers |
+| FTLC, 350 files | 2.05 s | 4.0 s |
+| Clang `-O3`, 353 files | 69.2 s | 2,029 s |
+| FTLC `-O3`, 350 files | 2.65 s | 10.6 s |
+
+- The PCH rows leave out the 5 s that build the PCH.
+- The FTLC builds leave out `backup_engine.cc`.
+- The first two cwk rows use Clang without profile-guided optimisation.
+
+### What each step gave, from nothing
+
+Same machine, same day, two to four runs each. CPU is the time of the compilers, without the header processes.
+
+| Step | Clang without PGO | Clang with PGO and ThinLTO | CPU with PGO |
+|---|---|---|---|
+| Layers of shared headers | 7.8 s | 5.42 s | 48 + 18 s |
+| Functions from headers generated once for the program | 6.95 s | 4.79 s | 34 + 16 s |
+| Files start while headers load, memory back on large pages | 6.58 s | not measured | |
+| Template functions instantiated on demand | 5.68 s | 3.94-4.04 s | 35 + 12 s |
+| Inline functions from headers read on demand | 4.85 s | 3.37-3.42 s | 39 + 11 s |
+| Template functions read on demand too | 4.72 s | 3.29-3.31 s | 41 + 11 s |
+
+- CPU is given as user + kernel.
+- Loading the shared headers takes 1.29 s of the 3.3 s, on one thread. It was 2.04 s before patch 0004.
+
+## Edits, end to end
+
+Time of the whole command, from the call to the linked program. Clang inside cwk is built with PGO and ThinLTO.
+
+| Case | Compiled before the answer | cwk | FTLC |
+|---|---|---|---|
+| Nothing changed | 0 | 0.03 s | 0.03 s |
+| `util/coding.cc`, body of a function | 1 | 0.14 s | 2.09 s |
+| `cache/lru_cache.cc`, body of a function | 1 | 0.16 s | |
+| `db/memtable.cc`, body of a function | 1 | 0.17 s | |
+| `db/compaction/compaction_job.cc`, body of a function | 1 | 0.21 s | 2.08 s |
+| `options/options_helper.cc`, body of a function | 1 | 0.24 s | |
+| `table/block_based/block_based_table_reader.cc`, body of a function | 1 | 0.34 s | |
+| `db/db_impl/db_impl.cc`, body of a function | 1 | 0.20 s | 2.09 s |
+| `db/version_set.cc`, body of a function | 1 | 0.23 s | 2.10 s |
+| `db/db_impl/db_impl.cc`, anything else | 1 | 0.73 s | 2.09 s |
+| `db/version_set.cc`, anything else | 1 | 0.76 s | 2.10 s |
+| `util/coding.h`, new function | 0 of 218 | 0.03 s | 2.09 s |
+| `util/coding.h`, body of `PutFixed32` | 1 of 218 | 0.17 s | 2.09 s |
+| `include/rocksdb/slice.h`, body of `starts_with` | 2 of 328 | 0.45 s | |
+| `db/version_set.h`, new method | 0 of 99 | 0.03 s | 2.09 s |
+| `db/version_set.h`, body of a method | 2 of 100 | 0.63 s | 2.09 s |
+| `db/compaction/compaction_job.h`, new member | 4 of 64 | 0.65 s | |
+| `include/rocksdb/options.h`, comment | 0 of 274 | 0.03 s | |
+| `monitoring/instrumented_mutex.h`, new member | 178 of 178 | 3.24 s | |
+| `util/fastrange.h`, body of `Fn` | 81 of 229 | 4.50 s | |
+| Everything, from nothing | 351 | 3.3 s | 2.05 s |
+
+- `.cc` rows are the middle of three runs, header rows are single runs. FTLC figures are the middle of three edits, for any edit of the file. Empty cells were not measured.
+- The rows for headers and "anything else" are from before patch 0004.
+- If only bodies of functions changed, cwk compiles just those functions (`src/part.h`). The old code of each one starts with a jump to the new one. The whole file compiles in the background right after the answer, and then the object is again what a build from nothing makes.
+- Until then, line numbers in functions that did not change can be those of before the edit.
+- Of the 0.14-0.34 s, linking takes 0.11 s.
+- After a header edit, cwk compiles the files that can notice it, answers, and compiles the other files that include the header in the background.
+- The last two header rows are wide cases, where most of the time goes into compiling many files: a type that most classes contain, and a function that a template of many files is built on.
+
+## Building itself
+
+cwk compiles its own source, one file of 2,100 lines that includes Clang and LLVM, and links it with the static Clang,
+LLVM and TPDE libraries (`bench/22-self.sh`). The cwk that comes out builds RocksDB, and that program gives the same output.
+
+| Case | Time |
+|---|---|
+| Optimised build with Clang and lld, for comparison | 17-18 s |
+| Unoptimised with cwk, from nothing | 7.0 s |
+| Unoptimised with cwk, after an edit of a function body | 0.29-0.30 s |
+| Unoptimised with cwk, after any other edit | 2.5-2.9 s |
+| RocksDB from nothing with the unoptimised cwk | 7.4 s |
+
+## Same program
+
+The objects of two builds are compared function by function, taking the copy that the linker keeps (`bench/objcheck.cpp`,
+`bench/objsame.py`). Stack slots, labels and direct or indirect addresses count by role, not by number.
+
+| Comparison | Shared functions and variables | Local ones | Different |
+|---|---|---|---|
+| Each function once, against every file with its own copies | 76,313 | 14,505 | 0 |
+| Every file from the last layer, against the first build | 76,313 | 14,408 | 0 |
+
+- Both rows were repeated with patch 0004, with the same result: 0 different.
+- 42 random edits of function bodies in all files (`bench/25-parts.py`), 41 of them compiled function by function: the program gave the right answer after each one. After the confirmation, no function differs from a build from nothing.
+- 55 edits of a file with static variables, lambdas, exceptions, threads and virtual functions (`bench/26-part-cases.py`): the same output as a whole compile each time.
+- A file also initialises its own copy of `static` variables from shared headers that it does not include. This start-up
+  code is the one known difference to plain Clang, and it is left out of the second row.
+
+## Program
+
+| | write 1M | read 1M | scan | Size, stripped |
+|---|---|---|---|---|
+| Clang `-O3`, AVX2 | 1.55-1.86 s | 2.89-2.90 s | 0.120 s | 10.2 MB |
+| FTLC `-O3`, AVX2 | 1.61-1.64 s | 2.94-3.08 s | 0.145 s | 7.5 MB |
+| FTLC `-O3`, x86-64 | 1.63-1.88 s | 3.00-3.05 s | 0.142 s | 7.4 MB |
+
+## Findings
+
+- **Same Clang, better build**: the official LLVM package compiles single files 1.7 times faster than the apt package.
+- **TPDE alone saves little**: about 2 % of a build without a PCH. Reading C++ takes nearly all the time.
+- **Lexing is 2.4 % of a file**, the ceiling for AVX2 in that part.
+- **Repeated code**: 351 files emit 218,913 inline and template functions, 66,025 of them different.
+- **PCH gap in Clang**: virtual functions of templates used in a PCH are instantiated again in every file. Patch 0001 adds one line and saves 25 % of the CPU time.
+- **Errors in unused header functions**: with patch 0004, an inline function in a header is only read when a file uses it or when the server is idle. An error in one that no file uses does not stop the build and appears in `layers.log`.
+- **How many files must share a header to load it early hardly matters**: from 5 to 32 of 351 files, a build takes 3.25-3.46 s. At 48 it takes 16 s.
+- **Class templates are instantiated again in each file**: 186,650 times for 91,475 classes, 22 s of CPU without PGO. 11.6 s of it is repeated work.
+- **Huge pages** cut the cost of forking 32 processes from 0.42 s to 0.16 s.
+- **One process per file costs little**: 82 s of CPU, beside 75 s when files share a process, and each file stays isolated.
+- **Too many shared headers break a file**: with 359 headers, `block_based_table_reader.cc` specialises a template that a shared header already used. 165 headers work.
+
+- **Template instantiation was 1 s of the header phase**: on demand, a template function is instantiated by the one file that emits it.
+- **Function bodies are 40 % of reading the shared headers**: 1.78 s with them, 1.07 s without.
+- **Starting files early gives only 3 %**: one header brings in most of the others, and 31 busy threads slow the header thread by 40 %. With 8 or 14 files beside it, it keeps its speed.
+- **Large pages break up**: a layer that writes to memory it shares with the one before splits its 2 MB pages. Merging them again takes 0.07 s and saves 4 % of the compile phase.
+- **Clang on large pages** saves 2 %.
+- **Kernel time is work, not waiting for locks**: it grows by the same factor as user time from 8 to 32 jobs.
+
+## Where a large file spends its time
+
+Clang (PGO, ThinLTO) with a PCH, one thread, middle of three runs. Each column includes the ones before it.
+
+| File | Without function bodies | All parsed | With LLVM IR | With LLVM machine code |
+|---|---|---|---|---|
+| `db/db_impl/db_impl.cc` | 0.11 s | 0.81 s | 1.34 s | 1.79 s |
+| `db/version_set.cc` | 0.12 s | 0.74 s | 1.19 s | 1.60 s |
+| `table/block_based/block_based_table_reader.cc` | 0.14 s | 0.49 s | 0.72 s | 0.94 s |
+| `db/compaction/compaction_job.cc` | 0.08 s | 0.34 s | 0.60 s | 0.78 s |

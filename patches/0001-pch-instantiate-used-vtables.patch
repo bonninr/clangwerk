@@ -1,0 +1,14 @@
+diff --git a/clang/lib/Sema/Sema.cpp b/clang/lib/Sema/Sema.cpp
+index 5a7dfb1..12dcf57 100644
+--- a/clang/lib/Sema/Sema.cpp
++++ b/clang/lib/Sema/Sema.cpp
+@@ -1319,6 +1319,9 @@ void Sema::ActOnEndOfTranslationUnit() {
+     LateParsedInstantiations.clear();
+ 
+     if (LangOpts.PCHInstantiateTemplates) {
++      // Used vtables mark their virtual members as used, and those can be
++      // templates that every user of the PCH would instantiate again.
++      DefineUsedVTables();
+       llvm::TimeTraceScope TimeScope("PerformPendingInstantiations");
+       PerformPendingInstantiations();
+     }
