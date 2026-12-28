@@ -1,6 +1,6 @@
 # Building Clangwerk
 
-Clangwerk runs on Linux, and it can build programs for Windows. On Windows and macOS, use WSL2 or a virtual machine. We test on Ubuntu 24.04, a Raspberry Pi 5 and Windows 10.
+Clangwerk runs on Linux and on macOS with Apple silicon, and on Linux it can build programs for Windows. On Windows, use WSL2. On a Mac with an Intel processor, use a virtual machine. We test on Ubuntu 24.04, a Raspberry Pi 5, Windows 10 and macOS.
 
 | System | Method | State |
 |---|---|---|
@@ -12,6 +12,8 @@ Clangwerk runs on Linux, and it can build programs for Windows. On Windows and m
 | Ubuntu 22.04, RHEL 9 | Container | Untested |
 | Windows 10 | WSL2 | Tested |
 | Windows 11 | WSL2 | Untested |
+| macOS 26 on Apple silicon | Native, with `macos.sh` | Experimental |
+| macOS 15 on Apple silicon | Native, with `macos.sh` | Experimental |
 | macOS on Intel | Virtual machine | Untested |
 | arm64 Linux | Built on x86-64 Linux | Experimental |
 | Programs for Windows | Built on Linux or WSL2 | Experimental |
@@ -124,6 +126,26 @@ sudo apt install g++-14-aarch64-linux-gnu qemu-user-static
 ```
 
 Copy the content of `work-arm64/out` to `/usr/local` on the arm64 machine and install `mold` and `g++` there. The processor needs Armv8.1, which a Raspberry Pi 5 has and a Raspberry Pi 4 does not.
+
+## macOS on Apple silicon
+
+`macos.sh` builds a native version with the Clang of the Xcode command line tools. It takes the options `--prefix`, `--work` and `-j` of `build.sh`.
+
+```sh
+xcode-select --install
+brew install cmake ninja
+git clone https://github.com/bonninr/clangwerk && cd clangwerk
+./macos.sh
+```
+
+| | On macOS |
+|---|---|
+| Machine code | LLVM |
+| Linker | The one of Xcode |
+| Smallest unit after an edit | A file |
+| Optimization levels | `-O0`. Builds with `-O2` do not finish yet |
+| Output | Programs. Shared libraries are not supported yet |
+| Frameworks | `-framework NAME` among the flags, tested on macOS 15 |
 
 ## macOS on Intel
 
