@@ -39,7 +39,7 @@ jobs:
           dnf install -yq epel-release && dnf install -yq ccache git zstd xz python3.12 gcc-toolset-13-gcc-c++
           dnf install -yq ninja-build || pipx install ninja
           export PATH=/opt/rh/gcc-toolset-13/root/usr/bin:$PATH; echo /opt/rh/gcc-toolset-13/root/usr/bin >> "$GITHUB_PATH" # the newest one that Clang 23 looks for
-          curl -fsSL "https://github.com/rui314/mold/releases/download/v3.1.0/mold-3.1.0-${{ matrix.cpu }}-linux.tar.gz" | tar -xz --strip-components=1 -C /usr/local
+          dnf install -yq mold # the one in the package needs a newer system on arm64
           c++ --version | sed -n 1p; cmake --version | sed -n 1p; ninja --version; mold --version; python3 --version; ldd --version | sed -n 1p; nproc; free -g; df -h .
       - name: Restore the compiler cache
         id: cache

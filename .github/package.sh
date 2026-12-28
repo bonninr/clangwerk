@@ -27,5 +27,7 @@ for d in spdlog fadec disarm; do cp "$work/tpde/deps/$d/LICENSE" "$licences/$d.t
 find "$top/$mold" -name 'LICENSE*' -exec cp {} "$licences/mold.txt" \; -quit
 cp "$here/README.md" "$dir/"
 tar -C "$top" --owner=0 --group=0 --sort=name -c "$name" | xz -T0 -6 > "$out/$name.tar.xz"
+mv "$dir/lib/cwk/bin/ld.mold" "$work/ld.mold.packed"; mold_program=$work/ld.mold.packed
 rm -rf "$top"; cd "$out" && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256" && ls -l "$name"*
-echo "needs glibc $(objdump -T "$prefix/bin/cwk" "$prefix/lib/cwk/bin/clang" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1), $(objdump -T "$prefix/bin/cwk" "$prefix/lib/cwk/bin/clang" | grep -o 'GLIBCXX_[0-9.]*' | sort -Vu | tail -1)"
+needs() { objdump -T "$prefix/bin/cwk" "$prefix/lib/cwk/bin/clang" "$@" | grep -o "$v[0-9.]*" | sort -Vu | tail -1; }
+v=GLIBC_ needs "$mold_program"; v=GLIBCXX_ needs
