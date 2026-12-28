@@ -127,7 +127,7 @@ int main(void) {
 C
 printf '#include <iostream>\nextern "C" { struct item { int c; double value; char name[12]; }; item *items(int); }\nint main() { std::cout << items(3)[2].name << " " << items(2)[1].c << "\\n"; }\n' > mixed.cc
 both hello "$cxx" -std=c++20 hello.cc
-both features "$cxx" -std=c++20 features.cc shape.cc
+both features "$cxx" -std=c++20 -femulated-tls features.cc shape.cc # std::async needs the thread_local of GCC, with any Clang
 both c "$cc" -std=c11 main.c part.c
 mkdir -p "$out/mixed" # Clang takes one -std= at a time
 $cc -std=c11 -c part.c -o part.o && $cxx -std=c++20 mixed.cc part.o -o "$out/mixed/ref.exe" || failed "mixed: the normal Clang fails"
