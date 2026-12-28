@@ -1,32 +1,35 @@
 diff -ru a/clang/include/clang/Sema/Lookup.h b/clang/include/clang/Sema/Lookup.h
---- a/clang/include/clang/Sema/Lookup.h	2026-12-28 00:57:26.467705879 +0000
-+++ b/clang/include/clang/Sema/Lookup.h	2026-12-28 01:25:18.768786426 +0000
-@@ -137,6 +137,11 @@
+--- a/clang/include/clang/Sema/Lookup.h	2026-12-28 04:41:07.977030105 +0000
++++ b/clang/include/clang/Sema/Lookup.h	2026-12-28 04:41:07.980030126 +0000
+@@ -137,6 +137,12 @@
    AmbiguousTagHiding
  };
  
 +/// The place that a function body belongs to, if it is parsed long after it.
-+/// Names that are declared after this place do not count.
++/// Declarations after this place do not count.
 +extern SourceLocation LateParsedBodyLoc;
-+bool isDeclaredAfterLateParsedBody(Sema &S, const NamedDecl *D);
++/// Returns the last redeclaration of \p D before that place, or null.
++NamedDecl *getDeclBeforeLateParsedBody(Sema &S, NamedDecl *D);
 +
  /// Represents the results of name lookup.
  ///
  /// An instance of the LookupResult class captures the results of a
-@@ -409,6 +414,10 @@
+@@ -409,6 +415,12 @@
      if (!D->isInIdentifierNamespace(IDNS))
        return nullptr;
  
-+    if (LateParsedBodyLoc.isValid() &&
-+        isDeclaredAfterLateParsedBody(getSema(), D))
-+      return nullptr;
++    if (LateParsedBodyLoc.isValid()) {
++      D = getDeclBeforeLateParsedBody(getSema(), D);
++      if (!D || !D->isInIdentifierNamespace(IDNS))
++        return nullptr;
++    }
 +
      if (isAvailableForLookup(getSema(), D) || isHiddenDeclarationVisible(D))
        return D;
  
 diff -ru a/clang/lib/CodeGen/CodeGenModule.cpp b/clang/lib/CodeGen/CodeGenModule.cpp
---- a/clang/lib/CodeGen/CodeGenModule.cpp	2026-12-28 00:57:26.486705934 +0000
-+++ b/clang/lib/CodeGen/CodeGenModule.cpp	2026-12-28 01:25:18.787786462 +0000
+--- a/clang/lib/CodeGen/CodeGenModule.cpp	2026-12-28 04:41:08.164031380 +0000
++++ b/clang/lib/CodeGen/CodeGenModule.cpp	2026-12-28 04:41:08.017030378 +0000
 @@ -3997,8 +3997,21 @@
  
  /// See Sema::PerformPendingInstantiations.
@@ -58,8 +61,8 @@ diff -ru a/clang/lib/CodeGen/CodeGenModule.cpp b/clang/lib/CodeGen/CodeGenModule
      // We should call GetAddrOfGlobal with IsForDefinition set to true in order
      // to get GlobalValue with exactly the type we need, not something that
 diff -ru a/clang/lib/Parse/ParseCXXInlineMethods.cpp b/clang/lib/Parse/ParseCXXInlineMethods.cpp
---- a/clang/lib/Parse/ParseCXXInlineMethods.cpp	2026-12-28 00:57:26.478705911 +0000
-+++ b/clang/lib/Parse/ParseCXXInlineMethods.cpp	2026-12-28 01:25:18.779786447 +0000
+--- a/clang/lib/Parse/ParseCXXInlineMethods.cpp	2026-12-28 04:41:08.031030473 +0000
++++ b/clang/lib/Parse/ParseCXXInlineMethods.cpp	2026-12-28 04:41:08.035030500 +0000
 @@ -21,6 +21,10 @@
  
  using namespace clang;
@@ -71,22 +74,23 @@ diff -ru a/clang/lib/Parse/ParseCXXInlineMethods.cpp b/clang/lib/Parse/ParseCXXI
  StringLiteral *Parser::ParseCXXDeletedFunctionMessage() {
    if (!Tok.is(tok::l_paren))
      return nullptr;
-@@ -148,7 +152,7 @@
+@@ -148,7 +152,8 @@
    // In delayed template parsing mode, if we are within a class template
    // or if we are about to parse function member template then consume
    // the tokens and store them for parsing at the end of the translation unit.
 -  if (getLangOpts().DelayedTemplateParsing &&
-+  if ((getLangOpts().DelayedTemplateParsing || DelayInlineBodies) &&
++  if ((getLangOpts().DelayedTemplateParsing ||
++       (DelayInlineBodies && !Actions.AlignPackStack.hasValue())) &&
        D.getFunctionDefinitionKind() == FunctionDefinitionKind::Definition &&
        !D.getDeclSpec().hasConstexprSpecifier() &&
        !(FnD && FnD->getAsFunction() &&
-@@ -170,6 +174,25 @@
+@@ -170,6 +175,25 @@
      return FnD;
    }
  
 +  // The same for an inline function that only CodeGen needs.
 +  if (auto *FD = dyn_cast_if_present<FunctionDecl>(FnD);
-+      DelayInlineBodies && FD &&
++      DelayInlineBodies && !Actions.AlignPackStack.hasValue() && FD &&
 +      !(Tok.is(tok::l_brace) && NextToken().is(tok::r_brace)) &&
 +      D.getFunctionDefinitionKind() == FunctionDefinitionKind::Definition &&
 +      TemplateInfo.Kind == ParsedTemplateKind::NonTemplate &&
@@ -107,8 +111,8 @@ diff -ru a/clang/lib/Parse/ParseCXXInlineMethods.cpp b/clang/lib/Parse/ParseCXXI
  
    LexedMethod* LM = new LexedMethod(this, FnD);
 diff -ru a/clang/lib/Parse/ParseTemplate.cpp b/clang/lib/Parse/ParseTemplate.cpp
---- a/clang/lib/Parse/ParseTemplate.cpp	2026-12-28 00:57:26.482705923 +0000
-+++ b/clang/lib/Parse/ParseTemplate.cpp	2026-12-28 01:25:18.783786454 +0000
+--- a/clang/lib/Parse/ParseTemplate.cpp	2026-12-28 04:41:08.061030678 +0000
++++ b/clang/lib/Parse/ParseTemplate.cpp	2026-12-28 04:41:08.066030712 +0000
 @@ -19,9 +19,15 @@
  #include "clang/Sema/DeclSpec.h"
  #include "clang/Sema/EnterExpressionEvaluationContext.h"
@@ -125,7 +129,7 @@ diff -ru a/clang/lib/Parse/ParseTemplate.cpp b/clang/lib/Parse/ParseTemplate.cpp
  unsigned Parser::ReenterTemplateScopes(MultiParseScope &S, Decl *D) {
    return Actions.ActOnReenterTemplateScope(D, [&] {
      S.Enter(Scope::TemplateParamScope);
-@@ -1473,6 +1479,15 @@
+@@ -1473,6 +1479,19 @@
        Actions.PushDeclContext(Actions.getCurScope(), DC);
    }
  
@@ -137,13 +141,17 @@ diff -ru a/clang/lib/Parse/ParseTemplate.cpp b/clang/lib/Parse/ParseTemplate.cpp
 +  if (getLangOpts().DelayedTemplateParsing)
 +    BodyLoc = LateParsedBodyLoc;
 +  llvm::SaveAndRestore SavedLoc(LateParsedBodyLoc, BodyLoc);
++  // Bodies under a "#pragma pack" are never stored.
++  llvm::SaveAndRestore SavedPack(Actions.AlignPackStack.CurrentValue);
++  if (LateParsedBodyLoc.isValid())
++    Actions.AlignPackStack.CurrentValue = Actions.AlignPackStack.DefaultValue;
 +
    // Parsing should occur with empty FP pragma stack and FP options used in the
    // point of the template definition.
    Sema::FpPragmaStackSaveRAII SavedStack(Actions);
 diff -ru a/clang/lib/Parse/Parser.cpp b/clang/lib/Parse/Parser.cpp
---- a/clang/lib/Parse/Parser.cpp	2026-12-28 00:57:26.475705903 +0000
-+++ b/clang/lib/Parse/Parser.cpp	2026-12-28 01:25:18.775786439 +0000
+--- a/clang/lib/Parse/Parser.cpp	2026-12-28 04:41:08.082030821 +0000
++++ b/clang/lib/Parse/Parser.cpp	2026-12-28 04:41:08.092030889 +0000
 @@ -31,6 +31,14 @@
  #include "llvm/Support/TimeProfiler.h"
  using namespace clang;
@@ -169,17 +177,18 @@ diff -ru a/clang/lib/Parse/Parser.cpp b/clang/lib/Parse/Parser.cpp
    // Create the translation unit scope.  Install it as the current scope.
    assert(getCurScope() == nullptr && "A scope is already active?");
    EnterScope(Scope::DeclScope);
-@@ -1237,7 +1248,8 @@
+@@ -1237,7 +1248,9 @@
  
    // In delayed template parsing mode, for function template we consume the
    // tokens and store them for late parsing at the end of the translation unit.
 -  if (getLangOpts().DelayedTemplateParsing && Tok.isNot(tok::equal) &&
-+  if ((getLangOpts().DelayedTemplateParsing || DelayInlineBodies) &&
++  if ((getLangOpts().DelayedTemplateParsing ||
++       (DelayInlineBodies && !Actions.AlignPackStack.hasValue())) &&
 +      Tok.isNot(tok::equal) &&
        TemplateInfo.Kind == ParsedTemplateKind::Template &&
        LateParsedAttrs->empty() && Actions.canDelayFunctionBody(D)) {
      MultiTemplateParamsArg TemplateParameterLists(*TemplateInfo.TemplateParams);
-@@ -1265,9 +1277,50 @@
+@@ -1265,9 +1278,51 @@
        FunctionDecl *FnD = DP->getAsFunction();
        Actions.CheckForFunctionRedefinition(FnD);
        Actions.MarkAsLateParsedTemplate(FnD, DP, Toks);
@@ -193,7 +202,8 @@ diff -ru a/clang/lib/Parse/Parser.cpp b/clang/lib/Parse/Parser.cpp
 +
 +  // Store the text of an inline function that only CodeGen needs. CodeGen looks
 +  // at the bodies of other destructors to see whether they are empty.
-+  if (DelayInlineBodies && getLangOpts().CPlusPlus && Tok.isNot(tok::equal) &&
++  if (DelayInlineBodies && !Actions.AlignPackStack.hasValue() &&
++      getLangOpts().CPlusPlus && Tok.isNot(tok::equal) &&
 +      !(Tok.is(tok::l_brace) && NextToken().is(tok::r_brace)) &&
 +      TemplateInfo.Kind == ParsedTemplateKind::NonTemplate &&
 +      (!LateParsedAttrs || LateParsedAttrs->empty()) &&
@@ -231,46 +241,87 @@ diff -ru a/clang/lib/Parse/Parser.cpp b/clang/lib/Parse/Parser.cpp
        (Tok.is(tok::l_brace) || Tok.is(tok::kw_try) || Tok.is(tok::colon)) &&
        Actions.CurContext->isTranslationUnit()) {
 diff -ru a/clang/lib/Sema/SemaLookup.cpp b/clang/lib/Sema/SemaLookup.cpp
---- a/clang/lib/Sema/SemaLookup.cpp	2026-12-28 00:57:26.471705891 +0000
-+++ b/clang/lib/Sema/SemaLookup.cpp	2026-12-28 01:25:18.772786434 +0000
-@@ -57,6 +57,20 @@
+--- a/clang/lib/Sema/SemaLookup.cpp	2026-12-28 04:41:08.116031053 +0000
++++ b/clang/lib/Sema/SemaLookup.cpp	2026-12-28 04:41:08.119031073 +0000
+@@ -57,6 +57,24 @@
  using namespace clang;
  using namespace sema;
  
 +SourceLocation clang::LateParsedBodyLoc;
 +
-+bool clang::isDeclaredAfterLateParsedBody(Sema &S, const NamedDecl *D) {
-+  const Decl *First = D->getCanonicalDecl();
++NamedDecl *clang::getDeclBeforeLateParsedBody(Sema &S, NamedDecl *D) {
 +  // The body of a member function sees all of its class.
-+  if (!First->getDeclContext()->getRedeclContext()->isFileContext())
-+    return false;
-+  if (First->isImplicit())
-+    return false;
-+  SourceLocation Loc = First->getLocation();
-+  return Loc.isValid() && S.getSourceManager().isBeforeInTranslationUnit(
-+                              LateParsedBodyLoc, Loc);
++  bool InFile = D->getDeclContext()->getRedeclContext()->isFileContext();
++  if (!InFile && !D->getPreviousDecl())
++    return D;
++  // A redeclaration can add default arguments or the size of an array.
++  for (Decl *Redecl = D; Redecl; Redecl = Redecl->getPreviousDecl()) {
++    SourceLocation Loc = Redecl->getLocation();
++    if ((Redecl->isImplicit() && !isa<UsingShadowDecl>(Redecl)) ||
++        Loc.isInvalid() ||
++        !S.getSourceManager().isBeforeInTranslationUnit(LateParsedBodyLoc, Loc))
++      return cast<NamedDecl>(Redecl);
++  }
++  return InFile ? nullptr : D;
 +}
 +
  namespace {
    class UnqualUsingEntry {
      const DeclContext *Nominated;
-@@ -162,6 +176,9 @@
+@@ -162,6 +180,9 @@
        while (true) {
          for (auto *UD : DC->using_directives()) {
            DeclContext *NS = UD->getNominatedNamespace();
 +          if (LateParsedBodyLoc.isValid() &&
-+              isDeclaredAfterLateParsedBody(SemaRef, UD))
++              !getDeclBeforeLateParsedBody(SemaRef, UD))
 +            continue;
            if (SemaRef.isVisible(UD) && visited.insert(NS).second) {
              addUsingDirective(UD, EffectiveDC);
              queue.push_back(NS);
-@@ -3931,6 +3948,9 @@
+@@ -3931,6 +3952,13 @@
            !isa<FunctionTemplateDecl>(Underlying))
          continue;
  
-+      if (LateParsedBodyLoc.isValid() && isDeclaredAfterLateParsedBody(*this, D))
-+        continue;
++      if (LateParsedBodyLoc.isValid()) {
++        if (!getDeclBeforeLateParsedBody(*this, D))
++          continue;
++        if (NamedDecl *Before = getDeclBeforeLateParsedBody(*this, Underlying))
++          Underlying = Before;
++      }
 +
        // The declaration is visible to argument-dependent lookup if either
        // it's ordinarily visible or declared as a friend in an associated
        // class.
+diff -ru a/clang/lib/Sema/SemaType.cpp b/clang/lib/Sema/SemaType.cpp
+--- a/clang/lib/Sema/SemaType.cpp	2026-12-28 04:41:08.144031243 +0000
++++ b/clang/lib/Sema/SemaType.cpp	2026-12-28 04:41:08.147031264 +0000
+@@ -9671,6 +9671,17 @@
+   }
+ }
+ 
++/// A body that is parsed long after its place must not see that a class was
++/// completed in between, because overload resolution depends on it.
++static bool isCompletedAfterLateParsedBody(Sema &S, const NamedDecl *D) {
++  const auto *RD = dyn_cast_or_null<CXXRecordDecl>(D);
++  if (LateParsedBodyLoc.isInvalid() || !RD || !(RD = RD->getDefinition()))
++    return false;
++  SourceLocation End = RD->getBraceRange().getEnd();
++  return End.isValid() && S.getSourceManager().isBeforeInTranslationUnit(
++                              LateParsedBodyLoc, End);
++}
++
+ bool Sema::RequireCompleteTypeImpl(SourceLocation Loc, QualType T,
+                                    CompleteTypeKind Kind,
+                                    TypeDiagnoser *Diagnoser) {
+@@ -9711,6 +9722,11 @@
+ 
+   // If we have a complete type, we're done.
+   if (!Incomplete) {
++    if (isCompletedAfterLateParsedBody(*this, Def)) {
++      if (Diagnoser)
++        Diagnoser->diagnose(*this, Loc, T);
++      return true;
++    }
+     NamedDecl *Suggested = nullptr;
+     if (Def &&
+         !hasReachableDefinition(Def, &Suggested, /*OnlyNeedComplete=*/true)) {
