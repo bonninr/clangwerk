@@ -569,7 +569,7 @@ static void parse_now(FunctionDecl *F) {
   S.PerformPendingInstantiations(/*LocalOnly=*/false, /*AtEndOfTU=*/true);
 }
 
-// Machine code for one module: TPDE first, LLVM for what TPDE hands back.
+// Machine code for one module: TPDE first, LLVM for what TPDE hands back and for debug information.
 static bool emit(llvm::Module &M, const string &path) {
   using namespace llvm;
   std::string err;
@@ -593,7 +593,8 @@ static bool emit(llvm::Module &M, const string &path) {
   }
   vector<uint8_t> buf;
   static const bool comparable = getenv("CWK_COMPARABLE"); // the same back end for all, to compare builds
-  if (auto C = tpde_llvm::LLVMCompiler::create(M.getTargetTriple()); !comparable && C && C->compile_to_elf(M, buf))
+  const bool debug = g.ci->getCodeGenOpts().getDebugInfo() != llvm::codegenoptions::NoDebugInfo; // TPDE writes none
+  if (auto C = tpde_llvm::LLVMCompiler::create(M.getTargetTriple()); !comparable && !debug && C && C->compile_to_elf(M, buf))
     return write_file(path, reinterpret_cast<char *>(buf.data()), buf.size());
   // Clang's own way, so that every code generation option is the one Clang would use.
   auto OS = std::make_unique<raw_fd_ostream>(path, *new std::error_code);
