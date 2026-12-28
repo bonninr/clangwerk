@@ -107,8 +107,22 @@ jobs:
           path: work-macos
           key: ${{ needs.clang.outputs.key }}
           fail-on-cache-miss: true
-      - run: brew install -q ninja
+      - run: brew install -q ninja gnu-sed coreutils
       - name: Build
         run: ./macos.sh --only cwk --prefix "$PWD/out"
       - name: Libraries
         run: otool -L out/bin/cwk
+      - name: Programs of several files
+        run: CWK=$PWD/out/bin/cwk bash bench/40-macos.sh
+      - name: Order of initializers
+        if: always()
+        run: CWK=$PWD/out/bin/cwk bash bench/36-initialization-order.sh
+      - name: C files
+        if: always()
+        run: PATH=$(brew --prefix)/opt/gnu-sed/libexec/gnubin:$PATH CWK=$PWD/out/bin/cwk bash bench/31-c.sh
+      - name: Function bodies in headers
+        if: always()
+        run: PATH=$(brew --prefix)/opt/coreutils/libexec/gnubin:$PATH CWK=$PWD/out/bin/cwk bash bench/33-late-bodies.sh
+      - name: Random edits
+        if: always()
+        run: for seed in 1 2 3; do CWK=$PWD/out/bin/cwk python3 bench/41-random-program.py $seed 40 || bad=1; done; exit ${bad:-0}
