@@ -34,3 +34,20 @@ jobs:
   use:
     needs: stand-in
     uses: ./.github/workflows/use.yml
+  toolchain:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          sudo apt-get update -q; sudo apt-get install -yq g++-mingw-w64-x86-64-posix lld > /dev/null
+          printf '#include <memory>\n#include <cstdio>\nint main() { auto p = std::make_shared<int>(4); printf("%%d\\n", *p); }\n' > shared.cc
+          printf '#include <typeinfo>\n#include <cstdio>\nint main(int c, char **) { const std::type_info &a = typeid(c), &b = typeid(char); printf("%%d\\n", a == b); }\n' > typeid.cc
+          printf '#include <future>\n#include <cstdio>\nint main() { printf("%%d\\n", std::async([] { return 4; }).get()); }\n' > async.cc
+          printf '#include <regex>\n#include <cstdio>\nint main() { printf("%%d\\n", std::regex_match("a1", std::regex("a[0-9]"))); }\n' > regex.cc
+          printf '#include <functional>\n#include <cstdio>\nint main() { std::function<int()> f = [] { return 3; }; printf("%%d %%d\\n", f(), f.target<int (*)()>() == nullptr); }\n' > function.cc
+          T="--target=x86_64-w64-mingw32 -static -pthread"
+          for f in shared typeid async regex function; do for std in 17 20 23; do
+            for c in "clang++ $T -fuse-ld=lld" "clang++ $T" "x86_64-w64-mingw32-g++-posix -static" "x86_64-w64-mingw32-g++-posix -static -fuse-ld=lld"; do
+              if $c -O0 -w -std=c++$std $f.cc -o x.exe 2> log; then r=links; else r="FAILS $(grep -oE '(duplicate|undefined) symbol.*|multiple definition.*|undefined reference.*|error.*' log | sed -n 1p)"; fi
+              echo "$f c++$std [$c]: $r"; done; done; done
+          grep -n 'TYPEINFO_EQUALITY_INLINE' -B1 -A3 /usr/lib/gcc/x86_64-w64-mingw32/13-posix/include/c++/typeinfo | sed -n 1,80p
+          grep -rn 'TYPEINFO_EQUALITY_INLINE' /usr/lib/gcc/x86_64-w64-mingw32/13-posix/include/c++/x86_64-w64-mingw32/bits/ || true

@@ -20,6 +20,7 @@ for name in sorted(os.listdir(sys.argv[1])):
         for i in range(max(len(a), len(b))):
             x, y = a[i] if i < len(a) else '(nothing)', b[i] if i < len(b) else '(nothing)'
             if x != y: print(f'  {x[:150]}  |  {y[:150]}')
+        if a == b: print(f'  {got[1:]}'[:400], f'  {want[1:]}'[:400], sep='\n')
 print(result := f'{right} right, {bad} wrong')
 if os.environ.get('GITHUB_STEP_SUMMARY'): open(os.environ['GITHUB_STEP_SUMMARY'], 'a').write(f'Programs of cwk against those of a normal Clang on Windows: {result}\n')
 sys.exit(bad > 0 or not right)
