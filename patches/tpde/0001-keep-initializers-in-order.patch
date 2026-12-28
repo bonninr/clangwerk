@@ -1,0 +1,41 @@
+diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
+index 88b40a0..0479aab 100644
+--- a/tpde-llvm/src/LLVMCompilerBase.hpp
++++ b/tpde-llvm/src/LLVMCompilerBase.hpp
+@@ -973,12 +973,6 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::hook_post_func_sym_init() {
+       struct Structor {
+         SymRef func;
+         SecRef group;
+-        unsigned priority;
+-
+-        bool operator<(const Structor &rhs) const {
+-          return std::pair(group.id(), priority) <
+-                 std::pair(rhs.group.id(), rhs.priority);
+-        }
+       };
+       tpde::util::SmallVector<Structor, 16> structors;
+ 
+@@ -1007,19 +1001,18 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::hook_post_func_sym_init() {
+           TPDE_LOG_ERR("ctor/dtor priorities not implemented");
+           return false;
+         }
+-        structors.emplace_back(global_sym(ptr), group, prio_val);
++        structors.emplace_back(global_sym(ptr), group);
+       }
+ 
+       const auto is_ctor = (name == "llvm.global_ctors");
+ 
+-      // We need to create one array section per comdat group per priority.
+-      // Therefore, sort so that structors for the same section are together.
+-      std::sort(structors.begin(), structors.end());
++      // One array section per comdat group. They stay in the order of the list:
++      // an inline variable has to be initialized before what comes after it.
+ 
+       SecRef secref = SecRef();
+       for (size_t i = 0; i < structors.size(); ++i) {
+         const auto &s = structors[i];
+-        if (i == 0 || structors[i - 1] < s) {
++        if (i == 0 || structors[i - 1].group != s.group) {
+           secref = this->assembler.create_structor_section(is_ctor, s.group);
+         }
+         auto &sec = this->assembler.get_section(secref);
