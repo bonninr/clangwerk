@@ -1168,6 +1168,7 @@ static void use_large_pages_for_code() {
     void *copy = reinterpret_cast<void *>(llvm::alignTo(reinterpret_cast<uintptr_t>(room), large));
     madvise(copy, size, MADV_HUGEPAGE);
     memcpy(copy, reinterpret_cast<void *>(begin), size);
+    if (code) __builtin___clear_cache(static_cast<char *>(copy), static_cast<char *>(copy) + size); // nothing on x86
     if (mprotect(copy, size, PROT_READ | (code ? PROT_EXEC : 0))) continue;
     // One system call swaps the pages under the running code, which stays the same byte for byte.
     mremap(copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, reinterpret_cast<void *>(begin));
@@ -1193,9 +1194,12 @@ static void use_large_pages_for_code() {
   string main_file = g.objdir + "/cwk-main.cc";
   write_file(main_file, text.data(), text.size());
   spdlog::set_level(spdlog::level::off); // TPDE reports what it hands back to LLVM
-  llvm::InitializeNativeTarget();
-  llvm::InitializeNativeTargetAsmPrinter();
-  llvm::InitializeNativeTargetAsmParser();
+  // All that LLVM was built with, as --target may name another one.
+  llvm::InitializeAllTargetInfos();
+  llvm::InitializeAllTargets();
+  llvm::InitializeAllTargetMCs();
+  llvm::InitializeAllAsmPrinters();
+  llvm::InitializeAllAsmParsers();
 
   vector<const char *> args = {CWK_CLANG};
   for (auto &f : g.flags) args.push_back(f.c_str());
@@ -1780,10 +1784,25 @@ static bool any_part() {
   return std::any_of(g.files.begin(), g.files.end(), [](auto &f) { return f.part == File::Made || f.part == File::Shares; });
 }
 
+// The flags that choose what the program is for, which the link needs as well as the compilers.
+static vector<string> target_flags() {
+  vector<string> chosen;
+  for (size_t i = 0; i < g.flags.size(); ++i) {
+    llvm::StringRef f = g.flags[i];
+    auto any = [&](auto... prefix) { return (f.starts_with(prefix) || ...); };
+    if ((f == "-target" || f == "--sysroot" || f == "--gcc-toolchain" || f == "-B") && i + 1 < g.flags.size())
+      chosen.push_back(g.flags[i]), chosen.push_back(g.flags[++i]);
+    else if (any("--target=", "--sysroot=", "--gcc-toolchain=", "--gcc-install-dir=", "--gcc-triple=", "-B", "-march=", "-mabi=", "-stdlib=", "-rtlib=", "-unwindlib="))
+      chosen.push_back(g.flags[i]);
+  }
+  return chosen;
+}
+
 static bool link_program() {
   // A copy of the program may be running, so the new one replaces the file instead of its content.
   string made = g.out + ".new";
   vector<string> cmd = {CWK_CLANG, "-fuse-ld=mold", "-pthread", "-o", made};
+  for (auto &f : target_flags()) cmd.push_back(f);
   for (unsigned i = 0; i < g.files.size(); ++i)
     if (g.files[i].part == File::Made) cmd.push_back(object(i, ".old.o")), cmd.push_back(object(i, ".part.o"));
     else if (g.files[i].part == File::Shares) for (unsigned k = 0; k < g.files[i].shares; ++k) cmd.push_back(object(i, share_ext(k, ".o").c_str()));

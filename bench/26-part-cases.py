@@ -1,9 +1,12 @@
 # Function-level edits of a file with everything that ties functions of a file together: static functions and variables,
 # unnamed namespaces, static variables in functions, lambdas, exceptions, virtual functions, constructors, threads.
 # After each edit the program must print the same as one that is compiled whole. Usage: 26-part-cases.py CWK
-import os, shutil, subprocess, sys, time
+# CWK_FLAGS: more compiler flags. CWK_RUN: what runs the programs, such as an emulator. CWK_CASES: the work directory.
+import os, shlex, shutil, subprocess, sys, time
 os.environ['CWK_CACHE'] = '' # builds from nothing are from nothing
-cwk = sys.argv[1]; D = '/root/w/cases'; subprocess.run([cwk, '-stop', '-objdir', D + '/o'], capture_output=True); shutil.rmtree(D, ignore_errors=True); os.makedirs(D); os.chdir(D)
+cwk = os.path.abspath(sys.argv[1]); D = os.environ.get('CWK_CASES', '/root/w/cases')
+flags, runner = shlex.split(os.environ.get('CWK_FLAGS', '')), shlex.split(os.environ.get('CWK_RUN', ''))
+subprocess.run([cwk, '-stop', '-objdir', D + '/o'], capture_output=True); shutil.rmtree(D, ignore_errors=True); os.makedirs(D); os.chdir(D)
 open('h.h', 'w', newline='\n').write('''#pragma once
 #include <algorithm>
 #include <functional>
@@ -82,8 +85,8 @@ int main() {
 '''
 open('a.cc', 'w', newline='\n').write(A)
 def build(o, *env):
-    t = time.time(); r = subprocess.run([cwk, *(['-v'] if o == 'o' else ['-once']), '-objdir', o, '-o', 'app.' + o, '--', '-O0', '-std=c++20', '-w', 'a.cc', 'b.cc'], capture_output=True, text=True); return r.returncode, time.time() - t, r.stderr
-def run(o): r = subprocess.run(['./app.' + o], capture_output=True, text=True); return r.returncode, r.stdout
+    t = time.time(); r = subprocess.run([cwk, *(['-v'] if o == 'o' else ['-once']), '-objdir', o, '-o', 'app.' + o, '--', '-O0', '-std=c++20', '-w', *flags, 'a.cc', 'b.cc'], capture_output=True, text=True); return r.returncode, time.time() - t, r.stderr
+def run(o): r = subprocess.run([*runner, './app.' + o], capture_output=True, text=True); return r.returncode, r.stdout
 E = [ # name, old text, new text
  ('static function', 'counter += x; return counter;', 'counter += x * 2; header_count += 10; return counter;'),
  ('constructor body', '{ total_ += a; }', '{ total_ += a * 7; counter += 1; }'),
