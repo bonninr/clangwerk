@@ -6,73 +6,6 @@ on:
 permissions:
   contents: read
 jobs:
-  quick:
-    name: cwk with the Clang libraries of Homebrew
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26, macos-15]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      - name: Libraries
-        run: |
-          brew update -q; brew install -q llvm gnu-sed coreutils
-          p=$(brew --prefix llvm); tag=$(sed -n 's/^llvm_tag=//p' build.sh)
-          [ "llvmorg-$("$p/bin/llvm-config" --version)" = "$tag" ] || { echo "another version of LLVM"; exit 1; }
-          clang++ --version; sw_vers; sysctl -n hw.ncpu hw.memsize
-          git clone -q --depth 1 --branch "$tag" --filter=blob:none --sparse https://github.com/llvm/llvm-project work
-          git -C work sparse-checkout set clang llvm/lib/Support llvm/include
-          for f in patches/*.patch; do git -C work apply "../$f"; done
-      - name: The files that the patches change
-        run: |
-          p=$(brew --prefix llvm); mkdir o
-          # A generated file that Homebrew does not have. Without its table, only OpenCL programs would miss something
-          cat > work/clang/lib/Sema/OpenCLBuiltins.inc <<'END'
-          struct OpenCLTypeStruct {};
-          struct OpenCLBuiltinStruct { unsigned SigTableIndex, NumTypes, Extension, Versions; bool IsPure, IsConst, IsConv; };
-          static const OpenCLTypeStruct TypeTable[1] = {};
-          static const unsigned SignatureTable[1] = {};
-          static const OpenCLBuiltinStruct BuiltinTable[1] = {};
-          static const char *FunctionExtensionTable[1] = {""};
-          static std::pair<unsigned, unsigned> isOpenCLBuiltin(llvm::StringRef) { return {0, 0}; }
-          static void OCL2Qual(clang::Sema &, const OpenCLTypeStruct &, llvm::SmallVectorImpl<clang::QualType> &) {}
-          END
-          compile() { clang++ -Iwork/clang/include $($p/bin/llvm-config --cxxflags) -O2 -w -Iwork/clang/lib/Sema -c "$1" -o "o/$(basename "$1" .cpp).o" || echo "failed: $1" >> failed; }
-          git -C work diff --name-only | grep 'cpp$' | sed 's,^,work/,' > files; cat files
-          export -f compile; export p; xargs -P 3 -I {} bash -c 'compile {}' < files; [ ! -f failed ]
-      - name: cwk
-        id: build
-        run: |
-          p=$(brew --prefix llvm); own=$PWD/out/lib/cwk; mkdir -p "$own/bin" "$own/lib" out/bin
-          cp -L "$p/bin/clang" "$own/bin/clang"; ln -s clang "$own/bin/clang++"; ln -s "$p"/lib/* "$own/lib/"
-          build() { # program, options
-            clang++ -Iwork/clang/include $("$p/bin/llvm-config" --cxxflags) -std=c++20 -O2 -fno-rtti -w -DCWK_CLANG="\"$own/bin/clang++\"" -ferror-limit=0 $2 -c src/cwk.cpp -o $1.o
-            clang++ -o out/bin/$1 $1.o o/*.o "$p"/lib/libclang*.a $(ls "$p"/lib/libPolly*.a) "$p"/lib/libLLVM*.a $("$p/bin/llvm-config" --link-static --system-libs) -L$(brew --prefix)/lib -lxcselect
-          }
-          build cwk; build cwk-memory -DCWK_OWN_MALLOC
-          otool -L out/bin/cwk
-      - name: Programs of several files
-        run: CWK=$PWD/out/bin/cwk bash bench/40-macos.sh
-      - name: Order of initializers
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: CWK=$PWD/out/bin/cwk bash bench/36-initialization-order.sh
-      - name: C files
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: PATH=$(brew --prefix)/opt/gnu-sed/libexec/gnubin:$PATH CWK=$PWD/out/bin/cwk bash bench/31-c.sh
-      - name: Function bodies in headers
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: PATH=$(brew --prefix)/opt/coreutils/libexec/gnubin:$PATH CWK=$PWD/out/bin/cwk bash bench/33-late-bodies.sh
-      - name: Every kind of function in a header
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: DIR=$RUNNER_TEMP/kinds J=3 CLANG=clang++ python3 bench/37-every-kind-of-function.py out/bin/cwk
-      - name: Random edits
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: for seed in 1 2 3; do CWK=$PWD/out/bin/cwk python3 bench/41-random-program.py $seed 40 || bad=1; done; exit ${bad:-0}
-      - name: The tests of Ninja
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: brew install -q ninja; CWK=$PWD/out/bin/cwk python3 bench/42-macos-ninja.py "$RUNNER_TEMP/projects"
   linux:
     name: The sources stay the same for Linux
     runs-on: ubuntu-24.04
@@ -96,77 +29,44 @@ jobs:
           # Only what follows the includes is of interest
           for f in before after; do sed -n '/^static double now()/,$p' $f.txt > $f.own; wc -l $f.own; done
           diff before.own after.own || true
-  clang:
-    name: Clang and LLVM libraries
+  macos:
+    name: cwk on macOS
     runs-on: macos-26
     timeout-minutes: 355
     concurrency:
-      group: macos-clang
+      group: macos
       cancel-in-progress: false
-    outputs:
-      key: ${{ steps.key.outputs.key }}
     steps:
       - uses: actions/checkout@v7
       - id: key
         run: echo "key=macos-26-clang-1-$(cat patches/*.patch <(grep -E '^llvm_tag=' build.sh) | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
-      - id: built
+      - run: brew install -q ninja gnu-sed coreutils; clang++ --version; sw_vers; sysctl -n hw.ncpu hw.memsize
+      - id: clang
+        name: Clang from an earlier run
         uses: actions/cache/restore@v6
         with:
           path: work-macos
           key: ${{ steps.key.outputs.key }}
-          lookup-only: true
-      - if: steps.built.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/ccache
-          key: macos-26-ccache-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: macos-26-ccache-
-      - if: steps.built.outputs.cache-hit != 'true'
-        name: Build
-        timeout-minutes: 320 # leaves time to save the cache
+      - if: steps.clang.outputs.cache-hit != 'true'
+        name: Clang
+        timeout-minutes: 300
         run: |
-          brew install -q ccache ninja
-          export CCACHE_DIR=$HOME/ccache CCACHE_MAXSIZE=3G CMAKE_MORE="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
           ./macos.sh --only clang
-          ccache -s; du -sh work-macos
-      - if: always() && steps.built.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/ccache
-          key: macos-26-ccache-${{ github.run_id }}-${{ github.run_attempt }}
-      - if: steps.built.outputs.cache-hit != 'true'
-        name: Keep what cwk needs
-        run: |
+          # What cwk needs of it
           cd work-macos
-          mkdir keep keep/llvm-project keep/clang keep/clang/bin keep/clang/lib keep/clang/tools keep/clang/tools/clang keep/llvm-project/llvm keep/llvm-project/clang
+          mkdir -p keep/llvm-project/llvm keep/llvm-project/clang keep/clang/bin keep/clang/lib keep/clang/tools/clang
           mv llvm-project/llvm/include keep/llvm-project/llvm/; mv llvm-project/clang/include keep/llvm-project/clang/
           cp -L clang/bin/clang keep/clang/bin/clang; mv clang/bin/llvm-config keep/clang/bin/
           mv clang/lib/*.a clang/lib/clang keep/clang/lib/; mv clang/include keep/clang/; mv clang/tools/clang/include keep/clang/tools/clang/
-          find keep/clang/include keep/clang/tools -name '*.o' -delete
-          mv keep/* ../; cd ..; rm -rf work-macos; mkdir work-macos; mv llvm-project clang work-macos/; du -sh work-macos
-      - if: steps.built.outputs.cache-hit != 'true'
+          mv keep ..; cd ..; rm -rf work-macos; mv keep work-macos; du -sh work-macos
+      - if: steps.clang.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: work-macos
           key: ${{ steps.key.outputs.key }}
-  cwk:
-    name: cwk on macOS
-    needs: clang
-    runs-on: macos-26
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/cache/restore@v6
-        with:
-          path: work-macos
-          key: ${{ needs.clang.outputs.key }}
-          fail-on-cache-miss: true
-      - run: brew install -q ninja gnu-sed coreutils
-      - name: Build
+      - name: cwk
         id: build
-        run: ./macos.sh --only cwk --prefix "$PWD/out"
-      - name: Libraries
-        run: otool -L out/bin/cwk
+        run: ./macos.sh --only cwk --prefix "$PWD/out" && otool -L out/bin/cwk
       - name: Programs of several files
         run: CWK=$PWD/out/bin/cwk bash bench/40-macos.sh
       - name: Order of initializers
