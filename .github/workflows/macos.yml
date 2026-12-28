@@ -91,3 +91,9 @@ jobs:
       - name: The tests of Ninja
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: brew install -q ninja; CWK=$PWD/out/bin/cwk python3 bench/42-macos-ninja.py "$RUNNER_TEMP/projects"
+      - name: The same with the allocator of cwk
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          CWK_MORE=-DCWK_OWN_MALLOC ./macos.sh --only cwk --prefix "$PWD/own"
+          CWK=$PWD/own/bin/cwk bash bench/40-macos.sh
+          CWK=$PWD/own/bin/cwk python3 bench/42-macos-ninja.py "$RUNNER_TEMP/projects"
