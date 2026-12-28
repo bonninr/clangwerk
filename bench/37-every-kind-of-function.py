@@ -11,6 +11,17 @@ CASES = { # what: header, where the edit changes 1111 to 2222, and an expression
  'function template': ('template <class T> T f(T x) { return x + 1111; }', 'f(1)'),
  'method': ('struct S { int f() { return 1111; } };', 'S().f()'),
  'method outside of its class': ('struct S { int f(); };\ninline int S::f() { return 1111; }', 'S().f()'),
+ 'method outside of its class with a namesake': ('struct R { int f(); };\ninline int R::f() { return 5; }\nstruct S { int f(); };\ninline int S::f() { return 1111; }', 'S().f() + R().f()'),
+ 'method outside of its class by another name': ('struct S { int f(); };\nusing T = S;\ninline int T::f() { return 1111; }', 'S().f()'),
+ 'method outside of its class by a macro': ('#define T S\nstruct S { int f(); };\ninline int T::f() { return 1111; }', 'S().f()'),
+ 'template in a function of the header': ('template <class T> T g(T x) { return x + 1111; }\ninline int f() { return g(1) + g(2L); }', 'f()'),
+ 'constructor with more than one step': ('struct S { int a, b; S() : a(1), b(a + 1111) { a = b; } ~S() { a = 0; } };', 'S().a'),
+ 'method of a class after a macro': ('#define NS_BEGIN namespace n {\n#define NS_END }\nNS_BEGIN\nstruct S { int f() { return 1111; } };\nstruct R { int f(); };\ninline int R::f() { return 5; }\nNS_END', 'n::S().f() + n::R().f()'),
+ 'method outside of a class after a macro': ('#define NS_BEGIN namespace n {\n#define NS_END }\nNS_BEGIN\nstruct S { int f(); };\nNS_END\nNS_BEGIN\ninline int S::f() { return 1111; }\nNS_END', 'n::S().f()'),
+ 'constant after a macro': ('#define NS_BEGIN namespace n {\n#define NS_END }\nNS_BEGIN\nconstexpr int a = 1111;\nNS_END', 'n::a'),
+ 'function after a macro': ('#define SHARED inline __attribute__((always_inline))\nSHARED\nint f() { return 1111; }', 'f()'),
+ 'method of a class in a macro': ('#define ALIGNED(a) a __attribute__((aligned(16)))\nALIGNED(struct) S;\nALIGNED(struct) S { int f() { return 1111; } };\nstruct R { int f() { return 5; } };', 'S().f() + R().f()'),
+ 'member of a class in a macro': ('#define ALIGNED(a) a __attribute__((aligned(16)))\nALIGNED(class) S { public: int a = 1111; };', 'S().a'),
  'method of a template': ('template <class T> struct S { int f() { return 1111; } };', 'S<int>().f()'),
  'method of a template outside': ('template <class T> struct S { int f(); };\ntemplate <class T> int S<T>::f() { return 1111; }', 'S<int>().f()'),
  'method of a class with a digit': ('struct Vec3 { int length() const { return 1111; } };', 'Vec3().length()'),
@@ -114,6 +125,7 @@ def case(item):
     for turn in range(5): # the old text, the new, the old after the check of the server, the new, and the old at once
         set_header((header, new)[turn % 2])
         r = run([cwk, '-v', '-j', '8', '-objdir', 'o', '-o', 'app', '--', *level.split('+'), *flags, '-w', *files]); got = run(['./app']).stdout if not r.returncode else r.stderr[-200:]
+        write(f'log.{turn + 1}', r.stderr)
         if got != right[turn % 2]: wrong.append(f'build {turn + 1}: {got.strip()} instead of {right[turn % 2].strip()}')
         if turn < 3: time.sleep(1.5)
     run([cwk, '-stop', '-objdir', 'o'])

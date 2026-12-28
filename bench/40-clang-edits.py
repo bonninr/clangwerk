@@ -21,7 +21,7 @@ def build(some):
     return time.time() - t
 print(f'full build {build(files):.2f} s', flush=True)
 EDITS = [('source, small', 'util/coding.cc'), ('source, 3,000 lines', 'db/compaction/compaction_job.cc'), ('source, largest', 'db/db_impl/db_impl.cc'),
-         ('header, one class', 'db/compaction/compaction_job.h'), ('header most files use', 'util/coding.h')]
+         ('header, inline method', 'db/compaction/compaction_job.h'), ('header most files use', 'util/coding.h')]
 for what, path in EDITS:
     p = f'{R}/{path}'; needs = [f for f in files if f == p or p in open(f'{number[f]}.d').read().replace('\\\n', ' ').split()]
     times = []

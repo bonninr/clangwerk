@@ -1,6 +1,6 @@
 # Full builds and edits of projects that Clang, FTLC and Clangwerk all compile completely
 # Usage: 38-same-files.py PROJECT ROUNDS LEVEL. The compilers take turns. PROJECT is jolt or bullet, in CAND (/root/cand).
-# Environment: CLANG, FTLC, CWK, J (jobs), SKIP=clang (its full builds are slow), SKIP=full (edits only), ONLY=header.of.all (edits with this name), EDITORS=Clangwerk (no FTLC)
+# Environment: CLANG, FTLC, CWK, J (jobs), SKIP=clang (its full builds are slow), SKIP=full (edits only), ONLY=header.of.all (edits with this name), EDITORS='Clang Clangwerk FTLC' (Clang as Ninja would)
 import glob, os, re, shutil, statistics, subprocess, sys, time
 os.environ['CWK_CACHE'] = ''
 project, rounds, level = sys.argv[1], int(sys.argv[2]), sys.argv[3]
@@ -14,10 +14,15 @@ P = {
 }[project]
 files = sorted(f for d in P['dirs'] for f in glob.glob(d + '/**/*.cpp', recursive=True) if 'OpenCL' not in f) + P['extra'].split()
 flags = P['flags'].split() + [level, '-w']
-def clang_build(out):
+def clang_build(out, edited=None): # after an edit as Ninja would: the files that depend on it, then the link
     os.makedirs('oc', exist_ok=True)
-    r = subprocess.run(['xargs', '-P', J, '-I{}', 'sh', '-c', f'{clang} {" ".join(flags)} -c {{}} -o oc/$(echo {{}} | tr / _).o'], input='\n'.join(files), text=True, capture_output=True)
+    def needs(f):
+        try: return edited in open(f'oc/{f.replace("/", "_")}.d').read().replace('\\\n', ' ').replace(' ./', ' ').split()
+        except FileNotFoundError: return True
+    some = [f for f in files if not edited or needs(f)]; C_FILES.append(len(some))
+    r = subprocess.run(['xargs', '-P', J, '-I{}', 'sh', '-c', f'{clang} {" ".join(flags)} -MD -MF oc/$(echo {{}} | tr / _).d -c {{}} -o oc/$(echo {{}} | tr / _).o'], input='\n'.join(some), text=True, capture_output=True)
     return r if r.returncode else subprocess.run([clang, '-fuse-ld=mold', '-o', out, *glob.glob('oc/*.o'), '-lpthread'], capture_output=True, text=True)
+C_FILES = []
 BUILD = {'Clang': clang_build,
  'FTLC': lambda out: subprocess.run([ftlc, *flags, *files, '-o', out], capture_output=True, text=True),
  'Clangwerk': lambda out: subprocess.run([cwk, '-v', '-j', J, '-objdir', 'ow', '-o', out, '--', *flags, *files, '-lpthread'], capture_output=True, text=True)}
@@ -35,17 +40,19 @@ for turn in range(0 if E('SKIP') == 'full' else rounds):
         if r.returncode: print(f'{name} fails: exit {r.returncode}, {(r.stderr + r.stdout)[-600:]}', flush=True)
         elif not turn: results[name] = result(out)
 for name, v in T.items(): print(f'full build   {name:10} median {statistics.median(v):6.2f} s  ({" ".join("%.2f" % x for x in v)})  {results.get(name)}', flush=True)
-clean(); BUILD['Clangwerk']('app-Clangwerk'); time.sleep(4); n = 0; U = {}; C = {}
+clean(); EDITORS = E('EDITORS', 'Clangwerk FTLC').split(); BUILD['Clangwerk']('app-Clangwerk')
+if 'Clang' in EDITORS: clang_build('app-Clang')
+time.sleep(4); n = 0; U = {}; C = {}
 for turn in range(rounds):
     for what, path, new in P['edits']:
         if not re.search(E('ONLY', ''), what): continue
         n += 1; text = open(path, newline='').read(); text = re.sub(r' static volatile int cwk_\d+ = \d+; \(void\)cwk_\d+;', '', text) # a function that the project uses gets other code
         text, found = re.subn(new, lambda m: f'{m[1]} static volatile int cwk_{n} = {n}; (void)cwk_{n};', text.replace('\r\n', '\n'), count=1); assert found == 1, path
         open(path, 'w', newline='\n').write(text)
-        for name in E('EDITORS', 'Clangwerk FTLC').split():
-            t = time.time(); r = BUILD[name]('app-' + name); U.setdefault((what, name), []).append(time.time() - t)
+        for name in EDITORS:
+            t = time.time(); r = clang_build('app-Clang', path) if name == 'Clang' else BUILD[name]('app-' + name); U.setdefault((what, name), []).append(time.time() - t)
             if name == 'Clangwerk': open(f'../log.{n}', 'w').write(r.stderr + r.stdout); compiled = re.findall(r'(\d+) of \d+ files compiled', r.stderr + r.stdout); C.setdefault(what, []).append(compiled[-1] if compiled else '0')
             if r.returncode: print(f'{name} fails after an edit: {what}: {(r.stderr + r.stdout)[-300:]}', flush=True)
         time.sleep(3)
 for (what, name), v in U.items(): print(f'{what:20} {name:10} median {statistics.median(v):6.2f} s  ({" ".join("%.2f" % x for x in v)})' + (f'  files compiled: {" ".join(C[what])}' if name == 'Clangwerk' else ''), flush=True)
-again = {name: result('app-' + name) for name in E('EDITORS', 'Clangwerk FTLC').split()}; print('after the edits:', again); clean()
+again = {name: result('app-' + name) for name in EDITORS}; print('after the edits:', again); clean()

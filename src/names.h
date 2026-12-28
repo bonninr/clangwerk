@@ -268,6 +268,7 @@ private:
   Names library, virtuals;
   // Macros can build a name with ##, so that a file that uses the name does not show it.
   vector<vector<Id>> pastes;                       // for each a ## b in a macro, its parts, 0 for a parameter
+  Names classes, aliases;                          // names of classes, and names that stand for something else
   Names pasting;                                   // the macros with ## in them
   std::unordered_map<Id, vector<Id>> macros;       // the names in each macro
   std::unordered_map<Id, Names> arguments;         // the names given to each macro that is in capitals
@@ -385,6 +386,7 @@ private:
       using namespace clang::tok;
       Tokens cur;
       auto flush = [&] {
+        plain_class(cur);
         if (!cur.empty()) add(cur, cls, scope);
         cur.clear();
       };
@@ -406,10 +408,17 @@ private:
           flush(), ++i;
           continue;
         }
+        if (cur.size() == 1 && t[i].line && cur[0].line && (t[i].kind == raw_identifier || k == l_square) && alone(x.spelling[cur[0].id])) { // NAMESPACE_BEGIN
+          Declaration d = make(cur, cls, scope);
+          d.everyone = true;
+          out.declarations.push_back(d);
+          cur.clear();
+        }
         if (k != l_brace) {
           cur.push_back(t[i++]);
           continue;
         }
+        plain_class(cur);
         size_t h = after_template(cur);
         auto starts = [&](const char *s) { return h < cur.size() && x.is(cur[h], s); };
         bool space = starts("namespace") || (starts("inline") && h + 1 < cur.size() && x.is(cur[h + 1], "namespace")) ||
@@ -424,6 +433,7 @@ private:
           bool special = specialized(cur, h, name);
           Declaration d = make(cur, name ? name : cls, scope);
           d.declares = {name ? name : cls};
+          if (name) x.classes.insert(name);
           d.everyone = special || !d.declares[0];
           out.declarations.push_back(d);
           // Members of an anonymous class belong to the class around it. Those of a specialization
@@ -465,6 +475,24 @@ private:
       }
       flush();
       return i;
+    }
+
+    // ALIGNED(class) Vector {...} reads as class alignas(ALIGNED) Vector {...}.
+    void plain_class(Tokens &c) {
+      using namespace clang::tok;
+      const size_t h = after_template(c);
+      if (h + 4 >= c.size() || !x.word(c[h]) || c[h + 1].kind != l_paren || c[h + 3].kind != r_paren || !x.word(c[h + 4])) return;
+      if (!x.is(c[h + 2], "class") && !x.is(c[h + 2], "struct")) return;
+      Token align = c[h + 2];
+      align.id = x.intern("alignas");
+      const Tokens now = {c[h + 2], align, c[h + 1], c[h], c[h + 3]};
+      c.erase(c.begin() + h, c.begin() + h + 4);
+      c.insert(c.begin() + h, now.begin(), now.end());
+    }
+
+    // Whether a word on a line of its own looks like a macro that is complete without a semicolon.
+    static bool alone(llvm::StringRef s) {
+      return s.size() > 2 && !s.contains("INLINE") && llvm::all_of(s, [](char c) { return isupper(c) || isdigit(c) || c == '_'; });
     }
 
     static bool has(const Tokens &c, size_t from, Kind k) {
@@ -563,6 +591,8 @@ private:
       if (at(h, "template") || (at(h, "extern") && at(h + 1, "template")) || at(h, "requires")) return everyone(); // explicit instantiation
       d.inert = at(h, "friend") || (c.size() == h + 2 && (at(h, "class") || at(h, "struct") || at(h, "union")) && x.word(c[h + 1]));
       if (at(h, "friend")) return d.cls ? void(d.declares = {d.cls}) : everyone();
+      if (at(h, "using") && h + 1 < c.size()) x.aliases.insert(c[h + 1].id);
+      if (at(h, "typedef")) x.aliases.insert(c.back().id);
       if (at(h, "using")) {
         if (at(h + 1, "namespace") || h + 1 >= c.size()) return everyone();
         if (h + 2 < c.size() && x.word(c[h + 1]) && !has(c, h, coloncolon)) return void(d.declares = {c[h + 1].id});
@@ -699,7 +729,9 @@ private:
   bool touch(const Declaration &d, Reach &r) {
     if (d.function && std::any_of(d.declares.begin(), d.declares.end(), [&](Id id) { return labelled.contains(id); })) return false;
     if (d.function && !d.everyone && !(d.declares.size() == 1 && d.declares[0] == d.cls)) {
-      r.touch(d.declares[0], d.cls);
+      // `float Vec3::Dot(...)` is a function of that class, unless the name stands for another one.
+      const Id around = d.cls || d.declares.size() < 2 ? d.cls : d.declares[1];
+      r.touch(d.declares[0], d.cls || (classes.contains(around) && !aliases.contains(around) && !macros.count(around)) ? around : 0);
     } else if (d.function && d.cls && !d.everyone) {
       r.touch(d.cls | structor, 0);
     } else { // an operator: its symbol has the names of its class or of its parameters

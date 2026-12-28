@@ -163,7 +163,7 @@ constexpr int max_layers = 16;
 // Same: compiled, and the object did not change. Replacing: about to put the new object in place. Whole: a part of the
 // file will not do. Asked: the server asks for a part.
 // Kept: done with the kept code of the file (see stored.h).
-enum State : char { Unknown, Done, Same, Replacing, Failed, Unsafe, Whole, Asked, Kept };
+enum State : char { Unknown, Done, Same, Replacing, Failed, Unsafe, Whole, Asked, Kept, Stale };
 constexpr int max_jobs = 1024;
 // Several compilers can share a large file. Each of them is a unit, with a number that follows those of the files.
 constexpr unsigned max_units = 4096, max_splits = 1024, max_shares = 8, max_chunks = 8 * max_shares;
@@ -313,6 +313,13 @@ static struct {
   Paths dropped;        // items that do not compile together with the others
   vector<Group> in_order; // the groups before a change put some items last
   Paths moved_up;         // the items that load earlier than before for that
+  struct LastObject {
+    string inlined; // which functions are inside of others in it
+    File::Part part;
+    bool fresh, base, cut;
+  };
+  std::map<unsigned, LastObject> last_objects;         // files with a .was.o
+  std::unordered_map<string, string> inlined_in_kept;  // the same for the objects in `kept`
   Paths swapped;          // headers with new function bodies that the layers do not have yet
   std::set<unsigned> trying; // files of which nothing but functions changed, perhaps
   bool keep_order = false; // some items need others before them
@@ -1425,7 +1432,7 @@ static bool compile(const vector<unsigned> &todo) {
   };
   auto one = [&](unsigned i, unsigned worker) {
     if (why.clear(); once(i, worker)) return true;
-    if (!g.optimised || g.shared->cancel || g.shared->swapped || g.shared->state[i] != Whole) return false;
+    if (!g.optimised || g.shared->cancel || g.shared->swapped || g.shared->state[i] != Whole) return false; // swapped: see compile_rest
     string log = g.verbose ? read_file(output(i, ".log")) : "";
     if (size_t at = log.find("cwk: the whole file: "); at != string::npos) why = log.substr(at, log.find('\n', at) - at);
     g.shared->state[i] = Unknown;
@@ -1506,9 +1513,17 @@ struct NewBodies {
     llvm::StringRef old;
     string now, path;
     vector<part::Hunk> hunks; // in the old text
+    vector<bool> done;        // for each of them, whether it is in a function with a new body
   };
   llvm::DenseMap<FileID, Header> headers;
-  llvm::DenseSet<const FunctionDecl *> done;
+  llvm::DenseSet<FileID> made; // the texts of the new bodies
+
+  [[noreturn]] static void stale_layer(const char *why) {
+    if (g.verbose) fprintf(stderr, "cwk: headers in memory: %s\n", why);
+    g.shared->state[g.unit] = Stale;
+    fflush(nullptr);
+    _exit(0);
+  }
 
   // The header of a function and its body in both texts, if it changed.
   Header *changed(const FunctionDecl *F, part::Range &was, part::Range &is) {
@@ -1523,18 +1538,18 @@ struct NewBodies {
     if (!type || type.getRParenLoc().isInvalid() || F->getLocation().isMacroID() || type.getRParenLoc().isMacroID()) {
       const unsigned end = SM.getDecomposedExpansionLoc(F->getEndLoc()).second;
       if (std::none_of(H.hunks.begin(), H.hunks.end(), [&, at = at](auto &h) { return h.end >= at && h.begin <= end; })) return nullptr;
-      whole_file("a function of a header that a macro makes");
+      stale_layer("a function of a header that a macro makes");
     }
     const unsigned end = SM.getFileOffset(type.getRParenLoc()) + 1;
     auto range = part::definition(H.old, end, options);
     if (!range) {
       if (std::none_of(H.hunks.begin(), H.hunks.end(), [&](auto &h) { return h.end >= end && h.begin <= SM.getDecomposedExpansionLoc(F->getEndLoc()).second; })) return nullptr;
-      whole_file("a function of a header with another form");
+      stale_layer("a function of a header with another form");
     }
     if (std::none_of(H.hunks.begin(), H.hunks.end(), [&](auto &h) { return h.end > range->begin && h.begin <= range->close; })) return nullptr;
     auto after = part::definition(H.now, part::old_offset(H.hunks, end), options);
     if (!after || after->begin != part::old_offset(H.hunks, range->begin) || after->close != part::old_offset(H.hunks, range->close))
-      whole_file("a function of a header ends elsewhere");
+      stale_layer("a function of a header ends elsewhere");
     return was = *range, is = *after, &H;
   }
   // Whether a macro is now what it was at a place in a header.
@@ -1548,33 +1563,87 @@ struct NewBodies {
     if (!M->isBuiltinMacro() && D->getLocation().isValid() && !g.ci->getSourceManager().isBeforeInTranslationUnit(D->getLocation(), at)) return false;
     return llvm::all_of(M->tokens(), [&](const Token &t) { return same_macro(t.isAnnotation() || t.isLiteral() ? nullptr : t.getIdentifierInfo(), at, seen); });
   }
-  void put(FunctionDecl *F, LateParsedTemplate &late, const Header &H, part::Range is) {
+  // Reads the new body of a function as if it stood where the old one ends.
+  CachedTokens read(Header &H, part::Range was, part::Range is, SourceLocation at) {
     SourceManager &SM = g.ci->getSourceManager();
     auto &PP = g.ci->getPreprocessor();
-    const SourceLocation at = late.Toks.back().getLocation();
     llvm::DenseSet<const IdentifierInfo *> seen;
     const string body = H.now.substr(is.begin, is.close + 1 - is.begin);
     for (auto &[kind, word] : part::tokens(body, g.ci->getLangOpts()))
-      if (kind == tok::raw_identifier && !same_macro(PP.getIdentifierInfo(word), at, seen)) whole_file("a macro that has changed since");
-    if (llvm::StringRef(H.path).find_first_of("\"\\\n") != llvm::StringRef::npos) whole_file("the name of a header");
+      if (kind == tok::raw_identifier && !same_macro(PP.getIdentifierInfo(word), at, seen)) stale_layer("a macro that has changed since");
+    if (llvm::StringRef(H.path).find_first_of("\"\\\n") != llvm::StringRef::npos) stale_layer("the name of a header");
     static const char *last = "cwk_end_of_a_new_body";
     const string text = "#line " + std::to_string(1 + llvm::StringRef(H.now).take_front(is.begin).count('\n')) + " \"" + H.path + "\"\n" + body + "\n" + last + "\n";
-    FileID made = SM.createFileID(llvm::MemoryBuffer::getMemBufferCopy(text, H.path), SrcMgr::C_User, 0, 0, at);
-    if (!PP.getCurrentLexer() || PP.EnterSourceFile(made, nullptr, at)) whole_file("no way to read a new body");
+    FileID file = SM.createFileID(llvm::MemoryBuffer::getMemBufferCopy(text, H.path), SrcMgr::C_User, 0, 0, at);
+    if (!PP.getCurrentLexer() || PP.EnterSourceFile(file, nullptr, at)) stale_layer("no way to read a new body");
     CachedTokens tokens;
     for (Token t;;) {
       PP.Lex(t);
-      if (t.is(tok::eof) || t.isAnnotation()) whole_file("a new body that is not complete");
+      if (t.is(tok::eof) || t.isAnnotation()) stale_layer("a new body that is not complete");
       if (t.is(tok::identifier) && t.getIdentifierInfo()->isStr(last)) break;
       // Everything in it is where the old one ends, for the names that it can see.
       t.setLocation(SM.createExpansionLoc(SM.getSpellingLoc(t.getLocation()), at, at, t.getLength()));
       tokens.push_back(t);
     }
     PP.RemoveTopOfLexerStack();
-    if (tokens.empty() || !tokens.back().is(tok::r_brace) || g.ci->getDiagnostics().hasErrorOccurred()) whole_file("a new body that is not complete");
-    tokens.front().setFlagValue(Token::StartOfLine, late.Toks.front().isAtStartOfLine());
-    late.Toks = std::move(tokens);
-    done.insert(F);
+    if (tokens.empty() || !tokens.back().is(tok::r_brace) || g.ci->getDiagnostics().hasErrorOccurred()) stale_layer("a new body that is not complete");
+    tokens.front().setFlagValue(Token::StartOfLine, false);
+    made.insert(file);
+    for (size_t k = 0; k < H.hunks.size(); ++k)
+      if (H.hunks[k].end > was.begin && H.hunks[k].begin <= was.close) H.done[k] = true;
+    return tokens;
+  }
+  // A function that the layer has parsed goes back to one of which only the text is known.
+  void unparse(FunctionDecl *F, Header &H, part::Range was, part::Range is) {
+    SourceManager &SM = g.ci->getSourceManager();
+    Sema &S = g.ci->getSema();
+    auto *body = dyn_cast<CompoundStmt>(F->getBody());
+    if (!body || body->hasStoredFPFeatures() || F->isConstexpr() || F->getReturnType()->getContainedDeducedType()) stale_layer("a function of a special kind");
+    // The linker names of what is inside of a function have numbers, which would go on from the old body.
+    std::set<llvm::StringRef> inside;
+    for (Decl *D : F->decls()) {
+      if (isa<TagDecl>(D)) stale_layer("a function with a class or a lambda");
+      if (auto *V = dyn_cast<VarDecl>(D); V && V->isStaticLocal() && V->getIdentifier()) inside.insert(V->getName());
+    }
+    const llvm::StringRef text = llvm::StringRef(H.now).slice(is.begin, is.close + 1);
+    for (auto &[kind, word] : part::tokens(text, g.ci->getLangOpts()))
+      if (kind == tok::raw_identifier && inside.count(word)) stale_layer("a function with a static variable");
+    auto late = std::make_unique<LateParsedTemplate>();
+    late->Toks = read(H, was, is, SM.getLocForStartOfFile(SM.getDecomposedExpansionLoc(F->getLocation()).first).getLocWithOffset(was.close));
+    late->D = F->getDescribedFunctionTemplate() ? static_cast<Decl *>(F->getDescribedFunctionTemplate()) : F;
+    late->FPO = S.getCurFPFeatures();
+    S.LateParsedTemplateMap[F] = std::move(late);
+    F->setBody(nullptr);
+    F->setLateTemplateParsed(true);
+    // The same for what templates made of it.
+    vector<FunctionDecl *> copies;
+    if (auto *T = F->getDescribedFunctionTemplate())
+      for (auto *C : T->specializations()) copies.push_back(C);
+    if (auto *R = dyn_cast<CXXRecordDecl>(F->getDeclContext()); R && R->getDescribedClassTemplate())
+      for (auto *C : R->getDescribedClassTemplate()->specializations())
+        for (auto *M : C->methods())
+          if (auto *P = M->getInstantiatedFromMemberFunction(); P && P->getCanonicalDecl() == F->getCanonicalDecl()) copies.push_back(M);
+    for (auto *C : copies) {
+      const FunctionDecl *D = nullptr;
+      if (!C->isDefined(D) || !D->getBody()) continue;
+      if (C->getTemplateSpecializationKind() != TSK_ImplicitInstantiation || llvm::any_of(D->decls(), [](Decl *I) { return isa<TagDecl>(I); })) stale_layer("a function that a template made");
+      const_cast<FunctionDecl *>(D)->setBody(nullptr);
+      S.PendingInstantiations.push_back({C, C->getPointOfInstantiation()});
+    }
+  }
+  // Finds the functions in these headers that have a body.
+  void find(DeclContext *DC, vector<FunctionDecl *> &found) {
+    SourceManager &SM = g.ci->getSourceManager();
+    for (Decl *D : DC->noload_decls()) {
+      if (auto *A = dyn_cast<FriendDecl>(D)) D = A->getFriendDecl();
+      if (auto *T = dyn_cast_or_null<TemplateDecl>(D)) D = T->getTemplatedDecl();
+      if (!D || !headers.count(SM.getDecomposedExpansionLoc(D->getLocation()).first)) continue;
+      if (auto *F = dyn_cast<FunctionDecl>(D)) {
+        if (F->doesThisDeclarationHaveABody() && !F->isLateTemplateParsed() && !F->isImplicit()) found.push_back(F);
+      } else if (auto *C = dyn_cast<DeclContext>(D); C && (C->isFileContext() || C->isRecord() || isa<LinkageSpecDecl>(D))) {
+        find(C, found);
+      }
+    }
   }
   void run() {
     SourceManager &SM = g.ci->getSourceManager();
@@ -1589,10 +1658,10 @@ struct NewBodies {
       string path = path_of(E.getFile().getContentCache().OrigEntry->getFileEntry());
       if (!paths.count(path)) continue;
       FileID file = SM.getFileID(SourceLocation::getFromRawEncoding(E.getOffset()));
-      Header H{SM.getBufferData(file), read_file(path), path, {}};
+      Header H{SM.getBufferData(file), read_file(path), path, {}, {}};
       auto hunks = part::compare(H.now, H.old, g.ci->getLangOpts());
-      if (!hunks) whole_file("a preprocessor line in a header");
-      H.hunks = *hunks;
+      if (!hunks) stale_layer("a preprocessor line in a header");
+      H.hunks = *hunks, H.done.resize(hunks->size());
       headers[file] = std::move(H);
     }
     vector<std::pair<FunctionDecl *, LateParsedTemplate *>> late;
@@ -1600,15 +1669,22 @@ struct NewBodies {
       if (auto *F = const_cast<FunctionDecl *>(D); F->isLateTemplateParsed() && !text->Toks.empty() && headers.count(SM.getDecomposedExpansionLoc(F->getLocation()).first)) late.push_back({F, text.get()});
     part::Range was, is;
     for (auto &[F, text] : late)
-      if (auto *H = changed(F, was, is)) put(F, *text, *H, is);
+      if (auto *H = changed(F, was, is)) text->Toks = read(*H, was, is, text->Toks.back().getLocation());
+    if (llvm::all_of(headers, [](auto &h) { return llvm::all_of(h.second.done, [](bool d) { return d; }); })) return;
+    vector<FunctionDecl *> parsed;
+    find(g.ci->getASTContext().getTranslationUnitDecl(), parsed);
+    for (auto *F : parsed)
+      if (auto *H = changed(F, was, is)) unparse(F, *H, was, is);
   }
   // Everything that the new code defines has to have its new body.
   void check(const FunctionDecl *F) {
-    if (headers.empty() || !F) return;
-    if (auto *T = F->getTemplateInstantiationPattern()) F = T;
-    if (const FunctionDecl *D = nullptr; F->isDefined(D)) F = D;
-    part::Range was, is;
-    if (!done.count(F) && changed(F, was, is)) whole_file("a function of a header that the layer has parsed");
+    if (const FunctionDecl *D = nullptr; !headers.empty() && F && F->isDefined(D) && D->getBody()) {
+      SourceManager &SM = g.ci->getSourceManager();
+      if (SourceLocation end = D->getBody()->getEndLoc(); end.isValid() && made.count(SM.getFileID(SM.getSpellingLoc(end)))) return;
+      if (auto *T = D->getTemplateInstantiationPattern()) D = T;
+      part::Range was, is;
+      if (changed(D, was, is)) stale_layer("a function with its old body");
+    }
   }
 } new_bodies;
 
@@ -2434,6 +2510,14 @@ static void replace_layers(const Paths &changed) {
   }
 }
 
+// The layers read the headers of which they only had new function bodies.
+static void read_swapped() {
+  if (g.swapped.empty()) return;
+  g.shared->swapped = false;
+  replace_layers(std::exchange(g.swapped, {}));
+  unlink((g.objdir + "/swapped").c_str());
+}
+
 static string macro_of(llvm::StringRef s) { return s.ltrim(" \t!(").take_while([](char c) { return llvm::isAlnum(c) || c == '_'; }).str(); }
 // The X of #ifndef X and of #if !defined(X), without the #.
 static string missing_macro(llvm::StringRef l) {
@@ -3224,6 +3308,45 @@ static void drop_stale_claims() {
   }
 }
 
+// The objects of the files that compile again, for functions that they do not have afterwards.
+static void save_last_objects(const vector<unsigned> &files) {
+  if (!g.optimised || g.windows || !g.symbols_known) return;
+  for (unsigned i : files)
+    if (i < g.files.size() && !g.last_objects.count(i)) {
+      const File &f = g.files[i];
+      g.last_objects[i] = {read_file(object(i, ".in")), f.part, f.fresh, f.base, f.cut};
+      unlink(object(i, ".was.o").c_str()), void(link(object(i).c_str(), object(i, ".was.o").c_str()));
+    }
+}
+static void drop_last_objects() {
+  for (auto &l : std::exchange(g.last_objects, {})) unlink(object(l.first, ".was.o").c_str());
+}
+// A compiler that was stopped may have claimed functions that files which did finish rely on, or a file has left a function
+// to it. These files get their last objects back, which are as right as before, until every function has a file again.
+static unsigned take_back(std::set<unsigned> finished) {
+  const size_t had = finished.size();
+  for (bool more = true; more;) {
+    more = false;
+    for (auto &name : vector<string>(g.orphans.begin(), g.orphans.end())) {
+      auto it = g.symbols.find(name);
+      if (it == g.symbols.end() || !it->second.files.empty() || it->second.users.empty() || !g.claims.find(Claims::key(name), false)) continue;
+      auto was = g.lost.find(name);
+      const std::set<unsigned> last = {was == g.lost.end() ? ~0u : was->second}, users(it->second.users.begin(), it->second.users.end());
+      for (unsigned i : was != g.lost.end() && finished.count(was->second) ? last : users) {
+        if (!finished.erase(i)) continue;
+        auto &l = g.last_objects[i];
+        if (rename(object(i, ".was.o").c_str(), object(i).c_str())) continue;
+        if (l.inlined.empty()) unlink(object(i, ".in").c_str());
+        else write_file(object(i, ".in"), l.inlined.data(), l.inlined.size());
+        File &f = g.files[i];
+        f.built = Unconfirmed, f.part = l.part, f.fresh = l.fresh, f.base = l.base, f.cut = l.cut;
+        read_symbols(i), more = true;
+      }
+    }
+  }
+  return had - finished.size();
+}
+
 // Functions that a file no longer has, and that others need, can come from its last object (keep.h).
 static void keep_lost() {
   std::map<unsigned, std::set<string>> all;
@@ -3252,15 +3375,37 @@ static void keep_lost() {
     if (g.verbose) fprintf(stderr, "cwk: %zu functions %s from the last object: %s\n", names.size(), ok ? "stay" : "cannot stay", g.files[i].path.c_str());
     if (!ok) continue;
     g.linked = false;
+    string &inside = g.inlined_in_kept[path] = g.last_objects[i].inlined;
+    for (auto &name : names) inside += name + "\n";
     g.kept[i].push_back(path);
     read_symbols(i);
   }
 }
 static void drop_kept() {
+  g.inlined_in_kept.clear();
   for (auto &[i, paths] : std::exchange(g.kept, {})) {
     for (auto &p : paths) unlink(p.c_str());
     read_symbols(i), g.linked = false;
   }
+}
+// The same for those that may have an old copy of a changed function inside.
+static void drop_kept(const NameIndex::Reach &reach) {
+  auto old = [&](const string &path) {
+    auto it = g.inlined_in_kept.find(path);
+    if (it == g.inlined_in_kept.end() || reach.vague) return true;
+    for (llvm::StringRef rest = it->second, name; !rest.empty();) {
+      std::tie(name, rest) = rest.split('\n');
+      vector<NameIndex::Id> names;
+      g.names_of.names_in(name, names);
+      if (reach.contains(names)) return true;
+    }
+    return false;
+  };
+  vector<unsigned> less;
+  for (auto &[i, paths] : g.kept)
+    if (std::erase_if(paths, [&](auto &p) { return old(p) && (g.inlined_in_kept.erase(p), unlink(p.c_str()), true); })) less.push_back(i);
+  std::erase_if(g.kept, [](auto &k) { return k.second.empty(); });
+  for (unsigned i : less) read_symbols(i), g.linked = false;
 }
 
 // A file may no longer have a function that others only declare. Gives each such function to a file that
@@ -3284,7 +3429,10 @@ static vector<unsigned> replace_missing() {
     }
     if (cost(best)) chosen.push_back(best);
     g.claims.give(*owner, best + 1);
-    if (g.verbose) fprintf(stderr, "cwk: %s now comes from %s\n", name.c_str(), g.files[best].path.c_str());
+    if (g.verbose) {
+      auto was = g.lost.find(name);
+      fprintf(stderr, "cwk: %s now comes from %s%s%s\n", name.c_str(), g.files[best].path.c_str(), was == g.lost.end() ? "" : ", was in ", was == g.lost.end() ? "" : g.files[was->second].path.c_str());
+    }
   }
   g.orphans.clear();
   for (unsigned i : chosen) g.files[i].built = No, Parts::forget(i); // a part that stays would not have the function
@@ -3452,8 +3600,8 @@ static vector<unsigned> find_changes() {
   // If only function bodies changed, the layers can wait until after the answer. A file without kept code has to read the
   // changed headers itself, so there should be few.
   const auto without_code = std::count_if(todo.begin(), todo.end(), [](unsigned i) { return access(object(i, ".bc").c_str(), R_OK) != 0; });
-  static const bool may_swap = getenv("CWK_SWAP"); // not yet faster: the layer that parses all bodies has none to replace
-  if (may_swap && g.optimised && !g.windows && !g.c && blunt.empty() && reach.dirty.empty() && !reach.vague && without_code <= 4) {
+  static const bool may_swap = !getenv("CWK_NO_SWAP");
+  if (may_swap && g.optimised && !g.windows && !g.c && blunt.empty() && reach.dirty.empty() && !reach.vague && without_code <= 2) {
     string text;
     for (auto &c : changed)
       if (std::any_of(g.layers.begin(), g.layers.end(), [&](auto &l) { return l.headers.count(c); })) g.swapped.insert(c), text += c + "\n";
@@ -3466,6 +3614,7 @@ static vector<unsigned> find_changes() {
   auto is_header = [](auto &c) { return std::none_of(g.files.begin(), g.files.end(), [&](auto &f) { return f.path == c; }); };
   g.blunt = std::any_of(blunt.begin(), blunt.end(), is_header);
   if (g.blunt || (!reach.dirty.empty() && std::any_of(changed.begin(), changed.end(), is_header))) drop_kept();
+  else if (!reach.touched.empty()) drop_kept(reach);
   return todo;
 }
 
@@ -3630,20 +3779,12 @@ static int build() {
   if (g.symbols_known) // a background compiler that was stopped may have left some out
     for (unsigned i : replace_missing())
       if (std::find(rest.begin(), rest.end(), i) == rest.end()) rest.push_back(i), todo.push_back(i), unread.push_back(i);
-  struct LastObjects { // of the files that compile again
-    std::set<unsigned> files;
-    void save(const vector<unsigned> &more) {
-      if (!g.optimised || g.windows || !g.symbols_known) return;
-      for (unsigned i : more)
-        if (i < g.files.size() && files.insert(i).second) unlink(object(i, ".was.o").c_str()), void(link(object(i).c_str(), object(i, ".was.o").c_str()));
-    }
-    ~LastObjects() {
-      for (unsigned i : files) unlink(object(i, ".was.o").c_str());
-    }
+  struct LastObjects {
+    ~LastObjects() { drop_last_objects(); }
   } last_objects;
   g.lost.clear();
   if (g.optimised && g.symbols_known) g.claims.leave(rest); // else nobody knows what the others need
-  last_objects.save(rest);
+  save_last_objects(rest);
   // Files of which nothing but functions changed, perhaps.
   static const bool parts = !getenv("CWK_WHOLE") && !g.c && !g.windows; // part.h changes ELF objects of C++
   auto &trying = g.trying;
@@ -3674,7 +3815,7 @@ static int build() {
       std::map<int, vector<unsigned>> by_layer = std::exchange(first, {});
       double r = by_layer.empty() ? now() : t;
       if (by_layer.empty()) {
-        last_objects.save(rest);
+        save_last_objects(rest);
         g.shared->part_size = part_size(rest.size());
         g.shared->spare = rest.size() * 2 <= g.jobs;
         for (unsigned i : rest) by_layer[layer_for(g.files[file_of(i)])].push_back(i);
@@ -3689,12 +3830,16 @@ static int build() {
         show_times(done, r);
       }
       auto shared = unite(by_layer);
-      vector<unsigned> again = rest;
+      vector<unsigned> again = rest, stale;
       for (auto &[layer, some] : by_layer)
         for (unsigned i : some) {
           File &f = g.files[i];
           char s = g.shared->state[i];
-          if (trying.count(i) && (s == Kept || s == Same || (s == Done && !g.optimised))) {
+          if (s == Stale) {
+            stale.push_back(i), again.push_back(i);
+            if (g.verbose) fprintf(stderr, "cwk: again: %s\n%s", f.path.c_str(), messages(i, shared.count(i)).c_str());
+            continue;
+          } else if (trying.count(i) && (s == Kept || s == Same || (s == Done && !g.optimised))) {
             if (s != Same || f.part == File::Made) g.linked = false;
             f.built = Unconfirmed, f.part = g.optimised ? File::Merged : s == Done ? File::Made : File::Comments; // line numbers can be old
             f.fresh = g.optimised;
@@ -3705,7 +3850,7 @@ static int build() {
             again.push_back(i);
             continue;
           } else if (s == Done && shared.count(i)) {
-            f.built = Unconfirmed, f.part = File::Shares, f.base = false, g.linked = false;
+            f.built = Unconfirmed, f.part = File::Shares, f.base = false, f.fresh = true, g.linked = false;
             f.proven = g.generation, f.proven_layer = layer;
           } else if (s == Done || s == Same) {
             f.built = Yes, f.proven = g.generation, f.proven_layer = layer, f.base = true;
@@ -3732,6 +3877,13 @@ static int build() {
           if (string log = messages(i, shared.count(i)); !log.empty()) fwrite(log.data(), 1, log.size(), stderr);
         }
       rest = again;
+      if (!g.swapped.empty() && rest.size() > 2) { // the new headers after all
+        read_swapped();
+        g.shared->part_size = part_size(rest.size()), g.shared->spare = false;
+        first = compile_while_loading(rest, trying);
+        continue;
+      }
+      for (unsigned i : stale) trying.erase(i);
       if (rest.empty() && ok && g.symbols_known) {
         // A new object may no longer have a function that others need.
         for (unsigned i : unread)
@@ -3743,6 +3895,7 @@ static int build() {
           trying.erase(i); // the kept code gives the same object again
           if (std::find(rest.begin(), rest.end(), i) == rest.end()) rest.push_back(i);
         }
+        g.undivided.insert(rest.begin(), rest.end()); // only a whole object shows what it has
         add(rest);
         round = -1;
       }
@@ -3802,11 +3955,14 @@ static void start_confirming() {
   for (auto &w : by_layer) g.confirming_layers.insert(w.first);
   g.began = clock_ns(), g.backed_up = false;
   g.shared->part_size = largest_part, g.shared->spare = false;
+  g.lost.clear();
+  for (auto &w : by_layer) save_last_objects(w.second);
   start_compiling(g.confirming, true);
 }
 
 static void end_confirming(bool link) {
-  unsigned confirmed = 0, differ = 0, cut = 0;
+  unsigned confirmed = 0, differ = 0, cut = 0, back = 0;
+  std::set<unsigned> finished; // those that can have their last object back
   for (auto &[layer, files] : g.confirming)
     for (unsigned i : files) {
       File &f = g.files[i];
@@ -3819,6 +3975,7 @@ static void end_confirming(bool link) {
       }
       f.built = done ? Yes : No; // a file that failed compiles again with the next call, which can report it
       confirmed += done, differ += s == Done && !f.cut, cut += f.cut;
+      if (done && g.last_objects.count(i) && f.part != File::Shares) finished.insert(i);
       f.cut &= !done;
       if (done) f.proven = g.generation, f.proven_layer = layer, g.compiled.push_back(i);
       if (s != Same || f.part) g.linked = false;
@@ -3828,6 +3985,8 @@ static void end_confirming(bool link) {
     }
   g.confirming.clear();
   learn_dependencies();
+  if (!link) confirmed -= back = take_back(finished);
+  drop_last_objects();
   if (link)
     for (unsigned i : replace_missing()) g.files[i].built = Unconfirmed, g.needed.insert(i); // compiles right after this
   unsigned left = std::count_if(g.files.begin(), g.files.end(), [](auto &f) { return f.built == Unconfirmed; });
@@ -3838,7 +3997,7 @@ static void end_confirming(bool link) {
     if (!failed) g.linked = true, g.program = stamp(g.out);
   }
   std::ofstream log(g.objdir + "/confirm.log", std::ios::app);
-  log << (link ? "" : "cancelled: ") << confirmed << " files compiled after the answer, " << differ << " objects changed, " << cut << " had old functions taken out" << (failed ? ", LINK FAILED" : "");
+  log << (link ? "" : "cancelled: ") << confirmed << " files compiled after the answer, " << differ << " objects changed, " << cut << " had old functions taken out" << (back ? ", " + std::to_string(back) + " have their last object back" : "") << (failed ? ", LINK FAILED" : "");
   if (link && left) log << ", " << left << " more to compile";
   log << "\n";
   save_state();
@@ -3891,11 +4050,7 @@ static void reply(int code) {
 // Loads more headers until the next call comes. The caller sends its error stream along, so messages
 // go straight there. Returns false when the server should end.
 static bool next_call() {
-  if (!g.swapped.empty()) {
-    g.shared->swapped = false;
-    replace_layers(std::exchange(g.swapped, {}));
-    unlink((g.objdir + "/swapped").c_str());
-  }
+  read_swapped();
   for (int minutes = 0;;) {
     load_next();
     if (!loading() && g.confirming.empty()) start_confirming();
