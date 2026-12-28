@@ -1,0 +1,222 @@
+// What a file gets from the shared headers.
+//
+// Layers read headers for all files, so a compiler starts with the declarations of some that its file does not include.
+// Clang must not find those by name (patches/0005), and only a file that includes a header may define its functions and
+// variables. Both follow the #includes: those of the file, and those of each shared header when it was read.
+#pragma once
+#include <algorithm>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/DeclCXX.h"
+#include "clang/AST/DeclTemplate.h"
+#include "clang/Basic/FileEntry.h"
+#include "clang/Basic/SourceManager.h"
+#include "clang/Lex/Lexer.h"
+#include "llvm/ADT/DenseMap.h"
+
+namespace view {
+// A header is a number here. 0 stands for the options, which can include some too.
+inline unsigned number(const clang::FileEntry *F) { return F ? F->getUID() + 1 : 0; }
+
+static std::vector<std::vector<unsigned>> includes(1);       // by header
+static llvm::DenseMap<clang::FileID, unsigned> shared;       // the texts that layers have read
+static std::vector<std::pair<unsigned, unsigned>> texts;     // the same in order: where each begins, and its header
+static std::vector<std::pair<clang::Decl *, unsigned>> kept; // definitions for the files that include this header
+static std::vector<clang::CXXRecordDecl *> tables;           // classes whose virtual tables shared headers use
+
+inline void add(unsigned from, unsigned to) {
+  if (from >= includes.size()) includes.resize(from + 64);
+  if (auto &all = includes[from]; std::find(all.begin(), all.end(), to) == all.end()) all.push_back(to);
+}
+
+// A layer begins to read a text, perhaps that of a header.
+inline void read(clang::SourceManager &SM, clang::FileID F) {
+  const unsigned header = number(SM.getFileEntryForID(F));
+  if (header) shared[F] = header;
+  texts.push_back({SM.getLocForStartOfFile(F).getRawEncoding(), header});
+}
+
+struct Headers {
+  std::vector<char> have;
+  bool contains(unsigned h) const { return h < have.size() && have[h]; }
+  void add(unsigned h) { // and all that it includes
+    std::vector<unsigned> todo = {h};
+    while (!todo.empty()) {
+      h = todo.back(), todo.pop_back();
+      if (h >= have.size()) have.resize(h + 256);
+      if (std::exchange(have[h], 1) || h >= includes.size()) continue;
+      todo.insert(todo.end(), includes[h].begin(), includes[h].end());
+    }
+  }
+};
+
+// For a compiler
+static clang::SourceManager *manager = nullptr;
+static unsigned own = 0; // where its own text begins, behind all shared ones
+static Headers seen;     // so far
+
+inline bool hides(clang::FileID F) {
+  auto it = shared.find(F);
+  return it != shared.end() && !seen.contains(it->second);
+}
+inline bool hides(clang::SourceLocation L) { // Clang asks this for most names, so it does not search all places
+  if (L.isMacroID()) L = manager->getExpansionLoc(L);
+  const unsigned at = L.getRawEncoding();
+  if (at >= own || !at) return false;
+  auto next = std::upper_bound(texts.begin(), texts.end(), std::pair(at, ~0u));
+  if (next == texts.begin()) return false;
+  const unsigned header = std::prev(next)->second;
+  return header && !seen.contains(header);
+}
+inline void begin(clang::SourceManager &SM, clang::FileID file) {
+  manager = &SM, own = SM.getLocForStartOfFile(file).getRawEncoding();
+  seen.add(0);
+}
+
+// Whether a function is from a header that the file does not include, or an instance of a template with a class of such
+// a header. If one is needed after all, its code sees everything.
+inline bool foreign(const clang::TagDecl *D);
+inline bool foreign(llvm::ArrayRef<clang::TemplateArgument> all) {
+  return std::any_of(all.begin(), all.end(), [](auto &A) {
+    using clang::TemplateArgument;
+    if (A.getKind() == TemplateArgument::Pack) return foreign(A.getPackAsArray());
+    if (A.getKind() == TemplateArgument::Declaration) return hides(A.getAsDecl()->getLocation());
+    if (A.getKind() != TemplateArgument::Type) return false;
+    const clang::Type *T = A.getAsType()->getBaseElementTypeUnsafe();
+    while (!T->getPointeeType().isNull()) T = T->getPointeeType()->getBaseElementTypeUnsafe();
+    return foreign(T->getAsTagDecl());
+  });
+}
+inline bool foreign(const clang::TagDecl *D) {
+  if (!D) return false;
+  if (const clang::TagDecl *full = D->getDefinition()) D = full;
+  if (hides(D->getLocation())) return true;
+  for (const clang::DeclContext *C = D; !C->isFileContext(); C = C->getParent())
+    if (auto *S = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(C); S && foreign(S->getTemplateArgs().asArray())) return true;
+  return false;
+}
+inline bool foreign(const clang::FunctionDecl *F) {
+  if (hides(F->getLocation())) return true;
+  if (auto *A = F->getTemplateSpecializationArgs(); A && foreign(A->asArray())) return true;
+  auto *R = llvm::dyn_cast<clang::CXXRecordDecl>(F->getDeclContext());
+  return R && foreign(R);
+}
+
+// A variable that start-up code sets.
+inline bool computed(const clang::VarDecl *V) {
+  using namespace clang;
+  return V->isThisDeclarationADefinition() == VarDecl::Definition && V->isFileVarDecl() && !V->isInvalidDecl() && !V->isTemplated() &&
+         ((V->hasInit() && !V->hasConstantInitialization()) || V->needsDestruction(V->getASTContext()));
+}
+// Whether a declaration is or contains something that Clang puts into an object even if nothing there uses it.
+inline bool has_one(clang::Decl *D) {
+  using namespace clang;
+  if (auto *V = dyn_cast<VarDecl>(D))
+    return computed(V) || (V->isThisDeclarationADefinition() == VarDecl::Definition && V->isFileVarDecl() && !V->isInvalidDecl() && V->getASTContext().DeclMustBeEmitted(V));
+  if (auto *F = dyn_cast<FunctionDecl>(D))
+    return F->doesThisDeclarationHaveABody() && !(F->isInlined() && !F->hasAttrs()) && !F->isInvalidDecl() && F->getASTContext().DeclMustBeEmitted(F);
+  if (isa<FileScopeAsmDecl>(D)) return true;
+  if (auto *R = dyn_cast<CXXRecordDecl>(D)) {
+    if (!R->isThisDeclarationADefinition() || R->isDependentContext()) return false;
+    for (auto *d : R->decls())
+      if (auto *V = dyn_cast<VarDecl>(d); V ? computed(V) : isa<CXXRecordDecl>(d) && has_one(d)) return true;
+    return false;
+  }
+  if (!isa<NamespaceDecl, LinkageSpecDecl, ExportDecl>(D)) return false;
+  for (auto *d : cast<DeclContext>(D)->decls())
+    if (has_one(d)) return true;
+  return false;
+}
+
+// For a layer: keeps back what has such a definition, and hands on the rest.
+template <class F> bool keep(clang::SourceManager &SM, clang::Decl *D, F &&hand_on) {
+  using namespace clang;
+  if (!has_one(D)) return hand_on(D);
+  if (isa<NamespaceDecl, LinkageSpecDecl, ExportDecl>(D)) {
+    for (auto *d : cast<DeclContext>(D)->decls())
+      if (!keep(SM, d, hand_on)) return false;
+    return true;
+  }
+  auto it = shared.find(SM.getFileID(SM.getExpansionLoc(D->getLocation())));
+  if (it == shared.end()) return hand_on(D);
+  kept.push_back({D, it->second});
+  return true;
+}
+
+static std::vector<std::pair<clang::SourceLocation, unsigned>> arrivals; // what the file includes, and where
+
+// For a compiler: hands on the definitions of what the file includes before this place, or anywhere if it is invalid.
+template <class F> void release(clang::SourceManager &SM, clang::SourceLocation place, F &&hand_on) {
+  static Headers reached;
+  static size_t arrived = 0;
+  if (kept.empty()) return;
+  bool more = reached.have.empty();
+  if (more) reached.add(0);
+  for (; arrived < arrivals.size(); ++arrived) {
+    auto &[at, header] = arrivals[arrived];
+    if (place.isValid() && !SM.isBeforeInTranslationUnit(at, SM.getExpansionLoc(place))) break;
+    more |= !reached.contains(header), reached.add(header);
+  }
+  if (!more) return;
+  auto all = std::exchange(kept, {});
+  for (auto &[D, header] : all)
+    if (reached.contains(header)) hand_on(D);
+    else kept.push_back({D, header});
+}
+
+// Finds out which #includes are inside of braces. A header is something else there: its functions are in a namespace, or
+// they have the linkage of C.
+enum Place : char { Outside, InLinkage, Inside };
+class Braces {
+  struct Text {
+    unsigned at = 0;       // read so far
+    Place outer = Outside; // where the file itself is included
+    std::vector<bool> open; // for each brace, whether it is that of extern "C" {
+    std::vector<std::pair<unsigned, unsigned>> skipped; // by an #if
+  };
+  clang::SourceManager &SM;
+  const clang::LangOptions &options;
+  llvm::DenseMap<clang::FileID, Text> texts;
+
+public:
+  Braces(clang::SourceManager &SM, const clang::LangOptions &options) : SM(SM), options(options) {}
+  void skip(clang::SourceRange R) {
+    auto [F, begin] = SM.getDecomposedLoc(R.getBegin());
+    texts[F].skipped.push_back({begin, SM.getFileOffset(R.getEnd())});
+  }
+  // The places in a file have to come in order.
+  Place place(clang::SourceLocation L) {
+    using namespace clang;
+    auto [F, end] = SM.getDecomposedLoc(L);
+    if (auto it = texts.find(F); it == texts.end() || !it->second.at) {
+      SourceLocation up = SM.getIncludeLoc(F);
+      Place outer = up.isValid() ? place(SM.getExpansionLoc(up)) : Outside;
+      texts[F].outer = outer;
+    }
+    Text &t = texts[F];
+    llvm::StringRef part = SM.getBufferData(F).slice(t.at, end);
+    const unsigned from = std::exchange(t.at, std::max(t.at, end));
+    if (part.contains('{') || part.contains('}')) {
+      const std::string text = part.str();
+      Lexer lexer(SourceLocation(), options, text.data(), text.data(), text.data() + text.size());
+      bool directive = false, string = false;
+      for (Token T;;) {
+        lexer.LexFromRawLexer(T);
+        if (T.is(tok::eof)) break;
+        if (T.isAtStartOfLine()) directive = T.is(tok::hash);
+        const unsigned at = from + (lexer.getBufferLocation() - text.data()) - T.getLength();
+        if (directive || std::any_of(t.skipped.begin(), t.skipped.end(), [&](auto &s) { return s.first <= at && at < s.second; })) continue;
+        if (T.is(tok::l_brace)) t.open.push_back(string);
+        if (T.is(tok::r_brace) && !t.open.empty()) t.open.pop_back();
+        string = T.is(tok::string_literal);
+      }
+    }
+    if (t.open.empty()) return t.outer;
+    return std::max(t.outer, std::find(t.open.begin(), t.open.end(), false) == t.open.end() ? InLinkage : Inside);
+  }
+};
+static llvm::DenseMap<unsigned, Place> places; // where each shared header was first included
+} // namespace view

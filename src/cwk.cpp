@@ -102,8 +102,10 @@ extern bool FoldingSetSparse; // patches/0002
 }
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/xxhash.h"
 #include "stored.h"
+#include "view.h"
 #ifndef CWK_SYSTEM_MALLOC
 #include "memory.h"
 #endif
@@ -113,7 +115,6 @@ extern bool FoldingSetSparse; // patches/0002
 #include "keep.h"
 #include "names.h"
 #include "part.h"
-#include "start_up.h"
 
 using namespace clang;
 using std::string;
@@ -275,8 +276,10 @@ struct Layer {
 
 constexpr int restart = 100; // reply: this server does not fit the command
 
-// The Clang side of patches/0003.
+// The Clang side of patches/0003 to 0005.
 namespace clang {
+extern bool (*IsNotIncluded)(SourceLocation Loc);
+extern void (*BeforeFinalWarnings)(Sema &S);
 extern bool (*EmittedElsewhere)(llvm::StringRef MangledName, const FunctionDecl *FD);
 extern void (*InstantiateNow)(FunctionDecl *FD);
 extern void (*ParseNow)(FunctionDecl *FD);
@@ -600,33 +603,72 @@ static void save(uint64_t main_address) {
 
 static string path_of(const FileEntry &F) { return F.tryGetRealPathName().str(); }
 
+// Ends a compiler that cannot use its shared headers. Its file starts again with fewer of them.
+[[noreturn]] static void without_shared(const string &why) {
+  fprintf(stderr, "cwk: %s\n", why.c_str());
+  g.shared->state[g.unit] = Unsafe;
+  fflush(nullptr);
+  _exit(0);
+}
+
+// Whether a header gives its functions the linkage of C by itself, so that it is the same inside of extern "C" { }.
+static bool knows_linkage(SourceManager &SM, FileEntryRef F) {
+  if (path_of(F.getFileEntry()).starts_with("/usr/")) return true;
+  auto text = SM.getMemoryBufferForFileOrNone(F);
+  return !text || text->getBuffer().contains("extern \"C\"") || text->getBuffer().contains("__cplusplus") || text->getBuffer().contains("BEGIN_DECLS");
+}
+// Whether a header that is skipped, as a layer has read it before, would be something else at this place.
+static bool misplaced(view::Place here, SourceManager &SM, FileEntryRef F) {
+  auto there = view::places.find(view::number(&F.getFileEntry()));
+  return there != view::places.end() && (here == view::Inside || (here != there->second && !knows_linkage(SM, F)));
+}
+
 // The shared headers were read before this file. That is only right if the file does not define a
 // macro that they mention before it includes one of them. Such a file goes to layer 0.
 struct SharedHeaderGuard : PPCallbacks {
   SourceManager &SM;
+  view::Braces braces;
   bool risky = false;
-  SharedHeaderGuard(SourceManager &SM) : SM(SM) {}
+  SourceLocation fresh; // the last #include of a header that nothing before has included
+  SharedHeaderGuard(SourceManager &SM, const LangOptions &options) : SM(SM), braces(SM, options) {}
   void macro(const Token &Name) {
     if (SM.getFileID(Name.getLocation()) == g.first && g.names.contains(Name.getIdentifierInfo())) risky = true;
   }
-  void use(const MacroDefinition &MD) {
-    if (const MacroInfo *I = MD.getMacroInfo()) g.used.insert(SM.getFileID(I->getDefinitionLoc()));
+  // The macros of a header that the file does not include are there too. Clang asks for them in no other way.
+  void use(const Token &Name, const MacroDefinition &MD, bool guard = false) {
+    const MacroInfo *I = MD.getMacroInfo();
+    if (!I) return;
+    FileID F = SM.getFileID(I->getDefinitionLoc());
+    g.used.insert(F);
+    if (!view::hides(F)) return;
+    // #ifndef A_H before #include "a.h", and what the headers of the system do for each type that several of them have
+    if (guard && (I->isUsedForHeaderGuard() || SM.isInSystemHeader(Name.getLocation()))) view::seen.add(view::shared[F]);
+    else without_shared("it uses the name of a macro of a header that it does not include: " + Name.getIdentifierInfo()->getName().str());
   }
-  void MacroDefined(const Token &Name, const MacroDirective *) override { macro(Name); }
+  void MacroDefined(const Token &Name, const MacroDirective *D) override {
+    macro(Name);
+    const MacroDirective *last = D->getPrevious();
+    if (const MacroInfo *I = last ? last->getMacroInfo() : nullptr; I && last->isDefined() && view::hides(I->getDefinitionLoc()))
+      without_shared("it defines a macro of a header that it does not include: " + Name.getIdentifierInfo()->getName().str());
+  }
+  void SourceRangeSkipped(SourceRange R, SourceLocation) override { braces.skip(R); }
   void MacroUndefined(const Token &Name, const MacroDefinition &, const MacroDirective *) override { macro(Name); }
-  void MacroExpands(const Token &, const MacroDefinition &MD, SourceRange, const MacroArgs *) override { use(MD); }
-  void Defined(const Token &, const MacroDefinition &MD, SourceRange) override { use(MD); }
-  void Ifdef(SourceLocation, const Token &, const MacroDefinition &MD) override { use(MD); }
-  void Ifndef(SourceLocation, const Token &, const MacroDefinition &MD) override { use(MD); }
+  void MacroExpands(const Token &T, const MacroDefinition &MD, SourceRange, const MacroArgs *) override { use(T, MD); }
+  void Defined(const Token &T, const MacroDefinition &MD, SourceRange) override { use(T, MD, true); }
+  void Ifdef(SourceLocation, const Token &T, const MacroDefinition &MD) override { use(T, MD); }
+  void Ifndef(SourceLocation, const Token &T, const MacroDefinition &MD) override { use(T, MD, true); }
   void InclusionDirective(SourceLocation Loc, const Token &, StringRef, bool, CharSourceRange, OptionalFileEntryRef F,
                           StringRef, StringRef, const Module *, bool, SrcMgr::CharacteristicKind) override {
     if (!F) return;
     string to = path_of(F->getFileEntry());
     g.included.insert(to);
-    if (start_up::on) start_up::arrivals.push_back({Loc, to});
-    if (!risky || SM.getFileID(Loc) != g.first || !g.headers.count(to)) return;
-    g.shared->state[g.unit] = Unsafe;
-    _exit(0);
+    const unsigned header = view::number(&F->getFileEntry());
+    fresh = view::seen.contains(header) || !g.headers.count(to) ? SourceLocation() : Loc;
+    view::arrivals.push_back({Loc, header}), view::seen.add(header);
+    if (risky && g.headers.count(to) && SM.getFileID(Loc) == g.first) without_shared("it defines a macro that they use");
+  }
+  void FileSkipped(const FileEntryRef &F, const Token &, SrcMgr::CharacteristicKind) override {
+    if (fresh.isValid() && misplaced(braces.place(fresh), SM, F)) without_shared("it includes one of them inside of braces: " + path_of(F.getFileEntry()));
   }
 };
 
@@ -688,6 +730,7 @@ static bool emitted_elsewhere(llvm::StringRef name, const FunctionDecl *F) {
 static void instantiate_now(FunctionDecl *F) {
   Sema &S = g.ci->getSema();
   S.TUScope = g.scope; // cleared at the end of the file, but built-in functions are still declared in it
+  llvm::SaveAndRestore<bool (*)(SourceLocation)> all(IsNotIncluded, view::foreign(F) ? nullptr : IsNotIncluded);
   S.InstantiateFunctionDefinition(F->getPointOfInstantiation(), F, /*Recursive=*/true, /*DefinitionRequired=*/false, /*AtEndOfTU=*/true);
   S.DefineUsedVTables();
   S.PerformPendingInstantiations(/*LocalOnly=*/false, /*AtEndOfTU=*/true);
@@ -702,6 +745,24 @@ static void parse_now(FunctionDecl *F) {
   S.LateTemplateParser(S.OpaqueParser, *it->second);
   S.DefineUsedVTables();
   S.PerformPendingInstantiations(/*LocalOnly=*/false, /*AtEndOfTU=*/true);
+}
+
+// At the end of a file, before Clang looks for what is undefined or unused (patches/0005): takes out what is only
+// missing because its body is still text, and what belongs to headers that the file does not include.
+static void before_final_warnings(Sema &S) {
+  S.UndefinedButUsed.remove_if([](auto &use) {
+    auto *F = dyn_cast<FunctionDecl>(use.first);
+    const FunctionDecl *P = F ? F->getTemplateInstantiationPattern() : nullptr;
+    return (P && P->isDefined()) || view::hides(use.second);
+  });
+  if (S.UnusedPrivateFields.empty() || g.ci->getDiagnostics().isIgnored(diag::warn_unused_private_field, SourceLocation())) return;
+  llvm::DenseSet<const IdentifierInfo *> fields, used;
+  for (auto *D : S.UnusedPrivateFields) fields.insert(D->getIdentifier());
+  for (auto &[F, body] : S.LateParsedTemplateMap)
+    if (F->isLateTemplateParsed())
+      for (auto &T : body->Toks)
+        if (T.is(tok::identifier) && fields.contains(T.getIdentifierInfo())) used.insert(T.getIdentifierInfo());
+  S.UnusedPrivateFields.remove_if([&](auto *D) { return used.contains(D->getIdentifier()) || view::hides(D->getLocation()); });
 }
 
 // Visits the functions with a body, from what the module has to define to all that it uses.
@@ -1553,10 +1614,20 @@ static bool write_deps(SourceManager &SM, const string &path = "") {
 // ---------------------------------------------------------------------------------------------
 // Layers
 
+// The item of this layer that a place belongs to, or -1.
+static int item_at(SourceManager &SM, SourceLocation L) {
+  L = SM.getExpansionLoc(L);
+  while (L.isValid() && SM.getFileID(L) != g.items_file) L = SM.getIncludeLoc(SM.getFileID(L));
+  return L.isValid() ? int(SM.getSpellingLineNumber(L)) - 1 : -1;
+}
+
 // Records who includes whom in the shared headers.
 struct IncludeRecorder : PPCallbacks {
   SourceManager &SM;
-  IncludeRecorder(SourceManager &SM) : SM(SM) {}
+  view::Braces braces;
+  view::Headers of_item; // what the current item includes
+  SourceLocation fresh;  // the last #include of a header that nothing before in this item has included
+  IncludeRecorder(SourceManager &SM, const LangOptions &options) : SM(SM), braces(SM, options) {}
   // CWK_HEADER_TIMES: writes the time that each header takes without those it includes, to objdir/header-times.
   const bool timed = getenv("CWK_HEADER_TIMES");
   double last = now();
@@ -1568,10 +1639,28 @@ struct IncludeRecorder : PPCallbacks {
     last = t, current = next;
   }
   void FileChanged(SourceLocation Loc, FileChangeReason Reason, SrcMgr::CharacteristicKind, FileID) override {
-    if (!timed || g.file >= 0 || (Reason != EnterFile && Reason != ExitFile)) return;
-    auto E = SM.getFileEntryRefForID(SM.getFileID(SM.getExpansionLoc(Loc)));
-    charge(E ? path_of(E->getFileEntry()) : "-");
+    if (g.file >= 0 || (Reason != EnterFile && Reason != ExitFile)) return;
+    FileID F = SM.getFileID(SM.getExpansionLoc(Loc));
+    auto E = SM.getFileEntryRefForID(F);
+    if (Reason == EnterFile) view::read(SM, F);
+    if (timed) charge(E ? path_of(E->getFileEntry()) : "-");
   }
+  void FileSkipped(const FileEntryRef &F, const Token &, SrcMgr::CharacteristicKind) override {
+    if (g.file < 0 && g.bad_item < 0 && fresh.isValid() && misplaced(braces.place(fresh), SM, F)) g.bad_item = item_at(SM, fresh);
+  }
+  void SourceRangeSkipped(SourceRange R, SourceLocation) override {
+    if (g.file < 0) braces.skip(R);
+  }
+  // With #ifndef A_H before #include "a.h", nothing else shows that this header needs the other one.
+  void guard(SourceLocation Loc, const MacroDefinition &MD) {
+    const MacroInfo *I = g.file < 0 ? MD.getMacroInfo() : nullptr;
+    if (!I || !I->isUsedForHeaderGuard()) return;
+    FileID from = SM.getFileID(Loc);
+    if (auto to = view::shared.find(SM.getFileID(I->getDefinitionLoc())); from != g.items_file && to != view::shared.end())
+      view::add(view::number(SM.getFileEntryForID(from)), to->second);
+  }
+  void Defined(const Token &T, const MacroDefinition &MD, SourceRange) override { guard(T.getLocation(), MD); }
+  void Ifndef(SourceLocation Loc, const Token &, const MacroDefinition &MD) override { guard(Loc, MD); }
   void write_times() {
     if (!timed) return;
     charge("templates");
@@ -1585,7 +1674,12 @@ struct IncludeRecorder : PPCallbacks {
     if (!F || g.file >= 0) return;
     FileID from = SM.getFileID(Loc);
     string to = path_of(F->getFileEntry());
-    if (start_up::on && from != g.items_file) start_up::includes[start_up::path(SM, Loc)].insert(to);
+    if (from != g.items_file) view::add(view::number(SM.getFileEntryForID(from)), view::number(&F->getFileEntry()));
+    const unsigned header = view::number(&F->getFileEntry());
+    if (from == g.items_file) of_item.have.clear();
+    fresh = of_item.contains(header) ? SourceLocation() : Loc;
+    of_item.add(header);
+    if (!view::places.count(header)) view::places[header] = braces.place(Loc);
     if (from == g.items_file) g.edges += "I\t" + (Angled ? "<" + Name.str() + ">" : "\"" + Name.str() + "\"") + "\t" + to + "\n";
     else if (auto E = SM.getFileEntryRefForID(from)) g.edges += "E\t" + path_of(E->getFileEntry()) + "\t" + to + "\n";
   }
@@ -1608,10 +1702,7 @@ struct Messages : TextDiagnosticPrinter {
     if (g.file >= 0 || g.in_bodies) return TextDiagnosticPrinter::HandleDiagnostic(Level, Info);
     DiagnosticConsumer::HandleDiagnostic(Level, Info);
     if (Level < DiagnosticsEngine::Error || g.bad_item >= 0 || !Info.hasSourceManager()) return;
-    SourceManager &SM = Info.getSourceManager();
-    SourceLocation L = SM.getExpansionLoc(Info.getLocation());
-    while (L.isValid() && SM.getFileID(L) != g.items_file) L = SM.getIncludeLoc(SM.getFileID(L));
-    if (L.isValid()) g.bad_item = SM.getSpellingLineNumber(L) - 1;
+    g.bad_item = item_at(Info.getSourceManager(), Info.getLocation());
   }
 };
 
@@ -2084,7 +2175,7 @@ struct StepHandler : PragmaHandler {
     t = g.step_began, step("headers");
     if (!Diags.hasErrorOccurred()) finish_templates(g.ci->getSema());
     step("templates");
-    if (Diags.hasErrorOccurred()) {
+    if (Diags.hasErrorOccurred() || g.bad_item >= 0) {
       send(fd, "F", 1), send(fd, &g.bad_item, sizeof g.bad_item);
       pause();
     }
@@ -2114,6 +2205,8 @@ struct StepHandler : PragmaHandler {
     PP.getHeaderSearchInfo().getFileInfo(*F);
     PP.markIncluded(*F);
     g.first = PP.getSourceManager().createFileID(*F, L, SrcMgr::C_User);
+    view::begin(PP.getSourceManager(), g.first);
+    IsNotIncluded = view::hides;
     if (share.on) share.size = PP.getSourceManager().getBufferData(g.first).size() + 1, new_bodies.run(), ignore_unused();
     else find_changed_functions(PP.getSourceManager());
     DelayInlineBodies = false; // what the file defines itself, it mostly needs
@@ -2124,7 +2217,7 @@ struct StepHandler : PragmaHandler {
     }
     g.ast = &g.ci->getASTContext();
     g.scope = g.ci->getSema().TUScope;
-    PP.addPPCallbacks(std::make_unique<SharedHeaderGuard>(PP.getSourceManager()));
+    PP.addPPCallbacks(std::make_unique<SharedHeaderGuard>(PP.getSourceManager(), PP.getLangOpts()));
     enter(PP, Tok, g.first, L);
   }
 };
@@ -2322,19 +2415,34 @@ struct ChangesConsumer : MultiplexConsumer {
   }
 
   void release(SourceLocation place) {
-    if (start_up::on && g.file >= 0) start_up::release(g.ci->getSourceManager(), place, [&](Decl *d) { return MultiplexConsumer::HandleTopLevelDecl(DeclGroupRef(d)); });
+    if (g.file >= 0)
+      view::release(g.ci->getSourceManager(), place, [&](Decl *d) {
+        // What has no name that the linker could compare is up to the first share.
+        if (share.on && share.unit.number && (isa<FileScopeAsmDecl>(d) || d->hasAttr<ConstructorAttr>() || d->hasAttr<DestructorAttr>())) return true;
+        return MultiplexConsumer::HandleTopLevelDecl(DeclGroupRef(d));
+      });
   }
   // A layer cannot keep these back, as nothing says which files need them. So every file depends on the header behind each.
   void HandleCXXStaticMemberVarInstantiation(VarDecl *V) override {
-    if (start_up::on && g.file < 0 && start_up::has_one(V))
+    if (g.file < 0 && view::computed(V))
       for (SourceLocation at : {V->getLocation(), V->getPointOfInstantiation()})
         if (at.isValid()) g.used.insert(g.ci->getSourceManager().getFileID(g.ci->getSourceManager().getExpansionLoc(at)));
     MultiplexConsumer::HandleCXXStaticMemberVarInstantiation(V);
   }
+  // The virtual tables that the functions of shared headers use. Clang would generate all of them for every file.
+  void HandleVTable(CXXRecordDecl *R) override {
+    if (g.file < 0) view::tables.push_back(R);
+    else MultiplexConsumer::HandleVTable(R);
+  }
+  // int a; in a header of C. Clang defines all of them at the end of a file.
+  void CompleteTentativeDefinition(VarDecl *V) override {
+    if (std::any_of(V->redecls_begin(), V->redecls_end(), [](auto *D) { return D->isThisDeclarationADefinition() && !view::hides(D->getLocation()); }))
+      MultiplexConsumer::CompleteTentativeDefinition(V);
+  }
   bool HandleTopLevelDecl(DeclGroupRef D) override {
-    if (start_up::on && g.file < 0 && std::any_of(D.begin(), D.end(), start_up::has_one))
+    if (g.file < 0 && std::any_of(D.begin(), D.end(), view::has_one))
       return std::all_of(D.begin(), D.end(), [&](Decl *d) {
-        return start_up::keep(g.ci->getSourceManager(), d, [&](Decl *d) { return MultiplexConsumer::HandleTopLevelDecl(DeclGroupRef(d)); });
+        return view::keep(g.ci->getSourceManager(), d, [&](Decl *d) { return MultiplexConsumer::HandleTopLevelDecl(DeclGroupRef(d)); });
       });
     if (!D.isNull()) release((*D.begin())->getBeginLoc());
     if (share.on) {
@@ -2352,6 +2460,8 @@ struct ChangesConsumer : MultiplexConsumer {
   }
   void HandleTranslationUnit(ASTContext &C) override {
     release({});
+    for (auto *R : view::tables)
+      if (!view::foreign(R)) MultiplexConsumer::HandleVTable(R);
     if (changes.on && !g.ci->getDiagnostics().hasErrorOccurred()) {
       for (size_t i = 0; i < changes.hunks.size(); ++i) { // is there anything but new functions?
         if (changes.found[i]) continue;
@@ -2466,7 +2576,7 @@ struct Action : EmitLLVMOnlyAction {
   bool BeginSourceFileAction(CompilerInstance &CI) override {
     CI.getPreprocessor().AddPragmaHandler("cwk", new StepHandler);
     CI.getPreprocessor().AddPragmaHandler("cwk", new BodiesHandler);
-    auto recorder = std::make_unique<IncludeRecorder>(CI.getSourceManager());
+    auto recorder = std::make_unique<IncludeRecorder>(CI.getSourceManager(), CI.getLangOpts());
     include_recorder = recorder.get();
     CI.getPreprocessor().addPPCallbacks(std::move(recorder));
     return EmitLLVMOnlyAction::BeginSourceFileAction(CI);
@@ -2523,6 +2633,7 @@ static void use_large_pages_for_code() {
     InstantiateNow = instantiate_now;
   }
   ParseNow = parse_now;
+  BeforeFinalWarnings = before_final_warnings;
   DelayInlineBodies = g.store_bodies;
   string text;
   for (int i = 0; i <= max_layers; ++i) text += g.c ? "#pragma cwk step\nextern int cwk_step;\n" : "#pragma cwk step\n;\n";
@@ -2870,10 +2981,14 @@ static vector<string> includes_of(const string &path, bool *redefines = nullptr)
   int depth = 0;
   string guard;
   bool conditions = false, defines = false;
-  for (llvm::StringRef rest = text, l; !rest.empty();) {
+  int braces = 0; // inside of them, a header is something else
+  for (llvm::StringRef rest = llvm::StringRef(text).substr(0, text.find('\n', text.rfind("include"))), l; !rest.empty();) {
     std::tie(l, rest) = rest.split('\n');
     l = l.ltrim();
-    if (!l.consume_front("#")) continue;
+    if (!l.consume_front("#")) {
+      for (char c : l.split("//").first) braces += (c == '{') - (c == '}');
+      continue;
+    }
     l = l.ltrim();
     if (l.starts_with("if")) {
       if (!depth++ && !std::exchange(conditions, true)) guard = missing_macro(l);
@@ -2885,7 +3000,7 @@ static vector<string> includes_of(const string &path, bool *redefines = nullptr)
     guard.clear();
     defines |= define;
     if (redefines && defines && l.starts_with("include")) *redefines = true;
-    if (depth || !l.consume_front("include")) continue;
+    if (depth || braces > 0 || !l.consume_front("include")) continue;
     l = l.ltrim();
     if (l.empty() || (l[0] != '<' && l[0] != '"')) continue;
     size_t end = l.find(l[0] == '<' ? '>' : '"', 1);
@@ -4407,7 +4522,7 @@ static int build() {
             for (int l = back; l <= layer; ++l) f.avoid.insert(g.layers[l].items.begin(), g.layers[l].items.end());
             again.push_back(i);
             if (g.verbose) {
-              string why = s == Unsafe ? "it defines a macro that they use" : messages(i, shared.count(i));
+              string why = messages(i, shared.count(i));
               if (size_t e = why.find("error: "); e != string::npos) why = why.substr(why.rfind('\n', e) + 1);
               fprintf(stderr, "cwk: again, with fewer shared headers: %s: %s\n", f.path.c_str(), why.substr(0, why.find('\n')).c_str());
             }
@@ -4823,7 +4938,6 @@ int main(int argc, char **argv) {
     if (llvm::StringRef f = g.flags[k]; f.consume_front("--target=")) target = f.str();
     else if (f == "-target" && k + 1 < g.flags.size()) target = g.flags[k + 1];
   g.windows = llvm::Triple(llvm::Triple::normalize(target)).isOSBinFormatCOFF();
-  start_up::on = !g.c;
   if (g.windows && g.out == "a.out") g.out = "a.exe";
   else if (g.windows && !g.list_only && !llvm::sys::path::has_extension(g.out)) g.out += ".exe";
   // A server fits one command in one directory, and one build of cwk.
