@@ -49,7 +49,7 @@ jobs:
           cp -L "$p/bin/clang" "$own/bin/clang"; ln -s clang "$own/bin/clang++"; ln -s "$p"/lib/* "$own/lib/"
           build() { # program, options
             clang++ -Iwork/clang/include $("$p/bin/llvm-config" --cxxflags) -std=c++20 -O2 -fno-rtti -w -DCWK_CLANG="\"$own/bin/clang++\"" -ferror-limit=0 $2 -c src/cwk.cpp -o $1.o
-            clang++ -o out/bin/$1 $1.o o/*.o "$p"/lib/libclang*.a "$p"/lib/libLLVM*.a $("$p/bin/llvm-config" --link-static --system-libs) -L$(brew --prefix)/lib -lxcselect
+            clang++ -o out/bin/$1 $1.o o/*.o "$p"/lib/libclang*.a $(ls "$p"/lib/libPolly*.a) "$p"/lib/libLLVM*.a $("$p/bin/llvm-config" --link-static --system-libs) -L$(brew --prefix)/lib -lxcselect
           }
           build cwk; build cwk-memory -DCWK_OWN_MALLOC
           otool -L out/bin/cwk
