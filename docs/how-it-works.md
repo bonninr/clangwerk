@@ -1,22 +1,22 @@
 # How Clangwerk works
 
-The first `cwk` call starts a server. It tracks files and dependencies, while forked Clang processes do the compiling.
+Clangwerk keeps parsed headers in memory, compiles each function once per program and limits an edit to the code it affects. The first `cwk` call starts a server that tracks files and dependencies. Forked Clang processes do the compiling.
 
 ## Layers
 
-Parsing headers dominates a debug build, so Clangwerk parses the shared ones once. A layer is a Clang process that holds some of these headers. Forking it and parsing more headers gives the next layer. Every source file compiles in a fork of the last layer that suits it, so there is no precompiled header to write or load.
+Parsing headers takes most of a debug build, so Clangwerk parses shared headers once and keeps the result in live processes called layers. The first layer holds a few headers. Each later one is a fork of the layer before it with more headers parsed. A source file compiles in a fork of the last layer that suits it, and copy-on-write memory makes that fork cheap.
 
-Source files start while later headers still load. When a header changes, the layers before it stay.
+Source files start while later headers are still loading. After a header edit, the layers before that header stay in use.
 
-## Deduplication
+## Shared functions
 
-Most inline and template functions appear in many files. The first compiler to need one claims it in a shared table and generates the code, and the others emit a declaration (patch 0003). Function bodies in shared headers stay unparsed until then (patch 0004).
+Many files use the same inline and template functions, and Clang normally compiles a copy in each of them. In Clangwerk, the first compiler to need a function claims it in a shared table and generates the code. The others emit a declaration (patch 0003). Clang also leaves function bodies in shared headers unparsed until a file needs their code (patch 0004).
 
 Patch 0001 closes a related gap in Clang, where every user of a precompiled header instantiates the virtual functions of its templates again.
 
 ## Edits
 
-After an edit, the server compares the new text with the last build and compiles as little as possible before linking:
+After an edit, the server compares the new text with the last build and compiles as little as it can before linking:
 
 | Edit | Compiled |
 |---|---|
@@ -25,29 +25,33 @@ After an edit, the server compares the new text with the last build and compiles
 | Other change in a source file | The file, on several threads if large |
 | Header | Files that mention a changed name |
 
-An edited function goes into a second object, with a jump from the old code to the new. After linking, a low-priority recompile of all dependent files replaces these shortcuts, so the objects end up the same as after a full build. Line numbers below the edit can be off until then. `-exact` recompiles first and links afterwards.
+The new code of an edited function goes into a second object file, with a jump from the old code. A low-priority recompile of all dependent files starts after linking. It replaces these shortcuts, so the object files match a full build again. Until then, line numbers below the edit can be off. `-exact` recompiles everything before linking.
 
 ## Code generation
 
-TPDE generates machine code in one pass. LLVM takes over for code that TPDE does not support, and for `-g`, since TPDE writes no debug information. mold links the program.
+TPDE generates machine code in a single pass and handles most files. LLVM does the rest, including builds with `-g`, because TPDE writes no debug information. mold links the program.
 
 ## Memory
 
-To limit page copies, forked processes never reuse memory blocks from their parent, and Clang hash tables get spare room before a fork (patch 0002). Code and data use 2 MB pages, which also makes the fork cheaper.
+A fork is cheap until its process writes to inherited pages. The allocator therefore gives a new process fresh memory, and Clang hash tables get spare room before a fork (patch 0002). Code and data sit on 2 MB pages.
 
 ## Cache
 
-`~/.cache/cwk` keeps the last good build as hard links, so a rebuild after `make clean` or a server restart is nearly free. Set `CWK_CACHE=` to disable it.
+Clangwerk keeps hard links to the last good build in `~/.cache/cwk`. A rebuild after `make clean` or a server restart starts from there. Set `CWK_CACHE=` to turn this off.
 
 ## Tried and dropped
 
-| Idea | Reason |
+Measurements on RocksDB ruled out these ideas:
+
+| Idea | Result |
 |---|---|
-| AVX2 in the lexer | Lexing takes 2.4 % of the time |
-| Compiling only reachable functions | 76 % of the RocksDB code is reachable |
-| Splitting large files in full builds | 13 % slower, since all threads are busy already |
+| AVX2 in the lexer | Lexing takes only 2.4 % of the time |
+| Compiling only reachable functions | 76 % of the code is reachable |
+| Splitting large files in full builds | 13 % slower, since all threads are already busy |
 
 ## Source
+
+The compiler is about 4,000 lines of C++ in four files, plus the patches:
 
 | File | Purpose |
 |---|---|
@@ -55,3 +59,4 @@ To limit page copies, forked processes never reuse memory blocks from their pare
 | `src/names.h` | Which files a header change affects |
 | `src/part.h` | Function-level compilation |
 | `src/memory.h` | Allocator |
+| `patches/` | Four patches for Clang and LLVM |

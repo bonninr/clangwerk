@@ -1,6 +1,6 @@
 # Building Clangwerk
 
-Clangwerk runs on x86-64 Linux. On Windows and macOS, use WSL2 or a virtual machine.
+Clangwerk runs on x86-64 Linux. On Windows and macOS, use WSL2 or a virtual machine. So far we have only tested Ubuntu 24.04.
 
 | System | Method | State |
 |---|---|---|
@@ -15,6 +15,8 @@ Clangwerk runs on x86-64 Linux. On Windows and macOS, use WSL2 or a virtual mach
 | arm64 Linux, macOS on Apple silicon | | In development |
 
 ## Requirements
+
+Most of the memory and disk space goes into building Clang itself. The installed `cwk` needs less.
 
 | | |
 |---|---|
@@ -39,6 +41,8 @@ Clangwerk runs on x86-64 Linux. On Windows and macOS, use WSL2 or a virtual mach
 
 ## Ubuntu and Debian
 
+Both have all the tools in their package archives.
+
 ```sh
 sudo apt install git cmake ninja-build mold python3 g++
 git clone https://github.com/bonninr/clangwerk && cd clangwerk
@@ -46,6 +50,8 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 ```
 
 ## Fedora
+
+The package names differ slightly from Ubuntu.
 
 ```sh
 sudo dnf install git cmake ninja-build mold python3 gcc-c++
@@ -55,6 +61,8 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 
 ## Arch Linux
 
+The `gcc` package includes the C++ compiler.
+
 ```sh
 sudo pacman -S --needed git cmake ninja mold python gcc
 git clone https://github.com/bonninr/clangwerk && cd clangwerk
@@ -62,6 +70,8 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 ```
 
 ## openSUSE
+
+These packages are for Tumbleweed.
 
 ```sh
 sudo zypper install git cmake ninja mold python3 gcc-c++
@@ -71,7 +81,7 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 
 ## Older distributions
 
-A container provides a newer GCC. The `cwk` server runs as long as the container.
+Their GCC is too old, so build and run `cwk` in an Ubuntu 24.04 container. The server runs as long as the container does.
 
 ```sh
 docker run -it --name cwk -v "$PWD":/src -w /src ubuntu:24.04
@@ -82,7 +92,7 @@ Continue with the Ubuntu steps inside the container.
 
 ## Windows
 
-Install Ubuntu from PowerShell.
+Clangwerk runs in WSL2, the Linux subsystem of Windows. Install Ubuntu from PowerShell:
 
 ```powershell
 wsl --install -d Ubuntu-24.04
@@ -91,6 +101,8 @@ wsl --install -d Ubuntu-24.04
 Continue with the Ubuntu steps in the new window. Keep projects in the Linux file system, since access to `/mnt/c` is slow. The output is a Linux program.
 
 ## macOS on Intel
+
+Lima runs Ubuntu in a virtual machine.
 
 ```sh
 brew install lima
@@ -101,6 +113,8 @@ limactl shell cwk
 Continue with the Ubuntu steps inside the virtual machine.
 
 ## Messages
+
+The build script stops with one of these messages when something is missing:
 
 | Message | Remedy |
 |---|---|

@@ -5,21 +5,19 @@
   </picture>
 </p>
 
-### Ultra fast compiling for Clang.
+# Clangwerk: ultra fast compiling for Clang
 
 [![Clang 23.1.8](https://img.shields.io/badge/Clang-23.1.8-262D3A?logo=llvm&logoColor=white)](https://github.com/llvm/llvm-project)
 [![C++](https://img.shields.io/badge/C%2B%2B-98%20to%2026-00599C?logo=cplusplus&logoColor=white)](https://clang.llvm.org/cxx_status.html)
 [![platform](https://img.shields.io/badge/Linux-x86--64-555?logo=linux&logoColor=white)](docs/platforms.md)
 
----
+Clangwerk is an optimized fork of Clang. It adds techniques seen in [FTLC](https://github.com/rysana-os/ftlc) and several improvements of its own, and compiles up to **TODO times faster** than standard Clang in debug builds. After you edit a function in RocksDB, a project of 351 files, the new program is ready in **0.14 to 0.34 s**.
 
-Clangwerk rebuilds a large C++ project in a fraction of a second after most edits. In RocksDB (351 files), changing a function takes **0.14 to 0.34 s** including the link.
-
-It is Clang 23 with four small patches, running as a server that remembers the last build. It handles debug builds on x86-64 Linux and leaves release builds to plain Clang.
+It consists of four patches to Clang 23, a server that keeps parsed headers in memory between builds, the [TPDE](https://github.com/tpde2/tpde) code generator and the [mold](https://github.com/rui314/mold) linker. You call it like a compiler, with your flags and all your source files.
 
 ## Performance
 
-RocksDB 10.10.1 at `-O0` on a Ryzen 9 5950X, from the command to the linked program:
+We timed debug builds (`-O0`) of RocksDB 10.10.1 on a Ryzen 9 5950X with 32 threads. The times run from the command to the linked program.
 
 | | Clang 23 | FTLC 0.4.28 | Clangwerk |
 |---|---:|---:|---:|
@@ -32,25 +30,29 @@ RocksDB 10.10.1 at `-O0` on a Ryzen 9 5950X, from the command to the linked prog
 
 TODO other projects
 
-[RESULTS.md](RESULTS.md) has the full measurements.
+Header edits take longer when more files use what changed. [RESULTS.md](RESULTS.md) lists every measurement.
 
 ## Quick start
 
-Build Clangwerk from the upstream LLVM and TPDE sources. There are guides for [other systems](docs/platforms.md).
+The build script downloads LLVM and TPDE, applies the patches and installs `cwk` in `~/.local`. These commands are for Ubuntu 24.04. The [platform guide](docs/platforms.md) covers other systems.
 
 ```sh
-sudo apt install git cmake ninja-build mold python3 g++      # Ubuntu 24.04
+sudo apt install git cmake ninja-build mold python3 g++
 git clone https://github.com/bonninr/clangwerk && cd clangwerk
 ./build.sh --pgo --prefix ~/.local
 ```
 
-Then give `cwk` your compiler flags and all source files:
+Go to your project and give `cwk` your compiler flags and all the source files. Repeat the same command after each edit.
 
 ```sh
 cwk -o app -- -std=c++20 -Iinclude src/*.cpp -lpthread && ./app
 ```
 
-Run the same command after each edit. The first call leaves a server running, and `cwk -stop` ends it.
+The first call leaves a server running, which makes the next builds fast. `cwk -stop` ends it.
+
+## Options
+
+Options for `cwk` come before the `--`. Everything after it goes to Clang and the linker.
 
 | Option | |
 |---|---|
@@ -64,49 +66,52 @@ Run the same command after each edit. The first call leaves a server running, an
 
 ## Compatibility
 
-Clangwerk parses with Clang itself and uses the libstdc++ on your system. Language support and error messages are those of Clang 23.
+Clangwerk reads C++ with Clang and uses the libstdc++ installed on your system, so it supports the same language and library as Clang 23.
 
 ## How it works
 
-A debug build spends most of its time parsing the same headers and compiling the same inline functions in every file. Clangwerk does that work once per program, and after an edit it repeats only what the edit affects.
+In a debug build, Clang spends most of its time parsing the same headers and compiling the same inline functions again for every file. Clangwerk does that work once for the whole program. After an edit, it compiles what the edit affects and reuses the rest. [How Clangwerk works](docs/how-it-works.md) has the details.
 
-[FTLC](https://github.com/rysana-os/ftlc) explored several of the techniques used here:
+### Techniques seen in FTLC
 
-- Compiling the whole program as one job
-- Parsing each header once
-- Compiling library functions only when used
-- Putting several threads on one large file
-- Keeping memory on huge pages
-- Writing object files without an assembler
+FTLC is a separate C++ compiler built for speed. These ideas work in Clang too:
 
-Profiling Clang led to the rest:
+- The whole program is one job, so files can share results.
+- Each header needs parsing only once.
+- Library functions compile only when the program uses them.
+- Several threads can work on one large file.
+- Memory comes from huge pages.
+- The code generator writes object files directly, without an assembler.
 
-- Compilers fork from a live Clang that has the headers parsed
-- Each inline or template function compiles in one file only
-- Header function bodies stay unparsed until needed
-- Edited functions recompile alone, with a jump from the old code to the new
-- A background recompile then replaces the patched objects
-- Header edits first recompile the files that mention the changed names
-- The allocator avoids page copies after a fork
-- Content hashes keep `touch` from triggering a rebuild
+### Improvements to Clang
 
-[TPDE](https://github.com/tpde2/tpde) generates the machine code and [mold](https://github.com/rui314/mold) links it. [How Clangwerk works](docs/how-it-works.md) goes into detail.
+Profiling Clang on RocksDB showed where the rest of the time went, which led to these changes:
+
+- Compiler processes fork from a running Clang that has already parsed the headers. This replaces precompiled headers.
+- One file compiles each inline or template function for all the others.
+- Clang parses function bodies in headers when it first needs them.
+- After an edit inside a function, only that function compiles. The old code jumps to the new code.
+- A background recompile then replaces the patched object files.
+- After a header edit, the files that mention the changed names compile first.
+- The memory allocator avoids page copies after a fork.
+- `cwk` compares files by content, so a new time stamp alone triggers no work.
 
 ## Tests
 
-The scripts in `bench/` apply random edits to RocksDB and compare the result with a full build. A second set covers statics, lambdas, exceptions, threads and virtual functions. Clangwerk also builds itself.
+The scripts in `bench/` make random edits to RocksDB and compare the result with a full build. Another set edits code with statics, lambdas, exceptions, threads and virtual functions. Clangwerk also compiles itself.
 
 ## Limits
 
-- C++ debug builds only (`-O0`)
-- One set of flags for all files
-- Errors in unused header functions go to `layers.log` and do not stop the build
-- Some files may initialise an extra copy of a static variable from a header
+Clangwerk is for the edit and test cycle. Use Clang for release builds.
 
-Targets for arm64 Linux and Windows are in progress.
+- It compiles C++ at `-O0` only.
+- It runs on x86-64 Linux. Targets for arm64 Linux and Windows are in progress.
+- All files share one set of flags.
+- An error in an unused header function goes to `layers.log` and does not stop the build.
+- Some files may initialise an extra copy of a static variable from a header.
 
 ## Licence
 
 TODO
 
-`patches/` changes LLVM under the LLVM licence, Apache 2.0 with LLVM exceptions.
+The files in `patches/` change LLVM and use its licence, Apache 2.0 with LLVM exceptions.
