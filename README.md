@@ -69,21 +69,21 @@ Also in FTLC:
 
 - Whole-program compilation
 - Header reuse
-- Lazy library
-- Threading
+- Lazy library functions
+- Threads within a file
 - Huge pages
 - No assembler
 
 Added after profiling:
 
-- Forking
+- Forked Clang, no PCH
 - Deduplication, 218,913 to 66,025 functions
-- Lazy parsing
+- Lazy body parsing
 - Function patching
 - Background recompile
-- Name tracking
+- Name-based header invalidation
 - Copy-on-write allocator
-- Hashing
+- Content hashing
 
 [Details](docs/how-it-works.md)
 
