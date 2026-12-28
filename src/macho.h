@@ -28,8 +28,9 @@ template <class F> void each_symbol(llvm::StringRef data, F &&f) {
       llvm::consumeError(name.takeError());
       continue;
     }
-    name->consume_front("_");
-    bool external = y.n_type & N_EXT, defined = (y.n_type & N_TYPE) != N_UNDF || y.n_value; // with a size, it is common
+    bool external = y.n_type & N_EXT;
+    if (!name->consume_front("_") && !external) continue; // a label, or what remove() has left
+    bool defined = (y.n_type & N_TYPE) != N_UNDF || y.n_value; // with a size, it is common
     bool code = false;
     if ((y.n_type & N_TYPE) == N_SECT) {
       if (auto section = s.getSection()) code = *section != o.section_end() && (*section)->isText();
@@ -77,10 +78,10 @@ inline bool remove(std::string &data, const std::set<std::string> &names) {
     nlist_64 y = symbols[n];
     const char *name = text + y.n_strx;
     bool external = !(y.n_type & N_STAB) && y.n_type & N_EXT, defined = (y.n_type & N_TYPE) != N_UNDF;
-    if (external && defined && *name == '_' && names.count(name + 1)) {
+    if (external && defined && names.count(*name == '_' ? name + 1 : name)) {
       nlist_64 undefined{y.n_strx, N_UNDF | N_EXT, 0, 0, 0};
       y.n_type &= ~(N_EXT | N_PEXT), y.n_desc &= ~(N_WEAK_DEF | N_WEAK_REF);
-      ++y.n_strx; // the name without its first underscore
+      ++y.n_strx; // the name without its first letter, which each_symbol leaves out
       old.push_back(add(0, y)), used.push_back(add(2, undefined));
     } else {
       old.push_back(add(!external ? 0 : defined ? 1 : 2, y)), used.push_back(old.back());

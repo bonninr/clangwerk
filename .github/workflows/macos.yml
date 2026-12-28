@@ -52,6 +52,9 @@ jobs:
       - name: Function bodies in headers
         if: always()
         run: PATH=$(brew --prefix)/opt/coreutils/libexec/gnubin:$PATH CWK=$PWD/out/bin/cwk bash bench/33-late-bodies.sh
+      - name: Every kind of function in a header
+        if: always()
+        run: DIR=$RUNNER_TEMP/kinds J=3 CLANG=clang++ python3 bench/37-every-kind-of-function.py out/bin/cwk
       - name: Random edits
         if: always()
         run: for seed in 1 2 3; do CWK=$PWD/out/bin/cwk python3 bench/41-random-program.py $seed 40 || bad=1; done; exit ${bad:-0}
@@ -162,6 +165,9 @@ jobs:
       - name: Function bodies in headers
         if: always()
         run: PATH=$(brew --prefix)/opt/coreutils/libexec/gnubin:$PATH CWK=$PWD/out/bin/cwk bash bench/33-late-bodies.sh
+      - name: Every kind of function in a header
+        if: always()
+        run: DIR=$RUNNER_TEMP/kinds J=3 CLANG=clang++ python3 bench/37-every-kind-of-function.py out/bin/cwk
       - name: Random edits
         if: always()
         run: for seed in 1 2 3; do CWK=$PWD/out/bin/cwk python3 bench/41-random-program.py $seed 40 || bad=1; done; exit ${bad:-0}
