@@ -1,6 +1,6 @@
 # Building Clangwerk
 
-x86-64 Linux only. WSL2 or a virtual machine elsewhere.
+Clangwerk runs on x86-64 Linux. On Windows and macOS, use WSL2 or a virtual machine.
 
 | System | Method | State |
 |---|---|---|

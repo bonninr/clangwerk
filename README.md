@@ -13,11 +13,13 @@
 
 ---
 
-Fast debug builds with Clang. RocksDB, 351 files, rebuilds in **0.14 to 0.34 s** after a function edit.
+Clangwerk rebuilds a large C++ project in a fraction of a second after most edits. In RocksDB (351 files), changing a function takes **0.14 to 0.34 s** including the link.
+
+It is Clang 23 with four small patches, running as a server that remembers the last build. It handles debug builds on x86-64 Linux and leaves release builds to plain Clang.
 
 ## Performance
 
-RocksDB 10.10.1, `-O0`, Ryzen 9 5950X.
+RocksDB 10.10.1 at `-O0` on a Ryzen 9 5950X, from the command to the linked program:
 
 | | Clang 23 | FTLC 0.4.28 | Clangwerk |
 |---|---:|---:|---:|
@@ -30,9 +32,11 @@ RocksDB 10.10.1, `-O0`, Ryzen 9 5950X.
 
 TODO other projects
 
-[All results](RESULTS.md)
+[RESULTS.md](RESULTS.md) has the full measurements.
 
 ## Quick start
+
+Build Clangwerk from the upstream LLVM and TPDE sources. There are guides for [other systems](docs/platforms.md).
 
 ```sh
 sudo apt install git cmake ninja-build mold python3 g++      # Ubuntu 24.04
@@ -40,70 +44,66 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 ./build.sh --pgo --prefix ~/.local
 ```
 
-[Other systems](docs/platforms.md)
+Then give `cwk` your compiler flags and all source files:
 
 ```sh
 cwk -o app -- -std=c++20 -Iinclude src/*.cpp -lpthread && ./app
 ```
 
-Same command to rebuild.
+Run the same command after each edit. The first call leaves a server running, and `cwk -stop` ends it.
 
 | Option | |
 |---|---|
-| `-o` | Output |
-| `-objdir` | Object directory (`cwk.o`) |
-| `-j` | Jobs |
-| `-exact` | Full recompile first |
-| `-fresh` | No reuse |
-| `-once` | No server |
-| `-v` | Timings |
-| `-stop` | Stop server |
+| `-o` | Output file |
+| `-objdir` | Object directory, `cwk.o` by default |
+| `-j` | Number of jobs |
+| `-exact` | Recompile all dependent files before linking |
+| `-fresh` | Ignore earlier builds |
+| `-once` | Exit after one build |
+| `-v` | Print timings |
 
 ## Compatibility
 
-Clang front end, system libstdc++.
+Clangwerk parses with Clang itself and uses the libstdc++ on your system. Language support and error messages are those of Clang 23.
 
 ## How it works
 
-Also in FTLC:
+A debug build spends most of its time parsing the same headers and compiling the same inline functions in every file. Clangwerk does that work once per program, and after an edit it repeats only what the edit affects.
 
-- Whole-program compilation
-- Header reuse
-- Lazy library functions
-- Multithreaded files
-- Huge pages
-- No assembler
+[FTLC](https://github.com/rysana-os/ftlc) explored several of the techniques used here:
 
-Added after profiling:
+- Compiling the whole program as one job
+- Parsing each header once
+- Compiling library functions only when used
+- Putting several threads on one large file
+- Keeping memory on huge pages
+- Writing object files without an assembler
 
-- Forked Clang processes
-- Function deduplication
-- Lazy body parsing
-- Function patching
-- Background recompile
-- Name-based header invalidation
-- Copy-on-write allocator
-- Content hashing
+Profiling Clang led to the rest:
 
-[Details](docs/how-it-works.md)
+- Compilers fork from a live Clang that has the headers parsed
+- Each inline or template function compiles in one file only
+- Header function bodies stay unparsed until needed
+- Edited functions recompile alone, with a jump from the old code to the new
+- A background recompile then replaces the patched objects
+- Header edits first recompile the files that mention the changed names
+- The allocator avoids page copies after a fork
+- Content hashes keep `touch` from triggering a rebuild
 
-Built with [Clang](https://github.com/llvm/llvm-project), [TPDE](https://github.com/tpde2/tpde) and [mold](https://github.com/rui314/mold).
+[TPDE](https://github.com/tpde2/tpde) generates the machine code and [mold](https://github.com/rui314/mold) links it. [How Clangwerk works](docs/how-it-works.md) goes into detail.
 
 ## Tests
 
-- Identical code with and without deduplication
-- Random edits
-- C++ edge cases
-- Self-hosting
+The scripts in `bench/` apply random edits to RocksDB and compare the result with a full build. A second set covers statics, lambdas, exceptions, threads and virtual functions. Clangwerk also builds itself.
 
 ## Limits
 
-- `-O0`, C++, x86-64 Linux
-- One flag set per program
-- Non-fatal errors in unused header functions
-- Duplicate initialisation of some header statics
+- C++ debug builds only (`-O0`)
+- One set of flags for all files
+- Errors in unused header functions go to `layers.log` and do not stop the build
+- Some files may initialise an extra copy of a static variable from a header
 
-arm64 and Windows in progress.
+Targets for arm64 Linux and Windows are in progress.
 
 ## Licence
 
