@@ -148,7 +148,8 @@ The scripts in `bench/` make random edits to RocksDB and compare the result with
 
 Clangwerk is for the edit and test cycle. Use Clang for release builds.
 
-- It compiles at `-O0` only.
+- It makes unoptimized builds (`-O0`) for now.
+- It builds programs that can use static and shared libraries. It does not build libraries yet.
 - An edited C file compiles as a whole, on one thread.
 - It runs on Linux. For Windows, `--target=x86_64-w64-mingw32` builds the program there or in WSL2.
 - An edited file of a Windows program compiles as a whole.
