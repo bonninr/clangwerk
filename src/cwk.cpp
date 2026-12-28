@@ -2724,8 +2724,6 @@ int main(int argc, char **argv) {
     if (llvm::StringRef f = g.flags[k]; f.consume_front("--target=")) target = f.str();
     else if (f == "-target" && k + 1 < g.flags.size()) target = g.flags[k + 1];
   g.windows = llvm::Triple(llvm::Triple::normalize(target)).isOSBinFormatCOFF();
-  // GCC defines this for MinGW and Clang does not. Without it, a static program gets type_info::operator== twice.
-  if (g.windows && !g.c) g.flags.insert(g.flags.begin(), "-D__GXX_TYPEINFO_EQUALITY_INLINE=0");
   if (g.windows && g.out == "a.out") g.out = "a.exe";
   else if (g.windows && !g.list_only && !llvm::sys::path::has_extension(g.out)) g.out += ".exe";
   // A server fits one command in one directory, and one build of cwk.

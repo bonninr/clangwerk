@@ -34,19 +34,3 @@ jobs:
   use:
     needs: stand-in
     uses: ./.github/workflows/use.yml
-  toolchain:
-    strategy:
-      matrix: { image: ['ubuntu:24.04', 'ubuntu:26.04', 'debian:13'] }
-    runs-on: ubuntu-24.04
-    container: ${{ matrix.image }}
-    steps:
-      - shell: bash
-        run: |
-          apt-get update -q > /dev/null; apt-get install -yq g++-mingw-w64-x86-64-posix lld clang > /dev/null 2>&1
-          x86_64-w64-mingw32-g++-posix --version | sed -n 1p; clang++ --version | sed -n 1p
-          x86_64-w64-mingw32-g++-posix -dM -E -x c++ /dev/null | grep GXX_ || true
-          printf '#include <memory>\n#include <functional>\n#include <cstdio>\nint main() { auto p = std::make_shared<int>(4); std::function<int()> f = [p] { return *p; }; printf("%%d\\n", f()); }\n' > shared.cc
-          T="--target=x86_64-w64-mingw32 -pthread -fuse-ld=lld"; D=-D__GXX_TYPEINFO_EQUALITY_INLINE=0
-          for std in 17 20 23; do for c in "clang++ $T -static" "clang++ $T -static $D" "clang++ $T" "clang++ $T $D" "x86_64-w64-mingw32-g++-posix -static" "x86_64-w64-mingw32-g++-posix"; do
-            if $c -O0 -w -std=c++$std shared.cc -o x.exe 2> log; then r=links; else r="FAILS $(grep -oE '(duplicate|undefined) symbol.*|multiple definition.*|undefined reference.*|error.*' log | sed -n 1p | cut -c1-90)"; fi
-            echo "c++$std [$c]: $r"; done; done
