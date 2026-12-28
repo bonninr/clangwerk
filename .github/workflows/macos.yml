@@ -37,7 +37,7 @@ jobs:
           static const OpenCLBuiltinStruct BuiltinTable[1] = {};
           static const char *FunctionExtensionTable[1] = {""};
           static std::pair<unsigned, unsigned> isOpenCLBuiltin(llvm::StringRef) { return {0, 0}; }
-          static void OCL2Qual(Sema &, const OpenCLTypeStruct &, llvm::SmallVectorImpl<QualType> &) {}
+          static void OCL2Qual(clang::Sema &, const OpenCLTypeStruct &, llvm::SmallVectorImpl<clang::QualType> &) {}
           END
           compile() { clang++ -Iwork/clang/include $($p/bin/llvm-config --cxxflags) -O2 -w -Iwork/clang/lib/Sema -c "$1" -o "o/$(basename "$1" .cpp).o" || echo "failed: $1" >> failed; }
           git -C work diff --name-only | grep 'cpp$' | sed 's,^,work/,' > files; cat files
