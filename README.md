@@ -50,17 +50,21 @@ Smaller projects show the same pattern. The function edit is in the largest file
 
 With `-O3`, Clangwerk uses the LLVM optimiser and code generator, as Clang does. We timed RocksDB (351 files), Jolt Physics (244 files) and Bullet (174 files) on one machine.
 
-| | Clang 23 | FTLC 0.5.0 | Clangwerk |
+![Build times with -O3 for RocksDB, Jolt Physics and Bullet with Clangwerk, FTLC 0.5.2 and Clang](docs/img/comparison-O3.png)
+
+The table adds the smallest and the largest edits.
+
+| | Clang 23 | FTLC 0.5.2 | Clangwerk |
 |---|---:|---:|---:|
-| RocksDB, function edit | 0.65 to 9.68 s | 4.57 s | **0.23 to 0.57 s** |
-| RocksDB, header edit | 12.52 to 24.67 s | 4.57 s | **0.45 to 1.69 s** |
-| RocksDB, full build | 30.48 s | **4.57 s** | 7.62 s |
-| Jolt Physics, function edit | 1.98 s | 5.00 s | **0.21 s** |
-| Jolt Physics, header edit | 3.99 to 10.64 s | 5.25 to 5.33 s | **0.23 to 1.34 s** |
-| Jolt Physics, full build | 10.82 s | 5.50 s | **4.74 s** |
-| Bullet, function edit | 0.74 s | 0.72 s | **0.13 s** |
-| Bullet, header edit | 1.14 to 4.22 s | 0.71 to 0.73 s | **0.20 to 0.59 s** |
-| Bullet, full build | 4.14 s | **0.71 s** | 1.77 s |
+| RocksDB, function edit | 0.65 to 9.68 s | 5.01 s | **0.17 to 0.33 s** |
+| RocksDB, header edit | 12.52 to 24.67 s | 5.01 s | **0.94 to 2.27 s** |
+| RocksDB, full build | 30.48 s | **5.01 s** | 7.70 s |
+| Jolt Physics, function edit | 2.67 s | 6.29 s | **0.16 s** |
+| Jolt Physics, header edit | 4.69 to 16.38 s | 5.98 to 6.75 s | **0.19 to 1.50 s** |
+| Jolt Physics, full build | 14.99 s | 6.09 s | **4.61 s** |
+| Bullet, function edit | 0.97 s | 0.88 s | **0.11 s** |
+| Bullet, header edit | 1.46 to 6.31 s | 0.89 s | **0.18 to 0.50 s** |
+| Bullet, full build | 5.03 s | **0.73 s** | 1.92 s |
 
 Header edits take longer when more files use what changed. [RESULTS.md](RESULTS.md) lists every measurement.
 
@@ -72,7 +76,7 @@ The debug and the optimised builds ran on two machines:
 | Memory | 128 GB | 125 GB |
 | System | Ubuntu 24.04.5 in a container, Linux 7.0 | The same |
 | Libraries | libstdc++ 14.2, glibc 2.39 | The same |
-| Compilers | Clang 23.1.8 (official release), FTLC 0.4.28, Clangwerk built with `--pgo` | The same with FTLC 0.5.0 |
+| Compilers | Clang 23.1.8 (official release), FTLC 0.4.28, Clangwerk built with `--pgo` | The same with FTLC 0.5.2 |
 | Linker | mold 2.30 | The same |
 
 ## Quick start
