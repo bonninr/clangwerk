@@ -35,10 +35,14 @@ public:
 
   // The code of constructors and destructors has the name of the class, so it gets a mark.
   static constexpr Id structor = 1u << 31;
+  static constexpr Id unknown = ~0u; // a linker name that does not show the name in the source
 
   struct Reach {
     Names dirty, touched;
-    bool contains(Id id) const { return dirty.contains(id & ~structor) || touched.contains(id); }
+    bool contains(Id id) const {
+      if (id == unknown) return !dirty.empty() || !touched.empty();
+      return dirty.contains(id & ~structor) || touched.contains(id);
+    }
   };
 
   bool knows(const std::string &path) const { return headers.count(path); }
@@ -61,18 +65,32 @@ public:
       if (words[t.id]) library.insert(t.id);
   }
 
-  // The names in the linker name of a function or variable. It writes each one after its length.
+  // Whether a header or a file has this word.
+  bool known(llvm::StringRef word) const { return ids.count(word); }
+
+  // The names in the linker name of a function or variable. C++ writes each one after its length. A name can end in a
+  // digit, so a length can start at any digit. A name too many only adds files.
   void names_in(llvm::StringRef symbol, vector<Id> &out) const {
+    if (!symbol.starts_with("_Z")) {
+      auto it = ids.find(symbol);
+      return out.push_back(it == ids.end() ? unknown : it->second);
+    }
     for (size_t i = 0; i < symbol.size(); ++i) {
-      if (!isdigit(symbol[i]) || (i && isdigit(symbol[i - 1]))) continue;
+      if (!isdigit(symbol[i])) continue;
       llvm::StringRef rest = symbol.drop_front(i);
       unsigned n;
-      if (rest.consumeInteger(10, n) || n > rest.size()) continue;
+      if (rest.consumeInteger(10, n) || !n || n > rest.size()) continue;
       auto it = ids.find(rest.take_front(n));
       if (it == ids.end()) continue;
       out.push_back(it->second);
-      char kind = n < rest.size() ? rest[n] : 0;
-      if ((kind == 'C' || kind == 'D') && n + 1 < rest.size() && isdigit(rest[n + 1])) out.push_back(it->second | structor);
+      auto is_structor = [&](size_t k) {
+        return k + 1 < rest.size() && ((rest[k] == 'C' && (isdigit(rest[k + 1]) || rest[k + 1] == 'I')) || (rest[k] == 'D' && isdigit(rest[k + 1])));
+      };
+      bool found = is_structor(n);
+      // Template arguments (I...E) and tags (B) come between the class and the constructor.
+      if (char kind = n < rest.size() ? rest[n] : 0; kind == 'I' || kind == 'B')
+        for (size_t k = n + 1; !found && k < rest.size(); ++k) found = (kind == 'B' || rest[k - 1] == 'E') && is_structor(k);
+      if (found) out.push_back(it->second | structor);
     }
   }
 

@@ -2015,7 +2015,9 @@ static void read_symbols(unsigned i) {
   g.objects[i].size = (*buffer)->getBufferSize();
   // `shared`: a function of which the linker keeps one copy.
   auto add = [&](llvm::StringRef name, bool local, bool defined, bool shared) {
-    if (!name.starts_with("_Z")) return;
+    // Nobody claims a function with a C name, so each file has a copy. It counts here if a header can have it.
+    const bool c = !name.starts_with("_Z");
+    if (c && (!defined || name.starts_with("__clang_") || !(shared || g.names_of.known(name)))) return;
     // A local symbol is no copy of one with the same name elsewhere.
     string key = local ? std::to_string(i) + " " + name.str() : name.str();
     auto &symbol = g.symbols[key];
@@ -2028,7 +2030,7 @@ static void read_symbols(unsigned i) {
     if (symbol.names.empty()) g.names_of.names_in(name, symbol.names);
     symbol.files.insert(i);
     g.objects[i].defines.push_back(key);
-    if (!shared) return;
+    if (!shared || c) return;
     symbol.key = Claims::key(name);
     g.objects[i].shared.push_back(symbol.key);
     g.claims.take(symbol.key, i, false, i);
