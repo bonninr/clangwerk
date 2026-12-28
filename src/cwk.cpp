@@ -3059,16 +3059,14 @@ static void replace_layers(const Paths &changed) {
   if (from == g.layers.size()) return;
   Paths affected = leading_to(changed);
   vector<decltype(g.groups)::value_type> groups, in_order;
-  vector<string> late;
-  bool late_popular = false;
+  vector<string> late, late_others; // apart, as a file that has to avoid one of the others can still use the popular ones
   for (size_t i = from; i < g.layers.size(); ++i) {
     if (g.layers[i].bodies) continue;
     in_order.push_back({g.layers[i].items, g.layers[i].popular});
     vector<string> keep;
     for (auto &item : g.layers[i].items) {
       bool bad = affected.count(g.item_path[item]);
-      (bad ? late : keep).push_back(item);
-      if (bad) late_popular |= g.layers[i].popular;
+      (!bad ? keep : g.layers[i].popular ? late : late_others).push_back(item);
     }
     if (!keep.empty()) groups.push_back({keep, g.layers[i].popular});
   }
@@ -3080,11 +3078,8 @@ static void replace_layers(const Paths &changed) {
   for (auto &group : groups) g.moved_up.insert(group.items.begin(), group.items.end());
   g.in_order = in_order;
   g.groups.insert(g.groups.begin(), groups.begin(), groups.end());
-  if (!late.empty()) {
-    // After the popular ones, if a popular one is among them.
-    auto at = late_popular ? std::find_if(g.groups.begin(), g.groups.end(), [](auto &x) { return !x.popular; }) : g.groups.end();
-    g.groups.insert(at, {late, late_popular});
-  }
+  if (!late.empty()) g.groups.insert(std::find_if(g.groups.begin(), g.groups.end(), [](auto &x) { return !x.popular; }), {late, true});
+  if (!late_others.empty()) g.groups.push_back({late_others, false});
 }
 
 // A layer that is still loading can have read a header before it changed. Nothing is known about its headers yet.
@@ -4929,6 +4924,17 @@ static void reply(int code) {
   dup2(null, 0), dup2(null, 1), dup2(null, 2), close(null);
 }
 
+// Whether other programs could need the memory that an idle server holds.
+static bool memory_is_short() {
+  const string info = read_file("/proc/meminfo");
+  auto value = [&](const char *name) {
+    size_t at = info.find(name);
+    return at == string::npos ? 0 : strtoull(info.c_str() + at + strlen(name), nullptr, 10);
+  };
+  const uint64_t all = value("MemTotal:"), left = value("MemAvailable:");
+  return left && left < all / 8;
+}
+
 // Loads more headers until the next call comes. The caller sends its error stream along, so messages
 // go straight there. Returns false when the server should end.
 static bool next_call() {
@@ -4943,7 +4949,8 @@ static bool next_call() {
     size_t first = p.size();
     for (int l : layers) p.push_back({g.pipes[l][0], POLLIN, 0});
     int n = poll(p.data(), p.size(), 60 * 1000);
-    if (n == 0 && (++minutes == 60 || access(address().sun_path, F_OK))) return false; // an hour without work, or no objdir
+    // An hour without work, no objdir any more, or little memory
+    if (n == 0 && (++minutes == 60 || access(address().sun_path, F_OK) || (minutes >= 2 && memory_is_short()))) return false;
     if (n == 0) continue;
     if (n < 0) continue;
     if (!(p[0].revents & POLLIN)) {
