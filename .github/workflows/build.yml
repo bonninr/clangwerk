@@ -50,7 +50,9 @@ jobs:
       - name: Build
         id: build
         timeout-minutes: 320
-        run: ./build.sh --prefix /opt/cwk
+        run: |
+          while sleep 600; do tail -qn 1 work/*.log | cut -c1-150; done & # shows how far it is
+          trap "kill $!" EXIT; ./build.sh --prefix /opt/cwk
       - name: Cache statistics
         if: always()
         run: ccache -s

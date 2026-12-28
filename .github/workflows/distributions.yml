@@ -62,7 +62,7 @@ jobs:
         run: |
           ${{ matrix.prepare }}
           $(sed '${{ matrix.answer }}' <<< '${{ matrix.install }}')
-          cat /etc/os-release; c++ --version | head -1; cmake --version | head -1; echo "ninja $(ninja --version)"; mold --version; python3 --version
+          cat /etc/os-release; c++ --version | sed -n 1p; cmake --version | sed -n 1p; echo "ninja $(ninja --version)"; mold --version; python3 --version
       - uses: actions/checkout@v7
       - name: The guide has the same line
         run: grep -xF 'sudo ${{ matrix.install }}' docs/platforms.md
@@ -81,7 +81,9 @@ jobs:
         env:
           CMAKE_C_COMPILER_LAUNCHER: ccache
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
-        run: ./build.sh --prefix /opt/cwk
+        run: |
+          while sleep 600; do tail -qn 1 work/*.log | cut -c1-150; done & # shows how far it is
+          trap "kill $!" EXIT; ./build.sh --prefix /opt/cwk
       - name: Cache statistics
         if: always() && steps.build.outcome != 'skipped'
         run: ccache -s

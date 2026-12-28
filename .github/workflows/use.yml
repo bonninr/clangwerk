@@ -35,7 +35,7 @@ jobs:
       - name: Packages
         run: |
           ${{ matrix.install }} git python3 tar zstd curl diffutils findutils gawk binutils
-          c++ --version | head -1; clang++ --version | head -1; mold --version; ldd --version | head -1
+          c++ --version | sed -n 1p; clang++ --version | sed -n 1p; mold --version; ldd --version | sed -n 1p
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
@@ -53,7 +53,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq mold g++ g++-mingw-w64-x86-64-posix lld
-          clang++ --version | head -1; ld.lld --version; x86_64-w64-mingw32-g++-posix --version | head -1
+          clang++ --version | sed -n 1p; ld.lld --version; x86_64-w64-mingw32-g++-posix --version | sed -n 1p
       - uses: actions/download-artifact@v8
         with:
           name: cwk-x86-64
