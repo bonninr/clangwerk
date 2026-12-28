@@ -67,6 +67,7 @@
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Basic/DiagnosticOptions.h"
 #include "clang/Basic/TargetInfo.h"
+#include "clang/Basic/Version.h"
 #include "clang/CodeGen/BackendUtil.h"
 #include "clang/CodeGen/CodeGenAction.h"
 #include "clang/CodeGen/ModuleBuilder.h"
@@ -459,6 +460,16 @@ static struct {
 
   bool has(llvm::StringRef name) const { return code.M ? code.has(name) && !names.count(name) && !stored::belongs(name, names) : old.has(name); }
 } changes;
+
+// The Clang for its headers and for linking. It is next to this program, wherever someone put the two.
+static const string &own_clang() {
+  static const string path = [] {
+    std::error_code e;
+    const auto near = std::filesystem::read_symlink("/proc/self/exe", e).parent_path().parent_path() / "lib/cwk/bin/clang++";
+    return !e && !access(near.c_str(), X_OK) ? near.string() : string(CWK_CLANG);
+  }();
+  return path;
+}
 
 static string object(unsigned i, const char *ext = ".o") { return g.objdir + "/" + std::to_string(i) + ext; }
 
@@ -2649,7 +2660,7 @@ static void use_large_pages_for_code() {
   llvm::InitializeAllAsmPrinters();
   llvm::InitializeAllAsmParsers();
 
-  vector<const char *> args = {CWK_CLANG};
+  vector<const char *> args = {own_clang().c_str()};
   if (g.c) args.push_back("--driver-mode=gcc");
   for (auto &f : g.flags) args.push_back(f.c_str());
   args.push_back("-fsyntax-only");
@@ -3514,7 +3525,7 @@ static vector<string> target_flags() {
 static string new_program() { return g.out + ".new"; }
 
 static vector<string> driver() {
-  vector<string> cmd = {CWK_CLANG, g.windows ? "-fuse-ld=lld" : "-fuse-ld=mold", "-Qunused-arguments", "-pthread", "-o", new_program()}; // mold writes ELF only
+  vector<string> cmd = {own_clang(), g.windows ? "-fuse-ld=lld" : "-fuse-ld=mold", "-Qunused-arguments", "-pthread", "-o", new_program()}; // mold writes ELF only
   for (auto &f : target_flags()) cmd.push_back(f);
   if (g.c) cmd.insert(cmd.begin() + 1, "--driver-mode=gcc");
   return cmd;
@@ -4899,6 +4910,7 @@ int main(int argc, char **argv) {
     else if (a == "-objects") g.list_only = true;
     else if (a == "-fresh") fresh = true;
     else if (a == "-stop") stop = true;
+    else if (a == "-version" || a == "--version") return puts("cwk 0.1.0 with Clang " CLANG_VERSION_STRING), 0;
     else return fprintf(stderr, "cwk: unknown option %s\n", a.c_str()), 2;
   }
   vector<string> c_files, c_flags;
