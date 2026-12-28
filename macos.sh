@@ -24,7 +24,7 @@ say() { printf '\n== %s\n' "$*"; }
 for t in git cmake ninja python3 xcrun; do command -v $t > /dev/null || { echo "missing: $t"; exit 1; }; done
 llvm_tag=$(sed -n 's/^llvm_tag=//p' "$here/build.sh")
 mkdir -p "$work" "$prefix/bin"; work=$(cd "$work" && pwd) prefix=$(cd "$prefix" && pwd); llvm=$work/llvm-project b=$work/clang
-CC=${CC:-$(xcrun -f clang)} CXX=${CXX:-$(xcrun -f clang++)}
+CC=${CC:-/usr/bin/clang} CXX=${CXX:-/usr/bin/clang++} # these find the SDK by themselves
 
 if [ "$only" != cwk ]; then
   say "Sources"
