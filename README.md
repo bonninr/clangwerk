@@ -11,7 +11,7 @@
 [![C++](https://img.shields.io/badge/C%2B%2B-98%20to%2026-00599C?logo=cplusplus&logoColor=white)](https://clang.llvm.org/cxx_status.html)
 [![platform](https://img.shields.io/badge/Linux-x86--64-555?logo=linux&logoColor=white)](docs/platforms.md)
 
-Clangwerk is an optimized fork of Clang. It adds techniques seen in [FTLC](https://github.com/rysana-os/ftlc) and several improvements of its own, and builds RocksDB, a project of 351 files, **10 times faster** than standard Clang in debug mode. After you edit a function the new program is ready in **0.14 to 0.34 s**, up to **17 times faster**.
+Clangwerk is an optimized fork of Clang. It adds techniques seen in [FTLC](https://github.com/rysana-os/ftlc) and several improvements of its own, and builds RocksDB, a project of 351 files, **10 times faster** than standard Clang in debug mode and **4 times faster** with `-O3`. After you edit a function the new debug program is ready in **0.14 to 0.34 s**, and the optimised one in **0.23 to 0.57 s**.
 
 It consists of four patches to Clang 23, a server that keeps parsed headers in memory between builds, the [TPDE](https://github.com/tpde2/tpde) code generator and the [mold](https://github.com/rui314/mold) linker. You call it like a compiler, with your flags and all your source files.
 
@@ -21,7 +21,11 @@ Clangwerk is self-hosted. It compiles its own source code into a compiler that b
 
 ## Performance
 
-We timed debug builds (`-O0`) of RocksDB 10.10.1. The times run from the command to the linked program.
+The times run from the command to the linked program.
+
+### Debug builds
+
+We timed RocksDB 10.10.1 with `-O0`.
 
 | | Clang 23 | FTLC 0.4.28\* | Clangwerk |
 |---|---:|---:|---:|
@@ -31,7 +35,7 @@ We timed debug builds (`-O0`) of RocksDB 10.10.1. The times run from the command
 | After `make clean` | 31.8 s | 2.05 s | **0.24 s** |
 | Full build | 31.8 s | 2.05 s | 3.07 s |
 
-\* FTLC 0.4.28 rejects `backup_engine.cc`, so the complete project does not build. Its times are for the other 350 files.
+\* For 350 of the 351 files. FTLC 0.4.28 stops with an error in `backup_engine.cc`.
 
 Smaller projects show the same pattern. The function edit is in the largest file. A dash means that the program did not build.
 
@@ -42,18 +46,34 @@ Smaller projects show the same pattern. The function edit is in the largest file
 | leveldb | 42 | 0.39 s | **0.06 s** | 0.27 s | 0.29 s | 0.06 s | **0.03 s** |
 | cppcheck | 87 | 2.93 s | – | **2.80 s** | 1.92 s | – | **0.12 s** |
 
+### Optimised builds
+
+With `-O3`, Clangwerk uses the LLVM optimiser and code generator, as Clang does. We timed RocksDB (351 files), Jolt Physics (244 files) and Bullet (174 files) on one machine.
+
+| | Clang 23 | FTLC 0.5.0 | Clangwerk |
+|---|---:|---:|---:|
+| RocksDB, function edit | 0.65 to 9.68 s | 4.57 s | **0.23 to 0.57 s** |
+| RocksDB, header edit | 12.52 to 24.67 s | 4.57 s | **0.45 to 1.69 s** |
+| RocksDB, full build | 30.48 s | **4.57 s** | 7.62 s |
+| Jolt Physics, function edit | 1.98 s | 5.00 s | **0.21 s** |
+| Jolt Physics, header edit | 3.99 to 10.64 s | 5.25 to 5.33 s | **0.23 to 1.34 s** |
+| Jolt Physics, full build | 10.82 s | 5.50 s | **4.74 s** |
+| Bullet, function edit | 0.74 s | 0.72 s | **0.13 s** |
+| Bullet, header edit | 1.14 to 4.22 s | 0.71 to 0.73 s | **0.20 to 0.59 s** |
+| Bullet, full build | 4.14 s | **0.71 s** | 1.77 s |
+
 Header edits take longer when more files use what changed. [RESULTS.md](RESULTS.md) lists every measurement.
 
-All tests ran on one machine:
+The debug and the optimised builds ran on two machines:
 
-| | |
-|---|---|
-| Processor | AMD Ryzen 9 5950X, 16 cores, 32 threads |
-| Memory | 128 GB |
-| System | Ubuntu 24.04.5 in a container, Linux 7.0 |
-| Libraries | libstdc++ 14.2, glibc 2.39 |
-| Compilers | Clang 23.1.8 (official release), FTLC 0.4.28, Clangwerk built with `--pgo` |
-| Linker | mold 2.30 |
+| | Debug builds | Optimised builds |
+|---|---|---|
+| Processor | AMD Ryzen 9 5950X, 16 cores, 32 threads | 2 Intel Xeon Gold 6152, 42 threads available |
+| Memory | 128 GB | 125 GB |
+| System | Ubuntu 24.04.5 in a container, Linux 7.0 | The same |
+| Libraries | libstdc++ 14.2, glibc 2.39 | The same |
+| Compilers | Clang 23.1.8 (official release), FTLC 0.4.28, Clangwerk built with `--pgo` | The same with FTLC 0.5.0 |
+| Linker | mold 2.30 | The same |
 
 ## Quick start
 
@@ -91,14 +111,14 @@ Options for `cwk` come before the `--`. Everything after it goes to Clang and th
 
 Clangwerk compiles any C++ version that Clang 23 does, because Clang still reads every line. The patches change when Clang does its work and leave the language rules alone.
 
-| | Clang 23 | Clangwerk | FTLC 0.4.28 |
+| | Clang 23 | Clangwerk | FTLC 0.5.0 |
 |---|---|---|---|
 | C++ versions | C++98 to C++26 | C++98 to C++26 | C++23, parts of C++26 |
 | C | Yes | Yes | Yes |
 | Standard library | System | System | Own |
 | Prebuilt libraries | Yes | Yes | No |
-| Optimised builds | Yes | No | Yes |
-| Builds shared libraries | Yes | No | No |
+| Optimised builds | Yes | Yes | Yes |
+| Builds shared libraries | Yes | Yes | No |
 | Runs on x86-64 Linux | Yes | Yes | Yes |
 | Runs on arm64 Linux | Yes | Experimental | Experimental |
 | Runs on Windows | Yes | In WSL2 | Experimental |
@@ -111,11 +131,11 @@ C files can be in the same command as C++ files, with one `-std=` for each langu
 
 Older code builds as it is, including code with features that later versions removed, such as `std::auto_ptr`.
 
-\* llama.cpp, protobuf, nlohmann/json, DuckDB, googletest, leveldb, RocksDB, spdlog, flatbuffers, fmt, simdjson, Catch2, Abseil, ninja, jsoncpp, cppcheck, snappy, yaml-cpp, tinyxml2 and pugixml, with 1,703 files in total. [RESULTS.md](RESULTS.md#popular-projects) lists the files compiled in each project.
+\* llama.cpp, protobuf, nlohmann/json, DuckDB, googletest, leveldb, RocksDB, spdlog, flatbuffers, fmt, simdjson, Catch2, Abseil, ninja, jsoncpp, cppcheck, snappy, yaml-cpp, tinyxml2 and pugixml, with 1,741 files in total. [RESULTS.md](RESULTS.md#popular-projects) lists the files compiled in each project.
 
 ## How it works
 
-In a debug build, Clang spends most of its time parsing the same headers and compiling the same inline functions again for every file. Clangwerk does that work once for the whole program. After an edit, it compiles what the edit affects and reuses the rest. [How Clangwerk works](docs/how-it-works.md) has the details.
+Clang parses the same headers and compiles the same inline functions again for every file. Clangwerk does that work once for the whole program. After an edit, it compiles what the edit affects and reuses the rest. [How Clangwerk works](docs/how-it-works.md) has the details.
 
 ### Techniques seen in FTLC
 
@@ -137,26 +157,26 @@ Profiling Clang on RocksDB showed where the rest of the time went, which led to 
 - Clang parses function bodies in headers when it first needs them.
 - After an edit inside a function, only that function compiles. The old code jumps to the new code.
 - A background recompile then replaces the patched object files.
+- In an optimised build, each file keeps its code from before the optimiser, so an edit replaces one function in it.
+- Several processes optimise one large file. Parts without changes keep their machine code.
 - After a header edit, the files that mention the changed names compile first.
 - The memory allocator avoids page copies after a fork.
 - `cwk` compares files by content, so a new time stamp alone triggers no work.
 
 ## Tests
 
-The scripts in `bench/` make random edits to RocksDB and compare the result with a full build. Another set edits code with statics, lambdas, exceptions, threads and virtual functions. C programs and SQLite have tests of their own.
+The scripts in `bench/` make random edits to RocksDB and compare the result with a full build. Another set edits code with statics, lambdas, exceptions, threads and virtual functions. Random edits of a generated program and of Bullet run with `-O0` and `-O3`, and each program must print what the one from Clang prints. C programs and SQLite have tests of their own.
 
 ## Limits
 
 Clangwerk is for the edit and test cycle. Use Clang for release builds.
 
-- It makes unoptimized builds (`-O0`) for now.
-- It builds programs that can use static and shared libraries. It does not build libraries yet.
+- It builds programs and shared libraries. A static library needs a call of `ar` on the object files.
 - An edited C file compiles as a whole, on one thread.
 - It runs on Linux. For Windows, `--target=x86_64-w64-mingw32` builds the program there or in WSL2.
 - An edited file of a Windows program compiles as a whole.
 - All files share one set of flags.
 - An error in an unused header function goes to `layers.log` and does not stop the build.
-- Some files may initialise an extra copy of a static variable from a header.
 
 ## Licence
 

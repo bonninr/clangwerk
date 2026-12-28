@@ -78,6 +78,52 @@ Time of the whole command, from the call to the linked program. Clang inside cwk
 - After a header edit, cwk compiles the files that can notice it, answers, and compiles the other files that include the header in the background.
 - The last two header rows are wide cases, where most of the time goes into compiling many files: a type that most classes contain, and a function that a template of many files is built on.
 
+## Optimised builds
+
+Times with `-O3`, on two Intel Xeon Gold 6152 processors with 42 threads available. The speed of this machine changes with the load of its other users. For Jolt Physics and Bullet, the three compilers therefore took turns. For RocksDB, FTLC and Clangwerk took turns with the full builds. The RocksDB edits and all RocksDB times of Clang are from separate runs on the same machine. Each time is the middle of three runs, or of five for the full builds of RocksDB. Clang made each full build once.
+
+| | Clang 23 | FTLC 0.5.0 | Clangwerk |
+|---|---:|---:|---:|
+| RocksDB, small source file | 0.65 s | 4.57 s | **0.23 s** |
+| RocksDB, source file of 3,000 lines | 6.01 s | 4.57 s | **0.39 s** |
+| RocksDB, largest source file | 9.68 s | 4.57 s | **0.57 s** |
+| RocksDB, comment in a header | – | 4.57 s | **0.08 s** |
+| RocksDB, inline method in a header | 12.52 s | 4.57 s | **0.87 s** |
+| RocksDB, new member in a header | – | 4.57 s | **1.69 s** |
+| RocksDB, header that most files use | 24.67 s | 4.57 s | **0.45 s** |
+| RocksDB, full build | 30.48 s | **4.57 s** | 7.62 s |
+| Jolt Physics, source file | 1.98 s | 5.00 s | **0.21 s** |
+| Jolt Physics, header that few files use | 3.99 s | 5.25 s | **0.23 s** |
+| Jolt Physics, header that all files use | 10.64 s | 5.33 s | **1.34 s** |
+| Jolt Physics, full build | 10.82 s | 5.50 s | **4.74 s** |
+| Bullet, source file | 0.74 s | 0.72 s | **0.13 s** |
+| Bullet, header that few files use | 1.14 s | 0.71 s | **0.20 s** |
+| Bullet, header that all files use | 4.22 s | 0.73 s | **0.59 s** |
+| Bullet, full build | 4.14 s | **0.71 s** | 1.77 s |
+
+The edits of Jolt Physics and Bullet change the body of a function in one source file or in one header (`bench/38-same-files.py`). The edits of RocksDB are in `bench/35-optimized-edits.py`. After an edit, Clang compiles the files that include the edited one, as Ninja would. FTLC compiles the complete program, so its RocksDB edits show the time of a full build. A dash stands for a time that we did not measure.
+
+The same runs with `-O0`. Here the RocksDB edits of Clangwerk are the middle of six runs.
+
+| | Clang 23 | FTLC 0.5.0 | Clangwerk |
+|---|---:|---:|---:|
+| RocksDB, small source file | 0.68 s | 3.29 s | **0.33 s** |
+| RocksDB, source file of 3,000 lines | 4.40 s | 3.29 s | **0.40 s** |
+| RocksDB, largest source file | 5.52 s | 3.29 s | **0.36 s** |
+| RocksDB, comment in a header | – | 3.29 s | **0.21 s** |
+| RocksDB, inline method in a header | 9.75 s | 3.29 s | **0.63 s** |
+| RocksDB, new member in a header | – | 3.29 s | **1.07 s** |
+| RocksDB, header that most files use | 23.36 s | 3.29 s | **0.53 s** |
+| RocksDB, full build | 26.38 s | **3.29 s** | 4.16 s |
+| Jolt Physics, source file | 2.14 s | 5.29 s | **0.17 s** |
+| Jolt Physics, header that few files use | 3.01 s | 5.37 s | **0.28 s** |
+| Jolt Physics, header that all files use | 11.82 s | 4.87 s | **1.54 s** |
+| Jolt Physics, full build | 12.78 s | 5.39 s | **3.81 s** |
+| Bullet, source file | 0.55 s | 0.60 s | **0.12 s** |
+| Bullet, header that few files use | 0.60 s | 0.60 s | **0.12 s** |
+| Bullet, header that all files use | 1.71 s | 0.56 s | **0.11 s** |
+| Bullet, full build | 2.18 s | **0.74 s** | 1.10 s |
+
 ## Building itself
 
 cwk compiles its own source, one file of 2,100 lines that includes Clang and LLVM, and links it with the static Clang,
@@ -104,12 +150,12 @@ The objects of two builds are compared function by function, taking the copy tha
 - Both rows were repeated with patch 0004, with the same result: 0 different.
 - 42 random edits of function bodies in all files (`bench/25-parts.py`), 41 of them compiled function by function: the program gave the right answer after each one. After the confirmation, no function differs from a build from nothing.
 - 55 edits of a file with static variables, lambdas, exceptions, threads and virtual functions (`bench/26-part-cases.py`): the same output as a whole compile each time.
-- A file also initialises its own copy of `static` variables from shared headers that it does not include. This start-up
-  code is the one known difference to plain Clang, and it is left out of the second row.
+- The second row leaves out the start-up code of header variables. The version measured here also put it into files that do
+  not include the header. The current version runs the same start-up code as Clang (`bench/45-header-variables.sh`).
 
 ## Popular projects
 
-We compiled 20 well-known C++ projects with the same flags in Clang, Clangwerk and FTLC, each file on its own. The table counts the files that compile. The last column names what the first remaining file of a project needs.
+We compiled 20 well-known C++ projects with the same flags in Clang, Clangwerk and FTLC 0.5.0, each file on its own. The table counts the files that compile. The last column names what the first remaining file of a project needs.
 
 | Project | Files | Clang | Clangwerk | FTLC | Needs |
 |---|---:|---:|---:|---:|---|
@@ -120,7 +166,7 @@ We compiled 20 well-known C++ projects with the same flags in Clang, Clangwerk a
 | jsoncpp | 4 | 4 | 4 | 4 |  |
 | spdlog | 7 | 7 | 7 | 7 |  |
 | snappy | 18 | 18 | 18 | 18 |  |
-| fmt | 21 | 21 | 21 | 16 | Static assertions in the tests |
+| fmt | 21 | 21 | 21 | 17 | Deeply nested expressions |
 | yaml-cpp | 31 | 31 | 31 | 31 |  |
 | leveldb | 38 | 38 | 38 | 38 |  |
 | ninja | 38 | 38 | 38 | 37 | `mknod` |
@@ -131,11 +177,11 @@ We compiled 20 well-known C++ projects with the same flags in Clang, Clangwerk a
 | nlohmann/json | 130 | 130 | 130 | 119 | Allocators of `char8_t` strings |
 | protobuf | 154 | 154 | 154 | 153 | `NT_GNU_BUILD_ID` |
 | Abseil | 161 | 161 | 161 | 160 | `NT_GNU_BUILD_ID` |
-| DuckDB | 173 | 173 | 173 | 145 | `push_back` with an explicit constructor |
+| DuckDB | 211 | 211 | 211 | 182 | `push_back` with an explicit constructor |
 | RocksDB | 640 | 640 | 640 | 403 | `std::tr1` in the bundled googletest |
-| **Total** | **1,703** | **1,703** | **1,703** | **1,369** | |
+| **Total** | **1,741** | **1,741** | **1,741** | **1,407** | |
 
-For RocksDB, FTLC received the path of the installed gflags library as a flag. DuckDB joins its sources into 173 files by default. Without that it has 2,186 files, which Clangwerk builds into a program that runs SQL queries.
+For RocksDB, FTLC received the path of the installed gflags library as a flag. DuckDB joins its sources into 211 files by default. Without that it has about 2,200 files. Clangwerk built them into a program that runs SQL queries.
 
 `bench/29-popular.py` repeats the test with the list in `bench/29-popular.txt`.
 
