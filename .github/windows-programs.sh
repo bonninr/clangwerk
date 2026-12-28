@@ -142,7 +142,7 @@ both sqlite-edited "$cc" $F sqlite3.c shell.c
 for d in sqlite sqlite-edited; do cp test.sql "$out/$d/input"; echo :memory: > "$out/$d/arguments"; done
 
 say "Limits of the MinGW libraries, only listed"
-printf '#include <functional>\n#include <future>\n#include <cstdio>\nint main() { std::function<int()> f = [] { return ASYNC; }; printf("%%d\\n", f()); }\n' > limit.cc
+printf '#include <future>\n#include <memory>\n#include <cstdio>\nint main() { auto p = std::make_shared<int>(ASYNC); printf("%%d\\n", *p); }\n' > limit.cc # make_shared compares type_info
 limit() { # name, flags
   local name=$1 log; shift
   if log=$("$CWK" -once -objdir o-limit -o limit.exe -- $CWK_FLAGS "$@" limit.cc 2>&1); then echo "$name: links"; else echo "$name: does not link, $(grep -m1 -oE '(duplicate|undefined) symbol: .*' <<< "$log")"; fi; rm -rf o-limit

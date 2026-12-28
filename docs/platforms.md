@@ -7,8 +7,8 @@ Clangwerk runs on Linux, and it can build programs for Windows. On Windows and m
 | Ubuntu 24.04 | Native | Tested |
 | Debian 13 | Native | Tested |
 | Fedora 45 | Native | Tested |
-| Arch Linux | Native | Untested |
-| openSUSE Tumbleweed | Native | Untested |
+| Arch Linux | Native | Tested |
+| openSUSE Tumbleweed | Native | Tested |
 | Ubuntu 22.04, RHEL 9 | Container | Untested |
 | Windows 10 | WSL2 | Tested |
 | Windows 11 | WSL2 | Untested |
@@ -114,6 +114,8 @@ Then add the target to the compiler flags. Windows runs the `.exe` file directly
 ```sh
 cwk -o app.exe -- --target=x86_64-w64-mingw32 -static -std=c++20 src/*.cpp && ./app.exe
 ```
+
+Programs that use `std::async` or `std::call_once` also need `-femulated-tls`, since the MinGW libraries store thread-local variables the way GCC does.
 
 ## arm64 Linux
 
