@@ -75,7 +75,7 @@ if [ -z "$pgo" ]; then
   say "Clang"
   configure clang -DLLVM_ENABLE_PROJECTS=clang "${host[@]}" "${flags[@]}"
   build clang "${parts[@]}"
-  final=$work/clang
+  final=$work/clang CC=$work/clang/bin/clang CXX=$work/clang/bin/clang++ # GCC 13 does not compile TPDE
 else
   say "Clang 1 of 3: the one that builds the others"
   configure first -DLLVM_ENABLE_PROJECTS="clang;lld" -DLLVM_ENABLE_RUNTIMES=compiler-rt -DCOMPILER_RT_BUILD_SANITIZERS=OFF -DCOMPILER_RT_BUILD_XRAY=OFF \
