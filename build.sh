@@ -58,7 +58,7 @@ build() { # build directory, targets
 flags=(-DCMAKE_C_FLAGS=-march=$arch -DCMAKE_CXX_FLAGS=-march=$arch)
 host=(-DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" -DLLVM_USE_LINKER=mold)
 parts=(clang clang-resource-headers llvm-config LLVMIRReader LLVMOrcJIT LLVMJITLink LLVMPasses LLVMMIRParser LLVMIRPrinter)
-link=mold extra=
+link=mold extra= b=
 
 if [ -z "$pgo" ]; then
   say "Clang"
@@ -86,14 +86,14 @@ say "TPDE"
 cmake -S "$tpde" -B "$work/tpde-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" "${flags[@]}" \
   -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=$link" -DLLVM_DIR="$final/lib/cmake/llvm" -DTPDE_CLANG="$final/bin/clang" -DTPDE_ENABLE_ASSERTIONS=OFF \
   -DTPDE_ENABLE_LLVM_PLUGIN=OFF -DTPDE_INCLUDE_TESTS=OFF -DTPDE_LINK_LLVM_STATIC=ON > "$work/tpde-build.log" 2>&1 || { tail -20 "$work/tpde-build.log"; exit 1; }
-build tpde-build tpde_llvm
+build tpde-build spdlog tpde tpde_llvm
 
 say "cwk"
 own=$prefix/lib/cwk
 mkdir -p "$own/bin" "$own/lib"
 cp -L "$final/bin/clang" "$own/bin/clang.new" && mv "$own/bin/clang.new" "$own/bin/clang" && ln -sf clang "$own/bin/clang++"
 rm -rf "$own/lib/clang" && cp -r "$final/lib/clang" "$own/lib/"
-LLVM_SRC=$llvm TPDE_SRC=$tpde CXX=${pgo:+$CXX} CXX=${CXX:-$final/bin/clang++} LINKER=$link LDEXTRA=$extra MARCH=$arch CWK_CLANG=$own/bin/clang++ \
+LLVM_SRC=$llvm TPDE_SRC=$tpde CXX=${b:-$final/bin}/clang++ LINKER=$link LDEXTRA=$extra MARCH=$arch CWK_CLANG=$own/bin/clang++ \
   bash "$here/src/build.sh" "$final" "$work/tpde-build" "$work/cwk"
 install -m 755 "$work/cwk" "$prefix/bin/cwk"
 say "Test"
