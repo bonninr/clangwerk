@@ -1,6 +1,6 @@
 # Full builds and edits of projects that Clang, FTLC and Clangwerk all compile completely
 # Usage: 38-same-files.py PROJECT ROUNDS LEVEL. The compilers take turns. PROJECT is jolt or bullet, in CAND (/root/cand).
-# Environment: CLANG, FTLC, CWK, J (jobs), SKIP=clang (its full builds are slow), SKIP=full (edits only)
+# Environment: CLANG, FTLC, CWK, J (jobs), SKIP=clang (its full builds are slow), SKIP=full (edits only), ONLY=header.of.all (edits with this name), EDITORS=Clangwerk (no FTLC)
 import glob, os, re, shutil, statistics, subprocess, sys, time
 os.environ['CWK_CACHE'] = ''
 project, rounds, level = sys.argv[1], int(sys.argv[2]), sys.argv[3]
@@ -38,13 +38,14 @@ for name, v in T.items(): print(f'full build   {name:10} median {statistics.medi
 clean(); BUILD['Clangwerk']('app-Clangwerk'); time.sleep(4); n = 0; U = {}; C = {}
 for turn in range(rounds):
     for what, path, new in P['edits']:
+        if not re.search(E('ONLY', ''), what): continue
         n += 1; text = open(path, newline='').read(); text = re.sub(r' static volatile int cwk_\d+ = \d+; \(void\)cwk_\d+;', '', text) # a function that the project uses gets other code
         text, found = re.subn(new, lambda m: f'{m[1]} static volatile int cwk_{n} = {n}; (void)cwk_{n};', text.replace('\r\n', '\n'), count=1); assert found == 1, path
         open(path, 'w', newline='\n').write(text)
-        for name in ('Clangwerk', 'FTLC'):
+        for name in E('EDITORS', 'Clangwerk FTLC').split():
             t = time.time(); r = BUILD[name]('app-' + name); U.setdefault((what, name), []).append(time.time() - t)
             if name == 'Clangwerk': open(f'../log.{n}', 'w').write(r.stderr + r.stdout); compiled = re.findall(r'(\d+) of \d+ files compiled', r.stderr + r.stdout); C.setdefault(what, []).append(compiled[-1] if compiled else '0')
             if r.returncode: print(f'{name} fails after an edit: {what}: {(r.stderr + r.stdout)[-300:]}', flush=True)
         time.sleep(3)
 for (what, name), v in U.items(): print(f'{what:20} {name:10} median {statistics.median(v):6.2f} s  ({" ".join("%.2f" % x for x in v)})' + (f'  files compiled: {" ".join(C[what])}' if name == 'Clangwerk' else ''), flush=True)
-again = {name: result('app-' + name) for name in ('Clangwerk', 'FTLC')}; print('after the edits:', again); clean()
+again = {name: result('app-' + name) for name in E('EDITORS', 'Clangwerk FTLC').split()}; print('after the edits:', again); clean()

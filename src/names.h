@@ -34,7 +34,6 @@ public:
   using Id = unsigned;
   using Names = llvm::DenseSet<Id>;
 
-  bool inlines = false; // with optimization, callers can have the body of any function inside their code
 
   // The code of constructors and destructors has the name of the class, so it gets a mark.
   static constexpr Id structor = 1u << 31;
@@ -42,9 +41,29 @@ public:
 
   struct Reach {
     Names dirty, touched;
-    bool contains(Id id) const {
-      if (id == unknown) return !dirty.empty() || !touched.empty();
-      return dirty.contains(id & ~structor) || touched.contains(id);
+    // The classes that a touched function is in, so that one of another class with the same name stays. None for any.
+    std::unordered_map<Id, std::set<Id>> classes;
+    bool vague = false; // an operator is touched, which the names cannot tell from other functions of its class
+    void touch(Id id, Id cls) {
+      const bool fresh = touched.insert(id).second;
+      if (auto it = classes.find(id); !cls) classes.erase(id);
+      else if (fresh || it != classes.end()) classes[id].insert(cls);
+    }
+    void add(const Reach &more) {
+      dirty.insert(more.dirty.begin(), more.dirty.end());
+      for (Id id : more.touched)
+        if (auto it = more.classes.find(id); it == more.classes.end()) touch(id, 0);
+        else for (Id cls : it->second) touch(id, cls);
+    }
+    // Whether it reaches a function or variable, by the names in its linker name.
+    bool contains(const std::vector<Id> &names) const {
+      return std::any_of(names.begin(), names.end(), [&](Id id) {
+        if (id == unknown) return !dirty.empty() || !touched.empty();
+        if (dirty.contains(id & ~structor)) return true;
+        if (!touched.contains(id)) return false;
+        auto it = classes.find(id);
+        return it == classes.end() || std::any_of(names.begin(), names.end(), [&](Id cls) { return it->second.count(cls); });
+      });
     }
   };
 
@@ -112,7 +131,7 @@ public:
     for (auto *&a : gone)
       for (auto *&b : fresh)
         if (a && b && a->same_signature(*b)) {
-          touch(*a, r);
+          if (!touch(*a, r)) clear = false, why = show(*a);
           a = b = nullptr;
         }
     for (auto *list : {&gone, &fresh})
@@ -159,7 +178,8 @@ public:
         if (!d.open && by[k]->header && apart(*by[k]->header)) continue;
         unsigned at = by[k]->at;
         size_t before = todo.size();
-        if (at >= d.signature) touch(d, r);
+        if (at >= d.signature) clear = touch(d, r);
+        else if (!d.open && macros.count(id) && std::find(d.declares.begin(), d.declares.end(), id) != d.declares.end()) clear = false; // struct S BODY;
         else clear = !d.everyone && mark(d, points(d, at), r.dirty, &todo);
         for (size_t n = before; n < todo.size(); ++n) from[todo[n]] = id;
         if (!clear) why = show(d) + " <- " + trail(from, id);
@@ -167,6 +187,18 @@ public:
     }
     replaced.clear();
     return clear;
+  }
+
+  // The touched functions in words, for stored::Touched.
+  std::string list(const Reach &r) const {
+    std::string s;
+    for (Id id : r.touched) {
+      s += spelling[id & ~structor].str() + (id & structor ? "()" : "");
+      if (auto it = r.classes.find(id); it != r.classes.end())
+        for (Id cls : it->second) s += "\t" + spelling[cls].str();
+      s += "\n";
+    }
+    return s;
   }
 
   std::string why; // the reason for the last "everyone"
@@ -241,6 +273,7 @@ private:
   std::unordered_map<Id, Names> arguments;         // the names given to each macro that is in capitals
   Names pasted_arguments;                          // those given to a macro that leads to ##
   size_t macros_seen = 0;
+  Names labelled;                                  // functions whose linker name does not have their name
 
   Id intern(llvm::StringRef s, bool identifier = false) {
     if (spelling.empty()) spelling.push_back(""), words.push_back(0);
@@ -571,6 +604,8 @@ private:
           if (d.cls && (name == d.cls || (i > h + 1 && c[i - 2].kind == tilde))) return void(d.declares = {d.cls});
           if (i == h + 1) return everyone(); // a macro
           d.declares = {name};
+          for (size_t k = i; k < c.size() && c[k].kind != l_brace; ++k)
+            if (at(k, "asm") || at(k, "__asm__") || at(k, "__asm")) x.labelled.insert(name);
           if (i > h + 2 && c[i - 2].kind == coloncolon) d.declares.push_back(x.word(c[i - 3]) ? c[i - 3].id : 0);
           if (anywhere("virtual")) x.virtuals.insert(name);
           if (d.cls && (anywhere("virtual") || anywhere("override") || anywhere("final"))) d.declares.push_back(d.cls);
@@ -600,7 +635,6 @@ private:
     // Where the body of a function begins. The callers of some functions depend on the body as well.
     unsigned body(const Tokens &c, size_t h, size_t open) const {
       using namespace clang::tok;
-      if (x.inlines) return c.size();
       for (size_t i = 0; i < open; ++i) {
         llvm::StringRef s = x.spelling[c[i].id];
         if (s == "constexpr" || s == "consteval" || s == "auto" || s.contains("always_inline") ||
@@ -661,17 +695,20 @@ private:
     return k < d.text.size() && (spelling[d.text[k]] == "*" || spelling[d.text[k]] == "&");
   }
 
-  // The code of this function changes, but nothing that its callers depend on.
-  void touch(const Declaration &d, Reach &r) {
+  // The code of this function changes, but nothing that its callers depend on. Returns false for "everyone".
+  bool touch(const Declaration &d, Reach &r) {
+    if (d.function && std::any_of(d.declares.begin(), d.declares.end(), [&](Id id) { return labelled.contains(id); })) return false;
     if (d.function && !d.everyone && !(d.declares.size() == 1 && d.declares[0] == d.cls)) {
-      r.touched.insert(d.declares[0]);
+      r.touch(d.declares[0], d.cls);
     } else if (d.function && d.cls && !d.everyone) {
-      r.touched.insert(d.cls | structor);
+      r.touch(d.cls | structor, 0);
     } else { // an operator: its symbol has the names of its class or of its parameters
-      if (d.cls) r.touched.insert(d.cls);
+      r.vague = true;
+      if (d.cls) r.touch(d.cls, 0);
       for (unsigned k = 0; !d.cls && k < d.signature; ++k)
-        if (words[d.text[k]]) r.touched.insert(d.text[k]);
+        if (words[d.text[k]]) r.touch(d.text[k], 0);
     }
+    return true;
   }
 
   // Makes what a declaration declares dirty. Returns false for "everyone".

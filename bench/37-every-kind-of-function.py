@@ -2,7 +2,7 @@
 # Usage: 37-every-kind-of-function.py CWK [LEVEL]. DIR is the work folder, CLANG the compiler to compare with.
 import os, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
-os.environ['CWK_CACHE'] = ''
+os.environ.update(CWK_CACHE='', CWK_VERIFY='1'); os.environ.setdefault('CWK_KEEP_CODE', '1') # keeps the code of small files too
 cwk, level, W = os.path.abspath(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else '-O0', os.environ.get('DIR', '/root/w/t37')
 clang = os.environ.get('CLANG', '/root/llvm-rel/bin/clang++')
 shutil.rmtree(W, ignore_errors=True); os.makedirs(W)
@@ -62,6 +62,11 @@ CASES = { # what: header, where the edit changes 1111 to 2222, and an expression
  'static variable inside the callers': ('#define FORCE inline __attribute__((always_inline))\nstruct S { FORCE int f() const; };\ninline int S::f() const { static int a = 1111; return a; }', 'S().f()'),
  'function inside a flat function': ('inline int f() { return 1111; }\n__attribute__((flatten)) inline int g() { return f(); }', 'g() + f()'),
  'function inside one statement': ('inline int f() { return 1111; }\ninline int g() { [[clang::always_inline]] return f(); }', 'g() + f()'),
+ 'method with a namesake in another class': ('struct R { int f() { return 5; } };\nstruct S { int f() { return 1111; } };', 'S().f() + R().f()'),
+ 'method of a class with a name from a macro': ('#define NAME S\nstruct R { int f() { return 5; } };\nstruct NAME { int f() { return 1111; } };', 'S().f() + R().f()'),
+ 'method of a class without a name': ('typedef struct { int f() { return 1111; } } S;\nstruct R { int f() { return 5; } };', 'S().f() + R().f()'),
+ 'method of a base class': ('struct B { int f() { return 1111; } };\nstruct S : B {};\nstruct R { int f() { return 5; } };', 'S().f() + R().f()'),
+ 'methods of two classes from one macro': ('#define BODY { int f() { return 1111; } }\nstruct S BODY;\nstruct R BODY;', 'S().f() + R().f()'),
  'constexpr function': ('constexpr int f() { return 1111; }', '([] { constexpr int k = f(); return k; }())'),
  'constexpr method in an array size': ('struct S { static constexpr int f() { return 1111; } };\nstruct A { char a[S::f()]; };', 'int(sizeof(A))'),
  'deduced return type': ('inline auto f() { return 1111; }', 'f()'),
