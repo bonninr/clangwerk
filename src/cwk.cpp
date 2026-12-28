@@ -106,6 +106,7 @@ extern bool FoldingSetSparse; // patches/0002
 #include "memory.h"
 #endif
 #include "coff.h"
+#include "join.h"
 #include "keep.h"
 #include "names.h"
 #include "part.h"
@@ -142,6 +143,7 @@ struct File {
   int proven = -1;               // the generation of layers it last compiled with
   int proven_layer = 0;
   Paths avoid;                   // shared headers that do not fit it
+  bool redefines = false;        // it has a #define before an #include
   bool cut = false;              // functions were taken out of its object
   bool base = false;             // objdir/N.text is what the object was made from, and nothing else changed (part.h)
   // Made: the program has the last object of this file and beside it only the functions that changed since (part.h).
@@ -171,7 +173,7 @@ struct Shared {
   std::atomic<unsigned char> chunks[max_splits][max_chunks];
   std::atomic<unsigned> next[max_layers];
   std::atomic<bool> background, cancel;
-  std::atomic<bool> few; // files compile now, so that each can use several threads
+  std::atomic<unsigned> part_size; // from twice as many instructions a file is cut into parts
   sem_t slots; // how many more compilers may run, over all layers
   std::atomic<pid_t> running[max_layers][max_jobs]; // the compilers
   std::atomic<char> state[1]; // one for each file and unit
@@ -302,6 +304,9 @@ static struct {
   };
   vector<Group> groups; // still to load
   Paths dropped;        // items that do not compile together with the others
+  vector<Group> in_order; // the groups before a change put some items last
+  Paths moved_up;         // the items that load earlier than before for that
+  bool keep_order = false; // some items need others before them
   int generation = 0, listener = -1, client = -1;
   NameIndex names_of;
   Paths library; // library headers whose names are known
@@ -833,7 +838,7 @@ static void ungroup_initializers(llvm::Module &M) {
 
 static vector<llvm::DenseSet<llvm::Function *>> cut(llvm::Module &M) {
   using namespace llvm;
-  const unsigned size = getenv("CWK_PART") ? atoi(getenv("CWK_PART")) : g.shared->few ? 4000 : 15000;
+  const unsigned size = getenv("CWK_PART") ? atoi(getenv("CWK_PART")) : g.shared->part_size.load();
   if (g.c || g.windows || !size || !M.ifunc_empty() || M.getNamedMetadata("llvm.dbg.cu")) return {};
   vector<Function *> functions;
   size_t total = 0;
@@ -844,8 +849,7 @@ static vector<llvm::DenseSet<llvm::Function *>> cut(llvm::Module &M) {
     functions.push_back(&F);
     total += F.getInstructionCount();
   }
-  // In a full build only the largest files, which would end after all others. Each part has to clean up the small
-  // functions again.
+  // Each part has to clean up the small functions again, so this only pays for files that would end after all others.
   size_t n = std::min<size_t>(max_shares, total / size);
   if (n < 2) return {};
   for (auto &G : M.global_values()) // assembler code that needs a local name
@@ -914,9 +918,9 @@ static bool emit(llvm::Module &M, const string &path);
 // Optimises the parts of a module in processes of their own and joins their objects.
 static bool emit_parts(llvm::Module &M, const string &path, const vector<llvm::DenseSet<llvm::Function *>> &parts) {
   vector<pid_t> children;
-  vector<string> join = {getenv("CWK_JOIN") ? getenv("CWK_JOIN") : "mold", "-r", "-o", path};
+  vector<string> command = {getenv("CWK_JOIN") ? getenv("CWK_JOIN") : "mold", "-r", "-o", path};
   bool ok = true;
-  for (size_t k = 0; k < parts.size(); ++k) join.push_back(path + ".p" + std::to_string(k));
+  for (size_t k = 0; k < parts.size(); ++k) command.push_back(path + ".p" + std::to_string(k));
   fflush(nullptr);
   in_parts = true;
   for (size_t k = 1; k <= parts.size(); ++k) { // the last turn is that of this process
@@ -925,7 +929,7 @@ static bool emit_parts(llvm::Module &M, const string &path, const vector<llvm::D
     if (child < 0) { ok = false; break; }
     size_t part = k % parts.size();
     keep_part(M, parts[part], !part);
-    bool made = emit(M, join[4 + part]);
+    bool made = emit(M, command[4 + part]);
     if (k < parts.size()) fflush(nullptr), _exit(made ? 0 : 1);
     ok &= made;
   }
@@ -934,9 +938,17 @@ static bool emit_parts(llvm::Module &M, const string &path, const vector<llvm::D
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     ok &= WIFEXITED(status) && !WEXITSTATUS(status);
   }
-  if (ok) {
+  bool joined = false;
+  if (static const bool linker = getenv("CWK_JOIN"); ok && !linker) {
+    vector<string> data;
+    string made;
+    for (size_t k = 4; k < command.size(); ++k) data.push_back(read_file(command[k]));
+    joined = joining::objects(data, made) && write_file(path, made.data(), made.size());
+    if (!joined && g.verbose) fprintf(stderr, "cwk: the linker joins the parts: %s\n", path.c_str());
+  }
+  if (ok && !joined) {
     vector<char *> args;
-    for (auto &a : join) args.push_back(a.data());
+    for (auto &a : command) args.push_back(a.data());
     args.push_back(nullptr);
     pid_t child = fork();
     if (!child) execvp(args[0], args.data()), _exit(127);
@@ -944,7 +956,7 @@ static bool emit_parts(llvm::Module &M, const string &path, const vector<llvm::D
     while (child > 0 && waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     ok = child > 0 && WIFEXITED(status) && !WEXITSTATUS(status);
   }
-  for (size_t k = 4; k < join.size(); ++k) unlink(join[k].c_str());
+  for (size_t k = 4; k < command.size(); ++k) unlink(command[k].c_str());
   return ok;
 }
 
@@ -1139,6 +1151,7 @@ static bool compile(const vector<unsigned> &todo) {
   // page tables happens in parallel too.
   vector<pid_t> workers;
   // The first files are the largest, which end last. They do not wait for the large pages.
+  const bool queue = todo.size() > 4; // a few that start again do not wait for all others
   const unsigned ahead = todo.size() > g.jobs && !g.collapsed ? std::min(g.jobs / 4, 8u) : 0;
   for (unsigned w = 0; w < std::min<size_t>(g.jobs, todo.size()) + ahead; ++w) {
     if (w == ahead && todo.size() > g.jobs) collapse_memory();
@@ -1147,10 +1160,10 @@ static bool compile(const vector<unsigned> &todo) {
       if (g.shared->background) setpriority(PRIO_PROCESS, 0, 10);
       for (bool more = true;; more = w >= ahead) {
         if (!more) _exit(0);
-        while (sem_wait(&g.shared->slots)) {}
+        while (queue && sem_wait(&g.shared->slots)) {}
         unsigned k = g.shared->cancel ? todo.size() : g.shared->next[g.layer].fetch_add(1);
         if (k < todo.size() && one(todo[k], w)) return true;
-        sem_post(&g.shared->slots);
+        if (queue) sem_post(&g.shared->slots);
         if (k >= todo.size()) _exit(0);
       }
     }
@@ -1750,6 +1763,8 @@ static void loaded() {
   auto again = [&](vector<string> items, bool popular) {
     drop_layers(i);
     if (!items.empty()) g.groups.insert(g.groups.begin(), {items, popular});
+    if (g.layers[i - 1].compiling) // the files do not wait for another attempt
+      for (auto &group : g.groups) group.popular = false;
   };
   if (c != 'R') {
     int bad = -1;
@@ -1758,6 +1773,18 @@ static void loaded() {
     if (l.bodies) { // a body has an error: the files that need it report it
       g.store_bodies = false;
       again({}, false);
+      return load_next();
+    }
+    if (bad >= 0 && bad < int(items.size()) && g.moved_up.count(items[bad])) {
+      // It did compile after the headers that now come later.
+      if (g.verbose) fprintf(stderr, "cwk: the headers stay in their order, for %s\n", items[bad].c_str());
+      g.keep_order = true, g.moved_up.clear();
+      again({}, false);
+      Paths have;
+      for (auto &layer : g.layers) have.insert(layer.items.begin(), layer.items.end());
+      g.groups = std::exchange(g.in_order, {});
+      for (auto &group : g.groups) std::erase_if(group.items, [&](auto &item) { return have.count(item) || g.dropped.count(item); });
+      std::erase_if(g.groups, [](auto &group) { return group.items.empty(); });
       return load_next();
     }
     if (bad >= 0 && bad < int(items.size())) {
@@ -1818,11 +1845,12 @@ static void replace_layers(const Paths &changed) {
   while (from < g.layers.size() && !hit(g.layers[from])) ++from;
   if (from == g.layers.size()) return;
   Paths affected = leading_to(changed);
-  vector<decltype(g.groups)::value_type> groups;
+  vector<decltype(g.groups)::value_type> groups, in_order;
   vector<string> late;
   bool late_popular = false;
   for (size_t i = from; i < g.layers.size(); ++i) {
     if (g.layers[i].bodies) continue;
+    in_order.push_back({g.layers[i].items, g.layers[i].popular});
     vector<string> keep;
     for (auto &item : g.layers[i].items) {
       bool bad = affected.count(g.item_path[item]);
@@ -1832,27 +1860,50 @@ static void replace_layers(const Paths &changed) {
     if (!keep.empty()) groups.push_back({keep, g.layers[i].popular});
   }
   drop_layers(from);
+  ++g.generation;
+  in_order.insert(in_order.end(), g.groups.begin(), g.groups.end());
+  g.moved_up.clear();
+  if (g.keep_order) return void(g.groups = in_order);
+  for (auto &group : groups) g.moved_up.insert(group.items.begin(), group.items.end());
+  g.in_order = in_order;
   g.groups.insert(g.groups.begin(), groups.begin(), groups.end());
   if (!late.empty()) {
     // After the popular ones, if a popular one is among them.
     auto at = late_popular ? std::find_if(g.groups.begin(), g.groups.end(), [](auto &x) { return !x.popular; }) : g.groups.end();
     g.groups.insert(at, {late, late_popular});
   }
-  ++g.generation;
 }
 
-// What a file includes outside of any #if, as #include arguments, in order.
-static vector<string> includes_of(const string &path) {
+static string macro_of(llvm::StringRef s) { return s.ltrim(" \t!(").take_while([](char c) { return llvm::isAlnum(c) || c == '_'; }).str(); }
+// The X of #ifndef X and of #if !defined(X), without the #.
+static string missing_macro(llvm::StringRef l) {
+  if (l.consume_front("ifndef")) return macro_of(l);
+  size_t at = l.find("defined");
+  return l.starts_with("if") && at != llvm::StringRef::npos && l.take_front(at).contains('!') ? macro_of(l.drop_front(at + 7)) : "";
+}
+
+// What a file includes outside of any #if but an include guard, as #include arguments, in order.
+static vector<string> includes_of(const string &path, bool *redefines = nullptr) {
   vector<string> all;
   string dir = path.substr(0, path.rfind('/') + 1), text = read_file(path);
   int depth = 0;
+  string guard;
+  bool conditions = false, defines = false;
   for (llvm::StringRef rest = text, l; !rest.empty();) {
     std::tie(l, rest) = rest.split('\n');
     l = l.ltrim();
     if (!l.consume_front("#")) continue;
     l = l.ltrim();
-    if (l.starts_with("if")) ++depth;
-    else if (l.starts_with("endif")) --depth;
+    if (l.starts_with("if")) {
+      if (!depth++ && !std::exchange(conditions, true)) guard = missing_macro(l);
+      continue;
+    }
+    if (l.starts_with("endif")) depth = std::max(0, depth - 1);
+    const bool define = l.starts_with("define");
+    if (!guard.empty() && define && macro_of(l.drop_front(6)) == guard) --depth;
+    guard.clear();
+    defines |= define;
+    if (redefines && defines && l.starts_with("include")) *redefines = true;
     if (depth || !l.consume_front("include")) continue;
     l = l.ltrim();
     if (l.empty() || (l[0] != '<' && l[0] != '"')) continue;
@@ -1873,9 +1924,17 @@ static vector<string> includes_of(const string &path) {
   return all;
 }
 
+static vector<string> include_dirs() {
+  vector<string> dirs;
+  for (size_t i = 0; i < g.flags.size(); ++i)
+    for (llvm::StringRef option : {"-I", "-iquote", "-isystem"})
+      if (llvm::StringRef f = g.flags[i]; f.consume_front(option)) dirs.push_back(f.empty() && i + 1 < g.flags.size() ? g.flags[i + 1] : f.str());
+  return dirs;
+}
+
 // Puts headers in the order that lets the most work start early, and says after how much of all their text each one
 // comes. A file can start when what it includes is there. The size of a header stands for the time that it takes.
-static vector<std::pair<string, double>> order_headers(const std::set<string> &headers, const vector<vector<string>> &files) {
+static vector<std::pair<string, double>> order_headers(const std::set<string> &headers, const vector<vector<string>> &files, const vector<Paths> &bare) {
   struct Header {
     double size = 0;
     vector<int> all; // what it includes, directly or not, itself among them
@@ -1883,10 +1942,7 @@ static vector<std::pair<string, double>> order_headers(const std::set<string> &h
   };
   vector<Header> known;
   std::unordered_map<string, int> ids;
-  vector<string> dirs;
-  for (size_t i = 0; i < g.flags.size(); ++i)
-    for (llvm::StringRef option : {"-I", "-iquote", "-isystem"})
-      if (llvm::StringRef f = g.flags[i]; f.consume_front(option)) dirs.push_back(f.empty() && i + 1 < g.flags.size() ? g.flags[i + 1] : f.str());
+  const vector<string> dirs = include_dirs();
   auto look = [&](auto &self, const string &item) -> int { // a number for the header, or -1
     string name = item.substr(1, item.size() - 2), path = name[0] == '/' ? name : "";
     for (size_t i = 0; path.empty() && i < dirs.size(); ++i)
@@ -1922,6 +1978,13 @@ static vector<std::pair<string, double>> order_headers(const std::set<string> &h
     n.work = 5000 + std::max<int64_t>(0, stamp(g.files[f].path).size);
     left.push_back(n);
   }
+  // A file cannot use a shared header that has already read one without a guard for it.
+  for (size_t f = 0; f < files.size(); ++f)
+    for (auto &path : bare[f])
+      if (auto it = ids.find(path); it != ids.end())
+        for (auto &n : left)
+          for (auto &[item, id] : n.items)
+            if (id >= 0 && std::count(known[id].all.begin(), known[id].all.end(), it->second)) g.files[f].avoid.insert(item);
   vector<Need> needs = left;
   vector<string> brought(known.size()); // by which shared header
   vector<std::pair<string, double>> order;
@@ -1953,14 +2016,80 @@ static vector<std::pair<string, double>> order_headers(const std::set<string> &h
   return order;
 }
 
+// Whether a file can include this header again after the shared headers have read it: it has a guard, or only directives.
+static bool guarded(const string &path) {
+  string text = read_file(path), macro;
+  bool comment = false, directive = false, only_directives = true, first = true;
+  for (llvm::StringRef rest = text, l; !rest.empty();) {
+    std::tie(l, rest) = rest.split('\n');
+    l = l.trim();
+    if (std::exchange(directive, directive && l.ends_with("\\"))) continue; // goes on with the directive above
+    if (comment) {
+      size_t end = l.find("*/");
+      if (end == llvm::StringRef::npos) continue;
+      comment = false, l = l.drop_front(end + 2).ltrim();
+    }
+    while (l.starts_with("/*") && !comment) {
+      size_t end = l.find("*/", 2);
+      comment = end == llvm::StringRef::npos;
+      l = comment ? "" : l.drop_front(end + 2).ltrim();
+    }
+    if (l.empty() || l.starts_with("//")) continue;
+    if (!l.starts_with("#")) {
+      only_directives = false;
+      continue;
+    }
+    directive = l.ends_with("\\");
+    l = l.drop_front().ltrim();
+    if (l.starts_with("pragma") && l.drop_front(6).trim().starts_with("once")) return true;
+    if (l.starts_with("pragma") || l.starts_with("include")) continue;
+    if (!macro.empty() && l.consume_front("define") && macro_of(l) == macro) {
+      l = l.ltrim().drop_front(macro.size()).ltrim();
+      if (first || l.empty() || l.starts_with("/")) return true; // a value would be a default for an option
+    }
+    if (!macro.empty()) first = false;
+    macro = missing_macro(l);
+    if (macro.empty()) first = false;
+  }
+  return only_directives;
+}
+
+// What a file includes. A header of the project without a guard stands for what it includes itself.
+static vector<string> shareable_includes(const string &path, const vector<string> &dirs, std::unordered_map<string, vector<string>> &open, Paths &bare, int depth = 0) {
+  vector<string> all;
+  for (auto &item : includes_of(path)) {
+    string name = item.substr(1, item.size() - 2), found = name[0] == '/' ? name : "";
+    for (size_t i = 0; found.empty() && i < dirs.size(); ++i)
+      if (string p = dirs[i] + "/" + name; !access(p.c_str(), R_OK)) found = p;
+    if (found.empty() || depth > 8) { all.push_back(item); continue; }
+    auto it = open.find(found);
+    if (it == open.end()) {
+      open[found] = {item};
+      if (!guarded(found)) {
+        auto inner = shareable_includes(found, dirs, open, bare, depth + 1);
+        open[found] = inner;
+      }
+      it = open.find(found);
+    }
+    bool itself = it->second.size() == 1 && it->second[0].substr(1) == item.substr(1);
+    if (itself || (it->second.size() == 1 && guarded(found))) all.push_back(item); // perhaps by another name
+    else all.insert(all.end(), it->second.begin(), it->second.end()), bare.insert(found);
+  }
+  return all;
+}
+
 // Chooses the shared headers: what the files include outside of any #if, the most used ones first.
 static void choose_headers() {
   std::unordered_map<string, int> at;
   vector<std::pair<string, int>> items; // in the order in which they first appear, as one may need what comes before it
   vector<vector<string>> includes;
+  const vector<string> dirs = include_dirs();
+  std::unordered_map<string, vector<string>> open;
+  vector<Paths> bare;
   for (auto &f : g.files) {
-    f.items.clear(), f.waits.clear();
-    includes.push_back(includes_of(f.path));
+    f.items.clear(), f.waits.clear(), f.redefines = false;
+    includes_of(f.path, &f.redefines);
+    includes.push_back(shareable_includes(f.path, dirs, open, bare.emplace_back()));
     for (auto &item : includes.back()) {
       if (!f.items.insert(item).second) continue;
       auto [i, first] = at.try_emplace(item, items.size());
@@ -1983,7 +2112,7 @@ static void choose_headers() {
   if (!library.empty()) g.groups.push_back({library, true});
   vector<string> group;
   int step = 1;
-  for (auto &[item, part] : order_headers(project, includes)) {
+  for (auto &[item, part] : order_headers(project, includes, bare)) {
     group.push_back(item);
     if (part * steps < step && part < 1) continue;
     step = int(part * steps) + 1;
@@ -2138,6 +2267,7 @@ static int layer_for(const File &f) {
 // are there. Returns the files by the layer they started from, and leaves the others in `rest`.
 static std::map<int, vector<unsigned>> compile_while_loading(vector<unsigned> &rest) {
   std::map<int, vector<unsigned>> started;
+  const double began = now();
   int current = -1;
   // The thread that loads headers is what everything waits for, so it should not share its core.
   // With optimisation most of the time goes into what follows the headers, so in a full build a file does not wait for the
@@ -2166,17 +2296,35 @@ static std::map<int, vector<unsigned>> compile_while_loading(vector<unsigned> &r
       for (auto &group : g.groups)
         if (group.popular && !last) coming.insert(group.items.begin(), group.items.end());
       std::map<int, vector<unsigned>> work;
-      vector<unsigned> later;
+      vector<unsigned> later, tail; // the tail starts here if the next headers come too late for it
+      // The largest files decide when the build ends, so they start first in any case.
+      int64_t large = INT64_MAX;
+      if (early && !last && rest.size() > g.jobs) {
+        vector<int64_t> weights;
+        for (unsigned i : rest) weights.push_back(weight(i));
+        std::nth_element(weights.begin(), weights.begin() + g.jobs / 2, weights.end(), std::greater<>());
+        large = weights[g.jobs / 2];
+      }
       for (unsigned i : rest) {
         const File &f = g.files[file_of(i)];
         auto comes = [&](auto &x) { return coming.count(x); };
         bool fits = f.avoid.empty() && unsigned(std::count_if(f.items.begin(), f.items.end(), comes) + std::count_if(f.waits.begin(), f.waits.end(), comes)) <= may_miss;
         int l = last ? layer_for(f) : fits ? layer : -1;
+        if (last && started.count(l) && f.avoid.empty()) l = layer;
+        if (l < 0 && early && !started.count(layer_for(f))) {
+          l = layer_for(f); // another layer changes nothing for a file that avoids this one
+          if (l == layer && weight(i) < large) { tail.push_back(i); continue; }
+        }
         (l < 0 || started.count(l) ? later : work[l]).push_back(i);
       }
       unsigned spare = 0;
       for (auto &w : work) divide(w.second, spare);
+      if (!tail.empty()) divide(tail, spare), work[layer].insert(work[layer].end(), tail.begin(), tail.end());
+      // These may have to start again without the shared headers, and that shows soon.
+      if (early)
+        for (auto &w : work) std::stable_partition(w.second.begin(), w.second.end(), [](unsigned i) { return i < g.files.size() && g.files[i].redefines; });
       rest = later;
+      if (g.verbose) fprintf(stderr, "cwk: %.3f s: layer %d%s, %zu groups of files, %zu files wait\n", now() - began, layer, last ? ", the last" : "", work.size(), rest.size());
       start_compiling({work.begin(), work.end()}, false);
       started.insert(work.begin(), work.end());
     }
@@ -2184,27 +2332,37 @@ static std::map<int, vector<unsigned>> compile_while_loading(vector<unsigned> &r
     loaded();
   }
   if (started.empty()) return started;
-  const int top = started.rbegin()->first;
-  for (auto &w : started)
-    if (w.first != top) finish_compiling(w.first);
-  // A file that cannot use the shared headers of the last layer starts again at once, not after all others.
+  // A file that cannot use its shared headers starts again as soon as a layer with fewer of them is free.
   std::map<int, vector<unsigned>> again;
-  std::set<unsigned> seen;
-  for (auto &files = started[top]; g.layers[top].compiling && !answers(top, 5);)
-    for (size_t k = files.size(); k-- > 0;) {
-      unsigned i = files[k];
-      if (i >= g.files.size() || g.shared->state[i] != Unsafe || !seen.insert(i).second) continue;
-      File &f = g.files[i];
-      f.avoid.insert(g.layers[top].items.begin(), g.layers[top].items.end());
-      int l = layer_for(f);
-      if (l == top || g.layers[l].compiling) continue;
-      if (g.verbose) fprintf(stderr, "cwk: again at once, with fewer shared headers: %s\n", f.path.c_str());
-      files.erase(files.begin() + k);
-      again[l].push_back(i);
-      start_compiling({{l, {i}}}, false);
+  for (int busy = 0; busy >= 0;) {
+    busy = -1;
+    for (int l = 0; l < int(g.layers.size()); ++l) {
+      if (g.layers[l].compiling && answers(l, 0)) finish_compiling(l);
+      if (g.layers[l].compiling) busy = l;
     }
-  finish_compiling(top);
-  for (auto &[l, files] : again) finish_compiling(l), started[l].insert(started[l].end(), files.begin(), files.end());
+    std::map<int, vector<unsigned>> work;
+    std::erase_if(rest, [&](unsigned i) {
+      int l = i < g.files.size() ? layer_for(g.files[i]) : -1;
+      if (l < 0 || g.layers[l].compiling) return false;
+      return work[l].push_back(i), true;
+    });
+    for (auto &[layer, files] : started)
+      for (size_t k = layer ? files.size() : 0; k-- > 0;) {
+        unsigned i = files[k];
+        if (i >= g.files.size() || g.shared->state[i] != Unsafe) continue;
+        File &f = g.files[i];
+        f.avoid.insert(g.layers[layer].items.begin(), g.layers[layer].items.end());
+        int l = layer_for(f);
+        if (l >= layer || g.layers[l].compiling) continue;
+        if (g.verbose) fprintf(stderr, "cwk: again at once, with fewer shared headers: %s\n", f.path.c_str());
+        files.erase(files.begin() + k);
+        work[l].push_back(i);
+      }
+    for (auto &[l, files] : work) again[l].insert(again[l].end(), files.begin(), files.end()), busy = l;
+    if (!work.empty()) start_compiling({work.begin(), work.end()}, false);
+    if (busy >= 0) answers(busy, 5);
+  }
+  for (auto &[l, files] : again) started[l].insert(started[l].end(), files.begin(), files.end());
   return started;
 }
 
@@ -2280,7 +2438,8 @@ static string state_file() { return g.objdir + "/state"; }
 static void save_state() {
   std::unordered_map<string, unsigned> ids;
   string paths, files;
-  for (auto &f : g.files) {
+  for (unsigned i = 0; i < g.files.size(); ++i) {
+    File &f = g.files[i];
     files += "F " + std::to_string(f.built == Yes);
     for (auto &p : f.deps) {
       auto [it, fresh] = ids.try_emplace(p, ids.size());
@@ -2292,8 +2451,10 @@ static void save_state() {
     }
     files += "\n";
     for (auto &item : f.avoid) files += "A " + item + "\n"; // belongs to the file above
+    if (auto k = g.kept.find(i); k != g.kept.end())
+      for (auto &path : k->second) files += "K " + path + "\n";
   }
-  string text = std::to_string(g.key) + "\n" + std::to_string(g.linked && !any_part() && g.kept.empty()) + " " + std::to_string(g.program.time) + " " +
+  string text = std::to_string(g.key) + "\n" + std::to_string(g.linked && !any_part()) + " " + std::to_string(g.program.time) + " " +
                 std::to_string(g.program.size) + "\n" + paths + files;
   string temporary = state_file() + ".new";
   if (write_file(temporary, text.data(), text.size())) rename(temporary.c_str(), state_file().c_str());
@@ -2367,6 +2528,7 @@ static void load_state() {
   std::getline(in, line);
   vector<string> paths;
   size_t next = 0;
+  bool lost = false;
   while (std::getline(in, line)) {
     std::istringstream l(line.substr(2));
     if (line[0] == 'P') {
@@ -2379,6 +2541,8 @@ static void load_state() {
       paths.push_back(path);
     } else if (line[0] == 'A') {
       if (next) g.files[next - 1].avoid.insert(line.substr(2));
+    } else if (line[0] == 'K') {
+      if (next) g.kept[next - 1].push_back(line.substr(2)), lost |= access(line.c_str() + 2, R_OK) != 0;
     } else if (next < g.files.size()) {
       File &f = g.files[next];
       bool built;
@@ -2390,6 +2554,10 @@ static void load_state() {
       ++next;
     }
   }
+  if (!lost) return;
+  // Nobody knows which functions are missing now.
+  g.kept.clear(), g.learn.clear(), g.linked = false;
+  for (auto &f : g.files) f.built = No;
 }
 
 // Reads which functions and variables an object defines and uses, and brings the claims in line with it.
@@ -2499,7 +2667,8 @@ static void keep_lost() {
   g.lost.clear();
   static unsigned made = 0;
   for (auto &[i, names] : all) {
-    string out, path = object(i, (".keep" + std::to_string(made) + ".o").c_str());
+    string out, path;
+    while (path.empty() || !access(path.c_str(), F_OK)) path = object(i, (".keep" + std::to_string(made++) + ".o").c_str());
     auto elsewhere = [](llvm::StringRef name) {
       auto it = g.symbols.find(name);
       return it != g.symbols.end() && !it->second.files.empty();
@@ -2507,7 +2676,7 @@ static void keep_lost() {
     bool ok = keep::extract(read_file(object(i, ".was.o")), names, elsewhere, out) && write_file(path, out.data(), out.size());
     if (g.verbose) fprintf(stderr, "cwk: %zu functions %s from the last object: %s\n", names.size(), ok ? "stay" : "cannot stay", g.files[i].path.c_str());
     if (!ok) continue;
-    ++made, g.linked = false;
+    g.linked = false;
     g.kept[i].push_back(path);
     read_symbols(i);
   }
@@ -2633,7 +2802,10 @@ static vector<unsigned> find_changes() {
   if (!any_unconfirmed()) g.reach = {};
   NameIndex::Reach reach;
   for (auto &c : changed)
-    if (g.exact || !g.names_of.change(c, read_file(c), reach)) blunt.insert(c);
+    if (g.exact || !g.names_of.change(c, read_file(c), reach)) {
+      blunt.insert(c);
+      if (g.verbose) fprintf(stderr, "cwk: everyone: %s: %s\n", c.c_str(), g.names_of.why.c_str());
+    }
   // A header that some file uses without any of the changed ones does not depend on them.
   vector<const File *> without;
   for (auto &f : g.files)
@@ -2712,7 +2884,8 @@ static void learn_names() {
       bool library = llvm::StringRef(p).starts_with("/usr/") || p.find("/lib/clang/") != string::npos;
       if (library && g.library.insert(p).second && other_library(p)) g.names_of.add_library(read_file(p));
       if (library) continue;
-      if ((ext == "h" || ext == "hh" || ext == "hpp" || ext == "hxx") && current(p, text)) g.names_of.set_header(p, text);
+      static const std::set<llvm::StringRef> kinds = {"h", "hh", "hpp", "hxx", "inl", "ipp", "tpp", "tcc", "txx"};
+      if (kinds.count(ext) && current(p, text)) g.names_of.set_header(p, text);
     }
   }
 }
@@ -2808,6 +2981,10 @@ static void show_times(vector<unsigned> done, double since) {
   }
 }
 
+// With few files for each thread, the largest file decides when the build ends.
+constexpr unsigned largest_part = 15000;
+static unsigned part_size(size_t files) { return std::clamp<size_t>(files * largest_part / (g.jobs * 8), 4000, largest_part); }
+
 static int build() {
   g.idle = false;
   double t = now();
@@ -2826,6 +3003,14 @@ static int build() {
   // Largest files first, so that no long one starts at the end.
   std::stable_sort(todo.begin(), todo.end(),
                    [](unsigned a, unsigned b) { return g.stamps[g.files[a].path].size > g.stamps[g.files[b].path].size; });
+  const bool first_build = !g.symbols_known;
+  if (g.optimised && !g.windows && first_build && !todo.empty() && todo.size() < g.files.size()) {
+    // The first build of this process. The files that stay may need functions that the others no longer have afterwards.
+    for (unsigned i = 0; i < g.files.size(); ++i) read_symbols(i);
+    g.symbols_known = g.stale_claims = true;
+    note("read the objects", t);
+  }
+  if (first_build && !todo.empty()) drop_kept(); // it is not known whether the functions in them are still right
   drop_stale_claims();
   vector<unsigned> rest = todo, unread = todo;
   if (g.symbols_known) // a background compiler that was stopped may have left some out
@@ -2847,7 +3032,7 @@ static int build() {
   last_objects.save(rest);
   std::map<int, vector<unsigned>> first; // files that are compiled already, by layer
   if (todo.size() > g.jobs) {
-    g.shared->few = false;
+    g.shared->part_size = part_size(rest.size());
     first = compile_while_loading(rest);
     note("headers and files", t);
   }
@@ -2873,7 +3058,7 @@ static int build() {
       double r = by_layer.empty() ? now() : t;
       if (by_layer.empty()) {
         last_objects.save(rest);
-        g.shared->few = rest.size() * 4 <= g.jobs;
+        g.shared->part_size = part_size(rest.size());
         for (unsigned i : rest) by_layer[layer_for(g.files[file_of(i)])].push_back(i);
         unsigned spare = g.jobs - std::min<size_t>(g.jobs, rest.size());
         rest.clear();
@@ -2915,7 +3100,11 @@ static int build() {
             int back = f.proven == g.generation && f.proven_layer < layer ? f.proven_layer + 1 : round ? 1 : layer;
             for (int l = back; l <= layer; ++l) f.avoid.insert(g.layers[l].items.begin(), g.layers[l].items.end());
             again.push_back(i);
-            if (g.verbose) fprintf(stderr, "cwk: again, with fewer shared headers: %s\n", f.path.c_str());
+            if (g.verbose) {
+              string why = s == Unsafe ? "it defines a macro that they use" : messages(i, shared.count(i));
+              if (size_t e = why.find("error: "); e != string::npos) why = why.substr(why.rfind('\n', e) + 1);
+              fprintf(stderr, "cwk: again, with fewer shared headers: %s: %s\n", f.path.c_str(), why.substr(0, why.find('\n')).c_str());
+            }
             continue;
           } else {
             ok = false;
@@ -2990,7 +3179,7 @@ static void start_confirming() {
   g.confirming.assign(by_layer.begin(), by_layer.end());
   for (auto &w : by_layer) g.confirming_layers.insert(w.first);
   g.began = clock_ns(), g.backed_up = false;
-  g.shared->few = false;
+  g.shared->part_size = largest_part;
   start_compiling(g.confirming, true);
 }
 

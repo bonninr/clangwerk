@@ -100,10 +100,12 @@ public:
   // Takes the new text of a header. Returns false for "everyone".
   bool change(const std::string &path, const std::string &text, Reach &r) {
     auto it = headers.find(path);
+    why = "its names are not known";
     if (it == headers.end()) return false;
     Header now = parse(text);
     Header &old = it->second;
     bool clear = now.conditions == old.conditions;
+    why = clear ? "" : "its conditions";
     vector<const Declaration *> gone, fresh;
     compare(old.declarations, now.declarations, gone, fresh);
     // A function of which only the body changed
@@ -115,7 +117,7 @@ public:
         }
     for (auto *list : {&gone, &fresh})
       for (auto *d : *list)
-        if (d) clear &= !d->check && !d->everyone && mark(*d, false, r.dirty, nullptr);
+        if (d && (d->check || d->everyone || !mark(*d, false, r.dirty, nullptr))) clear = false, why = show(*d);
     replaced.push_back(std::move(old));
     old = std::move(now);
     return clear;

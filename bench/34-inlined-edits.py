@@ -1,5 +1,5 @@
 # Edits that have to reach callers which have the edited function inside their own code
-# Usage: 34-inlined-edits.py CWK. Tests -O0 and -O3, with a server and with -once. LEVELS=-O0 does some of it, DIR is the work folder.
+# Usage: 34-inlined-edits.py CWK. Tests -O0 and -O3, with a server and with -once. LEVELS=-O0 and MODES=-once do some of it, DIR is the work folder.
 import os, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 os.environ['CWK_CACHE'] = ''
@@ -59,7 +59,7 @@ def case(level, mode, pause, part): # `part`: from how many instructions a file 
 with ThreadPoolExecutor(16) as pool:
     plain = reference({}); want = dict(zip((e[0] for e in EDITS), pool.map(lambda e: reference(changed(e)), EDITS)))
     for name in want: assert (want[name] != plain) == (name != 'a comment'), name
-    cases = [(level, mode, pause, part) for level, part in (('-O0', ''), ('-O3', ''), ('-O3', '40')) for mode, pause in (('-v', 0), ('-v', 1.2), ('-once', 0)) if level in os.environ.get('LEVELS', '-O0 -O3').split()]
+    cases = [(level, mode, pause, part) for level, part in (('-O0', ''), ('-O3', ''), ('-O3', '40')) for mode, pause in (('-v', 0), ('-v', 1.2), ('-once', 0)) if level in os.environ.get('LEVELS', '-O0 -O3').split() and mode in os.environ.get('MODES', '-v -once').split()]
     wrong = [w for some in pool.map(lambda c: case(*c), cases) for w in some]
 print('\n'.join(wrong + [f'{len(wrong)} wrong of {len(cases) * len(EDITS) * 2}']))
 sys.exit(bool(wrong))
