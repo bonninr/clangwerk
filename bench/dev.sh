@@ -1,6 +1,5 @@
-# Builds the cwk in /root/cw/src with cwk itself, unoptimised, to /root/bin/cwk-dev. TOOL is the cwk that does the work.
-# Its server stays, so that the next call only compiles what changed.
-# SRC, OUT, DIR (work directory), LB (build of Clang), TB (build of TPDE), LLVM and TPDE (sources) can be other places.
+# Development build of cwk with cwk
+# Environment: TOOL, SRC, OUT, DIR, LB, TB, LLVM, TPDE
 export PATH=/root/bin:$PATH; TOOL=${TOOL:-cwk-tool}; S=${DIR:-/root/w/dev} OUT=${OUT:-/root/bin/cwk-dev} SRC=${SRC:-/root/cw/src}; mkdir -p $S; cd $S
 for f in $SRC/*.cpp $SRC/*.h; do cmp -s $f ${f##*/} || cp $f .; done
 lb=${LB:-/root/src/lb} tpde=${TPDE:-/root/src/tpde} llvm=${LLVM:-/root/src/llvm}; mapfile -t libs < <(find ${TB:-$tpde/bs} -name '*.a')

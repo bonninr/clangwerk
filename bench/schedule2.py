@@ -1,5 +1,5 @@
-# Simulates online policies for a cold build: which file to start, on which layer, while headers still load.
-# Counts that two threads share a core. Usage: schedule2.py DIR
+# Simulation of online scheduling policies
+# Usage: schedule2.py DIR
 import sys, itertools
 from collections import defaultdict
 D = sys.argv[1]; CORES, THREADS, GAIN = 16, 32, 1.28 # a full core does 1.28 times the work of one thread

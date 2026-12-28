@@ -1,6 +1,5 @@
-# Function-level edits of a file with everything that ties functions of a file together: static functions and variables,
-# unnamed namespaces, static variables in functions, lambdas, exceptions, virtual functions, constructors, threads.
-# After each edit the program must print the same as one that is compiled whole. Usage: 26-part-cases.py CWK
+# Function edits with difficult C++ features
+# Usage: 26-part-cases.py CWK
 import os, shutil, subprocess, sys, time
 os.environ['CWK_CACHE'] = '' # builds from nothing are from nothing
 cwk = sys.argv[1]; D = '/root/w/cases'; subprocess.run([cwk, '-stop', '-objdir', D + '/o'], capture_output=True); shutil.rmtree(D, ignore_errors=True); os.makedirs(D); os.chdir(D)

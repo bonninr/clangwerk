@@ -1,5 +1,5 @@
-# Simulates cold builds from the costs that 19-costs.sh measured. Usage: schedule.py DIR [CORES] [SPEED]
-# A layer is a process that has read some headers. A file starts from any layer and reads the rest itself.
+# First-build simulation from the costs of 19-costs.sh
+# Usage: schedule.py DIR [CORES] [SPEED]
 import heapq, sys
 from collections import defaultdict
 D = sys.argv[1]; P = int(sys.argv[2]) if len(sys.argv) > 2 else 32; SPEED = float(sys.argv[3]) if len(sys.argv) > 3 else 1

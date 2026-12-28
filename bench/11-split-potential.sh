@@ -1,4 +1,4 @@
-# How much of a large file could be split between processes: time without function bodies, with them, and with code.
+# Cost of function bodies and code generation in large files
 cd /root/w; F="$(cat fl.txt)"; R=/root/src/rocksdb; C=/root/src/lo/bin/clang++; mkdir -p sp
 until ! pgrep -f 'cw/src/build.sh|10-ftlc|[f]tlc --cache|[c]wk -v' >/dev/null && [ "$(ps -eo stat | grep -c '^R')" -lt 4 ]; do sleep 1; done
 P="-Xclang -fno-pch-timestamp"; $C $F -O0 -w $P -fpch-instantiate-templates -x c++-header pch5.h -o sp/p.pch || exit 1

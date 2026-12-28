@@ -1,7 +1,6 @@
 # Building Clangwerk
 
-`cwk` needs x86-64 Linux. It uses `fork()`, ELF files and Linux memory calls.
-Windows and macOS run it inside a Linux system.
+`cwk` runs on x86-64 Linux. Windows and macOS need a Linux environment.
 
 | System | Method | State |
 |---|---|---|
@@ -23,21 +22,20 @@ Windows and macOS run it inside a Linux system.
 | Disk | 5 GB, 12 GB with `--pgo` |
 | Compiler | GCC 13 or newer |
 | Tools | CMake 3.20, Ninja, Git, Python 3, mold |
-| Kernel | Linux 5.4; from 6.1 on `cwk` restores large pages |
+| Kernel | Linux 5.4, or 6.1 for best speed |
 
 ## Build script
 
-`build.sh` downloads LLVM 23.1.8 and TPDE at fixed versions, applies `patches/`,
-builds `cwk` and compiles a test program with it.
+`build.sh` downloads LLVM 23.1.8 and TPDE, applies the patches, builds `cwk` and tests it.
 
 | Option | Effect |
 |---|---|
-| `--prefix DIR` | Install folder, `~/.local` by default; receives `bin/cwk` and `lib/cwk` |
-| `--pgo` | Builds Clang three times, the last time with a profile and ThinLTO; `cwk` then takes 3.3 s where it took 4.7 s |
-| `--work DIR` | Folder for sources and builds, `work` by default |
-| `-j N` | Number of threads |
+| `--prefix DIR` | Install folder, default `~/.local` |
+| `--pgo` | Three Clang builds for a profile-guided `cwk`, about 1.4 times faster |
+| `--work DIR` | Build folder, default `work` |
+| `-j N` | Threads |
 
-`CC` and `CXX` choose the compiler. The system Clang stays unchanged.
+`CC` and `CXX` select the compiler. The system Clang stays unchanged.
 
 ## Ubuntu and Debian
 
@@ -73,26 +71,24 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 
 ## Older distributions
 
-A container brings a newer GCC. The `cwk` server lives as long as the container.
+A container provides a newer GCC. The `cwk` server runs as long as the container.
 
 ```sh
 docker run -it --name cwk -v "$PWD":/src -w /src ubuntu:24.04
 apt update && apt install -y git cmake ninja-build mold python3 g++
 ```
 
-The Ubuntu steps follow inside the container.
+Continue with the Ubuntu steps inside the container.
 
 ## Windows
 
-WSL2 runs Ubuntu inside Windows. In PowerShell:
+Install Ubuntu from PowerShell.
 
 ```powershell
 wsl --install -d Ubuntu-24.04
 ```
 
-The Ubuntu steps follow in the new window. Projects belong in the Linux file
-system (`~/project`), because access to `/mnt/c` is slow. The programs run on
-Linux.
+Continue with the Ubuntu steps in the new window. Keep projects in the Linux file system, since access to `/mnt/c` is slow. The output is a Linux program.
 
 ## macOS on Intel
 
@@ -102,12 +98,12 @@ limactl start --name=cwk --cpus=8 --memory=16 template://ubuntu-24.04
 limactl shell cwk
 ```
 
-The Ubuntu steps follow inside the virtual machine.
+Continue with the Ubuntu steps inside the virtual machine.
 
 ## Messages
 
 | Message | Remedy |
 |---|---|
-| `has no <format>` | Install GCC 13 or newer and set `CC=gcc-14 CXX=g++-14` |
-| `missing: mold` | Install mold, or a release from https://github.com/rui314/mold/releases |
-| `Killed` during the build | Lower the number of threads, for example `-j 4` |
+| `has no <format>` | Install GCC 13 or newer, then set `CC` and `CXX` |
+| `missing: mold` | Install a [mold release](https://github.com/rui314/mold/releases) |
+| `Killed` | Use fewer threads, such as `-j 4` |

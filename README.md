@@ -13,33 +13,27 @@
 
 ---
 
-Clangwerk is a debug-build compiler for C++. It keeps Clang in memory between
-builds, generates each function once per program, and after an edit compiles
-the functions that changed. In RocksDB, 351 files, an edited function runs
-**0.14 s** after the call.
+Clangwerk is a C++ compiler for fast debug builds. It keeps Clang in memory, generates each function once per program and recompiles only what changes. In RocksDB, a project of 351 files, a function edit reaches the linked program in **0.14 to 0.34 s**.
 
-- **Language:** Clang 23's own parser, checks and messages
-- **Standard library:** system libstdc++, unchanged
-- **Changes to Clang:** four patches, 254 added lines
-- **System:** x86-64 Linux; Windows through WSL2
+- **Front end:** Clang 23.1.8 with four small patches
+- **Standard library:** system libstdc++
+- **Platform:** x86-64 Linux
 
 ## Performance
 
-RocksDB 10.10.1, debug build, from the call to the linked program.
-Ryzen 9 5950X, 32 threads.
+RocksDB 10.10.1, debug build, Ryzen 9 5950X with 32 threads. Times run from the call to the linked program.
 
 | | Clang 23 | FTLC 0.4.28 | Clangwerk |
 |---|---:|---:|---:|
-| Edit in a function body | TODO | 2.09 s | **0.14 to 0.34 s** |
-| Other edits of a large source file | TODO | 2.09 s | **0.39 to 0.58 s** |
-| New function in a header with 218 users | TODO | 2.09 s | **0.03 s** |
-| Build after `make clean` | TODO | 2.05 s | **0.24 s** |
-| Build from nothing | TODO | 2.05 s | 3.0 s |
+| Function edit | TODO | 2.09 s | **0.14 to 0.34 s** |
+| Other edit, large source file | TODO | 2.09 s | **0.39 to 0.58 s** |
+| New function in a header, 218 dependent files | TODO | 2.09 s | **0.03 s** |
+| Rebuild after `make clean` | TODO | 2.05 s | **0.24 s** |
+| First build | TODO | 2.05 s | 3.0 s |
 
 TODO other projects
 
-[RESULTS.md](RESULTS.md) has the method, the CPU times and the steps in
-between. `bench/28-projects.py` repeats the comparison.
+Method and further figures are in [RESULTS.md](RESULTS.md).
 
 ## Quick start
 
@@ -49,75 +43,73 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 ./build.sh --pgo --prefix ~/.local
 ```
 
-`build.sh` downloads the upstream sources of LLVM and TPDE, applies the
-patches and installs `cwk`. [docs/platforms.md](docs/platforms.md) covers other
-distributions, Windows and macOS.
+The script builds from upstream LLVM and TPDE sources. Other systems are in [docs/platforms.md](docs/platforms.md).
 
 ```sh
 cwk -o app -- -std=c++20 -Iinclude src/*.cpp -lpthread && ./app
 ```
 
-The same command after each edit builds the changes.
+Run the same command after each edit.
 
 | Option | Effect |
 |---|---|
-| `-o FILE` | Name of the program |
-| `-objdir DIR` | Folder for objects, `cwk.o` by default |
-| `-j N` | Number of threads, all by default |
-| `-exact` | Compiles every dependent file before the answer |
-| `-fresh` | Ignores earlier builds |
-| `-once` | One build, then the server ends |
-| `-v` | Times and files of each step |
-| `-stop` | Ends the server |
+| `-o FILE` | Program name |
+| `-objdir DIR` | Object folder, default `cwk.o` |
+| `-j N` | Threads, default all |
+| `-exact` | Full recompile of dependent files before linking |
+| `-fresh` | No reuse of earlier builds |
+| `-once` | Single build without a resident server |
+| `-v` | Timing of each step |
+| `-stop` | Server shutdown |
 
 ## Compatibility
 
-- **C++ support:** Clang 23.1.8, C++98 to C++26
-- **Standard library:** system libstdc++
+Clangwerk uses the Clang front end and the system standard library.
 
 ## Techniques
 
-**Explored by FTLC, also in Clangwerk**
-- **Whole program:** one server knows all files, their headers and their functions
-- **Headers:** one reading per header for all files
-- **Library functions:** compilation on first use
-- **Threads inside a file:** several compilers for the functions of one large file
-- **Memory:** own allocator on 2 MB pages
-- **Object code:** direct output, no assembler
+**Explored by FTLC**
+- **Whole program:** one server for all files
+- **Headers:** one parse per program
+- **Library functions:** compiled on first use
+- **Large files:** split across idle threads
+- **Memory:** custom allocator on 2 MB pages
+- **Object code:** written directly, no assembler
 
 **Components**
-- **[Clang](https://github.com/llvm/llvm-project):** reads C++
-- **[TPDE](https://github.com/tpde2/tpde):** writes machine code in a single pass
-- **[mold](https://github.com/rui314/mold):** links the program
+- **[Clang](https://github.com/llvm/llvm-project):** C++ front end
+- **[TPDE](https://github.com/tpde2/tpde):** single-pass code generator
+- **[mold](https://github.com/rui314/mold):** linker
 
-**Added after profiling Clang**
-- **Forked compilers:** each file starts from a copy-on-write copy of a Clang that has the shared headers in memory
-- **Function ownership:** a table in shared memory names one file per function; the RocksDB files ask for 218,913 inline and template functions, 66,025 of them different
-- **Function bodies on demand:** Clang stores header functions as tokens and parses the ones that a file emits
-- **Function-level edits:** new code for the changed functions, and a jump from the old code to the new
-- **Background confirmation:** a whole compile after the answer, so that the objects equal those of a build from nothing
-- **Change tracking by name:** a header edit compiles the files that mention what changed
+**Added after profiling**
+- **Forked compilers:** copy-on-write Clang processes with the headers already parsed
+- **Function ownership:** one file generates each shared function, 66,025 in RocksDB from 218,913 requests
+- **Lazy bodies:** header functions stay unparsed until a file needs them
+- **Function patching:** the old code jumps to the new code
+- **Background check:** a full recompile follows each quick result
+- **Name tracking:** files that mention a header change compile first, the rest in the background
 - **Fork-aware allocator:** a third fewer page faults
-- **Content check:** a changed time stamp with the same content causes no work
+- **Content hashes:** a new time stamp alone triggers no work
 
-[docs/how-it-works.md](docs/how-it-works.md) describes each one.
+[docs/how-it-works.md](docs/how-it-works.md) explains each technique.
 
 ## Tests
 
-- **Same code:** 76,313 shared and 14,505 local functions and variables of RocksDB, equal to those of a build with one copy per file
-- **Function edits:** random edits in all source files, and 55 edits of a file with static variables, lambdas, exceptions, threads and virtual functions
-- **Header edits:** random edits, also while the files of the last edit still compile
-- **Self-build:** `cwk` compiles its own source; the resulting `cwk` builds RocksDB
+- **First build:** 90,818 functions and variables of RocksDB match a build without sharing
+- **Edits:** random function and header changes, also during background work
+- **C++ cases:** 55 edits with static variables, lambdas, exceptions, threads and virtual functions
+- **Self-build:** a Clangwerk compiled by Clangwerk builds RocksDB
 
 ## Limits
 
-- **Optimisation:** `-O0` only; use Clang for release builds
-- **Flags:** one set for all files of a call
-- **Sources:** C++ files; C files go in as objects or libraries
-- **CPU time, build from nothing:** TODO CPU-seconds for RocksDB, 4.0 with FTLC
-- **Targets:** x86-64 Linux; arm64 Linux and Windows are in development
-- **Unused header functions:** an error in one that no file calls goes to `layers.log`; the build continues
-- **Static variables in headers:** a file may initialise its own copy from a shared header that it does not include
+- **Optimisation:** `-O0` only
+- **Flags:** one set per program
+- **Sources:** C++ only
+- **CPU time, first build of RocksDB:** TODO s, FTLC 4.0 s
+- **Unused header functions:** errors appear in `layers.log` only
+- **Static variables in shared headers:** some files may initialise an extra copy
+
+arm64 Linux and Windows targets are in development.
 
 ## Licence
 

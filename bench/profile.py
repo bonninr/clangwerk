@@ -1,4 +1,5 @@
-# profile.py BINARY SAMPLES [SAMPLES_USER]: where the samples of CWK_PROFILE fall.
+# Report for CWK_PROFILE samples
+# Usage: profile.py BINARY SAMPLES [SAMPLES_USER]
 import bisect, collections, re, struct, subprocess, sys
 syms = []
 for l in subprocess.run(['nm', '-C', '--defined-only', sys.argv[1]], capture_output=True, text=True).stdout.splitlines():

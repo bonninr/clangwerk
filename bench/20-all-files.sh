@@ -1,4 +1,4 @@
-# Every file compiles from the last layer, with all shared headers, and the program must stay the same.
+# Compilation of every file from the last layer
 export CWK_CACHE= PATH=/root/bin:$PATH; cd /root/w; W=${W:-cwk}; O=oa; R=/root/src/rocksdb-all # its own sources
 rm -rf $R; cp -r /root/src/rocksdb $R; sed "s#/root/src/rocksdb\b#$R#g" src.txt > src.$O; F="$(sed "s#/root/src/rocksdb\b#$R#g" fl.txt)"
 B(){ rm -f app.$O.log; $W -v -objdir $O -o app.$O -- $F -O0 -w $(cat src.$O) > a.log 2>&1; echo "exit $?: $(grep -E 'files compiled|build  |round: 351' a.log | sed 's/cwk: *//' | tr '\n' ';' | cut -c1-200)"; grep -m3 -E 'error' a.log | cut -c1-200; }

@@ -1,4 +1,4 @@
-# Behaviour of the server on RocksDB: every kind of change, and the program output each time.
+# Server test on RocksDB
 export CWK_CACHE= PATH=/root/bin:$PATH; cd /root/w; F="$(cat fl.txt)"; R=/root/src/rocksdb; W=${W:-cwk}
 B(){ timeout 60 $W -v -objdir os -o app.s -- $F -O0 -w $(cat src.txt) > s.log 2>&1; c=$?; echo "[$1] exit $c: $(grep -E 'files compiled|not shared|again,|ended|build  ' s.log | sort | uniq -c | sort -rn | head -9 | tr '\n' ';')"; }
 want="found 39365 hash 22655efdb268e84b"; ok(){ [ "$(./app.s /tmp/db.s 100000 2>/dev/null)" = "$want" ] && echo "   output right" || echo "   OUTPUT WRONG"; }

@@ -1,4 +1,4 @@
-# Builds of something that was built before: after "make clean", on another branch and back, and with new time stamps only.
+# Rebuild after clean, branch change and new time stamps
 export PATH=/root/bin:$PATH CWK_CACHE=/root/w/cache27; W=${W:-cwk-pgo}; cd /root/w; F="$(cat fl.txt)"; R=/root/src/rocksdb; rm -rf o27 app.27 $CWK_CACHE
 B(){ local n=$1; shift; local t0=$(date +%s%N); $W -v "$@" -objdir o27 -o app.27 -- $F -O0 -w $(cat src.txt) > 27.log 2>&1; c=$?; echo "[$n] $((($(date +%s%N)-t0)/1000000)) ms, exit $c, $(grep -oE '[0-9]+ of [0-9]+ files compiled|starts from the last build' 27.log | tr '\n' ' ')"; ./app.27 /tmp/db.27 20000 | grep -q 'found 7808 hash c2350bed7d49ce83' || echo WRONG; }
 B "from nothing"; sleep 6; du -sh --apparent-size $CWK_CACHE o27 | tr '\n' ' '; du -shc $CWK_CACHE o27 | tail -1

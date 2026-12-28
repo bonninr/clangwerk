@@ -1,10 +1,8 @@
-# Times of Clang, FTLC and cwk for whole projects: from nothing, and from an edit to the linked program.
+# Build and edit times for whole projects, Clang, FTLC and cwk
 # Usage: 28-projects.py OUT.json PROJECT_DIR...
-#
-# A project directory has flags.txt, files.txt, libs.txt and test.sh (which runs the program it is given and prints the
-# same each time). Clang gets what a good build system does for it: all threads, only the files that depend on the
-# change, and mold as the linker. Every program is tested. Edits are the same for all compilers and are undone after.
-# CLANG, FTLC and CWK say where the compilers are, RUNS how often to measure (3), ONLY which of them to use.
+# Project files: flags.txt, files.txt, libs.txt, test.sh
+# Clang setup: all threads, dependency tracking, mold
+# Environment: CLANG, FTLC, CWK, RUNS, ONLY
 import concurrent.futures, json, os, re, shutil, statistics, subprocess, sys, time
 
 out_file, dirs = sys.argv[1], [os.path.abspath(d) for d in sys.argv[2:]]

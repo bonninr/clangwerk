@@ -1,5 +1,4 @@
-# Where a build spends its time: busy threads over time, memory, page faults, and the hottest functions.
-# One clean build for each measurement, so that they do not disturb each other.
+# Build profile: threads, memory, page faults, hot functions
 export PATH=/root/bin:$PATH; cd /root/w; F="$(cat fl.txt)"; W=${W:-cwk}; mkdir -p pr
 idle(){ until ! pgrep -f 'cw/src/build.sh|[f]tlc --cache|[c]wk -v' >/dev/null && [ "$(ps -eo stat | grep -c '^R')" -lt 4 ]; do sleep 1; done; }
 cat > pr/watch.py <<'P'

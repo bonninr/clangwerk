@@ -1,4 +1,4 @@
-# Edits to headers on an idle box: each header twice in a row, since the second edit finds it in the last layer.
+# Header edit times
 export CWK_CACHE= PATH=/root/bin:$PATH; cd /root/w; F="$(cat fl.txt)"; R=/root/src/rocksdb; W=${W:-cwk-pgo}
 until ! pgrep -f 'cw/src/build.sh|07-server' >/dev/null && [ "$(ps -eo stat | grep -c '^R')" -lt 4 ]; do sleep 1; done
 ms(){ echo $(( ($(date +%s%N) - $1) / 1000000 )); }

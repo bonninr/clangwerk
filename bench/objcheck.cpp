@@ -1,6 +1,5 @@
-// objcheck A B N [FRONT]: do the objects A/0.o ... A/(N-1).o make the same program as those in B?
-// Compares, for each function or variable, the copy that the linker keeps: the first one. References count by
-// the name of their target, or by its text for a string, since numbering and order may differ.
+// Function-by-function comparison of two builds
+// Usage: objcheck A B N [FRONT]
 #include <elf.h>
 #include <cstdio>
 #include <cstdlib>

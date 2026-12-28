@@ -1,5 +1,5 @@
-# Takes the functions that objcheck reports as different, and compares their instructions with stack slots, strings and
-# direct or indirect addresses named the same way on both sides. Usage: OBJCHECK_ALL=1 objcheck A B N | objsame.py A B N
+# Second comparison for the differences that objcheck reports
+# Usage: OBJCHECK_ALL=1 objcheck A B N | objsame.py A B N
 import re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict

@@ -1,6 +1,6 @@
 #!/bin/bash
-# train.sh CLANG++ PROFDATA DIR JOBS: records what a Clang does while it compiles files of other projects.
-# None of them is a project that the measurements use.
+# PGO training on projects outside the benchmark
+# Usage: train.sh CLANG++ PROFDATA DIR JOBS
 set -euo pipefail
 cxx=$1 profdata=$2 dir=$3 jobs=$4; mkdir -p "$dir/raw"; cd "$dir"
 get() { [ -d "$2/.git" ] || { git init -q "$2"; git -C "$2" fetch -q --depth 1 "https://github.com/$1" "$3"; git -C "$2" checkout -q FETCH_HEAD; }; }

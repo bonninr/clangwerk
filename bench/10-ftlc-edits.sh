@@ -1,4 +1,4 @@
-# FTLC with its cache on, for the same edits as 08 and 09. Each file is edited three times.
+# FTLC times for the edits of 08 and 09
 export PATH=/root/bin:$PATH FTLC_CACHE_DIR=/root/w/fc; cd /root/w; F="$(cat fl.txt)"; R=/root/src/rocksdb
 until ! pgrep -f 'cw/src/build.sh|[c]wk -v|[c]wk-pgo -v' >/dev/null && [ "$(ps -eo stat | grep -c '^R')" -lt 4 ]; do sleep 1; done
 b(){ local t=$(date +%s%N); ftlc --cache -O0 -w $F $(cat src.ftlc) -o app.fe > fe.log 2>&1; c=$?; echo -n "$(( ($(date +%s%N) - t) / 1000000 )) ms (exit $c)  "; }

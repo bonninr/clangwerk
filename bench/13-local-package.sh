@@ -1,4 +1,4 @@
-# On the build box: a cwk for any x86-64 processor, packed with the headers and sources it needs, to run perf elsewhere.
+# Portable cwk package for perf on another machine
 set -e; D=/srv/organs/clangwerk; B=/root/llvm-rel/bin; S=/root/src; L=/root/llvm-rel; P=/root/pack; rm -rf $P; mkdir -p $P/root/usr/lib $P/llvm/lib/clang /root/bb
 echo "library objects: $($B/llvm-ar p $L/lib/libLLVMSupport.a FoldingSet.cpp.o | head -c 4 | od -An -tx1)"   # 7f 45 4c 46 is ELF, 42 43 c0 de is bitcode
 cmake -S $S/tpde -B $S/tpde/bb -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=$B/clang -DCMAKE_CXX_COMPILER=$B/clang++ -DLLVM_DIR=$L/lib/cmake/llvm -DTPDE_LINK_LLVM_STATIC=ON -DTPDE_ENABLE_LLVM_PLUGIN=OFF -DTPDE_TARGETS=x86_64 -DTPDE_INCLUDE_TESTS=OFF -DTPDE_CLANG=$B/clang -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_AR=$B/llvm-ar -DCMAKE_RANLIB=$B/llvm-ranlib > /root/log/bb.cfg 2>&1

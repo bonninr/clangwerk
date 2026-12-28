@@ -1,5 +1,5 @@
-# Random edits to random headers. After each one: is the program that cwk links at once the same as the one after it has
-# compiled every file that depends on the header? Usage: 17-random-edits.py CWK SEED COUNT [SECONDS]
+# Random header edits, quick result against full recompile
+# Usage: 17-random-edits.py CWK SEED COUNT [SECONDS]
 import os, random, re, shutil, subprocess, sys, time
 os.environ['CWK_CACHE'] = '' # builds from nothing are from nothing
 cwk, seed, count = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); limit = time.time() + float(sys.argv[4]) if len(sys.argv) > 4 else 1e18

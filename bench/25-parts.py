@@ -1,5 +1,5 @@
-# Edits of function bodies in source files. cwk compiles only those functions at first (src/part.h). Is the program right
-# at once, and the same as a build from nothing after the confirmation? Usage: 25-parts.py CWK SEED COUNT [FILE...]
+# Random function edits, quick result against first build
+# Usage: 25-parts.py CWK SEED COUNT [FILE...]
 import os, random, re, shutil, subprocess, sys, time
 os.environ['CWK_CACHE'] = '' # builds from nothing are from nothing
 cwk, seed, count, only = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4:]

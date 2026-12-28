@@ -1,12 +1,11 @@
 #!/bin/bash
-# Builds cwk from the upstream sources of LLVM and TPDE, with patches/ applied.
+# Builds cwk from upstream LLVM and TPDE sources
 #
-#   ./build.sh [--pgo] [--prefix DIR] [--work DIR] [-j N]
+# Usage: ./build.sh [--pgo] [--prefix DIR] [--work DIR] [-j N]
 #
-# --pgo     builds Clang three times: once to build with, once to record a profile, once with that profile and ThinLTO.
-#           cwk is about 1.4 times faster for it.
-# --prefix  gets bin/cwk, and lib/cwk with the Clang that belongs to it. Default: ~/.local
-# --work    sources and builds, 5 GB (with --pgo 12 GB). Default: ./work
+# --pgo     Profile-guided build, about 1.4 times faster
+# --prefix  Install folder, default ~/.local
+# --work    Build folder, 5 GB or 12 GB with --pgo, default ./work
 set -euo pipefail
 llvm_tag=llvmorg-23.1.8
 tpde_rev=0f48fc63dad71364ad91c10c6de69cd56e7fc6da
@@ -17,7 +16,7 @@ while [ $# -gt 0 ]; do
     --prefix) prefix=$2; shift 2 ;;
     --work) work=$2; shift 2 ;;
     -j) jobs=$2; shift 2 ;;
-    *) sed -n 2,12p "$0"; exit 2 ;;
+    *) sed -n 2,8p "$0"; exit 2 ;;
   esac
 done
 say() { printf '\n== %s\n' "$*"; }

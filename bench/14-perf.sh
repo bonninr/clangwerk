@@ -1,4 +1,4 @@
-# On a machine that allows perf: counters, kernel functions and cache misses of a clean build of a third of RocksDB.
+# Hardware counters, kernel functions and cache misses
 cd /srv/organs/clangwerk; F="$(cat fl.txt) --sysroot=$PWD/root"; cwk="./cwk -v -once -objdir op -o app -- $F -O0 -w $(cat src.txt)"; run="runuser -u $(id -un) -- $cwk"
 sed -i '/^\/root\//d' src.txt; cwk="$(echo "$cwk" | sed 's# /root/[^ ]*##g')"; run="runuser -u $(id -un) -- $cwk"
 rm -rf op; $cwk > first.log 2>&1; grep -E 'round|cwk: (shared|compile|build)|error' first.log | head -12

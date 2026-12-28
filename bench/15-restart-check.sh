@@ -1,4 +1,4 @@
-# The saved state: a new server compiles only what changed since the last one. Also a file that does not fit the last layer.
+# Server restart test
 export CWK_CACHE= PATH=/root/bin:$PATH; cd /root/w; F="$(cat fl.txt)"; R=/root/src/rocksdb; W=${W:-cwk}; D=$PWD/or
 B(){ local t=$(date +%s%N); timeout 60 $W -v -objdir or -o app.r -- ${X:-} $F -O0 -w $(cat src.txt) > r.log 2>&1; c=$?; echo "[$1] $(( ($(date +%s%N) - t) / 1000000 )) ms, exit $c: $(grep -oE '[0-9]+ of 351 files compiled|again,.*|cwk: round.*layers.*' r.log | sed "s#$R/##; s/ in all processes.*layers/, layers/" | tr '\n' ';')"; }
 want="found 39365 hash 22655efdb268e84b"; ok(){ [ "$(./app.r /tmp/db.r 100000 2>/dev/null | grep hash)" = "$want" ] && echo "   output right" || echo "   OUTPUT WRONG"; }

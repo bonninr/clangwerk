@@ -1,5 +1,5 @@
-# Builds cwk with cwk, unoptimised, and then a program with the result. The time of each edit of cwk.cpp is the time
-# until the new cwk is linked. PROOF=1 also compares the objects of the program with those of the usual cwk.
+# Self-build test
+# PROOF=1 also compares the RocksDB objects
 export CWK_CACHE= PATH=/root/bin:$PATH; W=${W:-cwk-pgo}; S=/root/w/self; rm -rf $S; mkdir -p $S; cp /root/cw/src/*.cpp /root/cw/src/*.h $S; cd $S
 lb=/root/src/lb tpde=/root/src/tpde; mapfile -t libs < <(find $tpde/${TB:-bs} -name '*.a')
 FL=($($lb/bin/llvm-config --cxxflags) -std=c++20 -O0 -march=x86-64-v3 -fno-rtti -w -DSPDLOG_COMPILED_LIB -DSPDLOG_NO_EXCEPTIONS -DSPDLOG_USE_STD_FORMAT "-DCWK_CLANG=\"$lb/bin/clang++\""

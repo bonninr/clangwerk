@@ -1,4 +1,4 @@
-# Two builds of cwk, or one with two settings, in turns on an idle box. A and B are commands, such as "env X=1 cwk".
+# Alternating comparison of two cwk commands, A and B
 export CWK_CACHE= PATH=/root/bin:$PATH; cd /root/w; F="$(cat fl.txt)"; R=/root/src/rocksdb
 run(){ rm -rf oc app.c; $1 -v -once -objdir oc -o app.c -- $F -O0 -w $(cat src.txt) > c.log 2>&1 || { echo "$2: BUILD FAILED"; grep -m3 error c.log | cut -c1-200; }; python3 - "$2" <<'P'
 import re, sys

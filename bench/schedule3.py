@@ -1,5 +1,5 @@
-# Like schedule2.py, but the policy only knows what the server knows on a first build: the headers each file includes
-# directly, how many files use each, and file sizes. Usage: schedule3.py COSTS SOURCES
+# Simulation with the knowledge of a first build only
+# Usage: schedule3.py COSTS SOURCES
 import os, re, sys, itertools; sys.dont_write_bytecode = True
 from collections import defaultdict
 sys.argv, SRC = sys.argv[:2], sys.argv[2]

@@ -1,4 +1,4 @@
-# Which class templates the files instantiate, each for itself, and what it costs all together.
+# Repeated class template instantiations and their cost
 export PATH=/root/bin:$PATH; cd /root/w; F="$(cat fl.txt)"; W=${W:-cwk}; rm -rf ot
 CWK_TEMPLATE_TIMES=1 $W -v -once -objdir ot -o app.t -- $F -O0 -w $(cat src.txt) 2>&1 | grep -E 'round: 3|build  ' | cut -c1-140
 python3 - <<'P'

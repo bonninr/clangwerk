@@ -1,5 +1,5 @@
-# Edits headers while the files of the edit before still compile in the background. In the end everything is as it was,
-# so the objects must be, too. Usage: 21-fast-edits.py CWK SEED COUNT
+# Header edits during background work
+# Usage: 21-fast-edits.py CWK SEED COUNT
 import os, random, re, shutil, subprocess, sys, time
 os.environ['CWK_CACHE'] = '' # builds from nothing are from nothing
 cwk, seed, count = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); os.chdir('/root/w')

@@ -1,5 +1,4 @@
-# Edits to headers: how many files compile before the answer, and whether the ones after it prove the choice right.
-# No edit moves a line, so an object that changes after the answer means that a name rule missed something.
+# Name tracking test for header edits
 export CWK_CACHE= PATH=/root/bin:$PATH; cd /root/w; F="$(cat fl.txt)"; R=/root/src/rocksdb; W=${W:-cwk}; O=${O:-on}
 B(){ local t=$(date +%s%N); timeout 60 $W -v -objdir $O -o app.$O -- $F -O0 -w $(cat src.txt) > $O.log 2>&1; c=$?
   echo "[$1] $(( ($(date +%s%N) - t) / 1000000 )) ms, exit $c: $(grep -oE '[0-9]+ of 351 files compiled|[0-9]+ files wait|(look for changes|shared headers|compile|link) +[0-9.]+ s$|again,.*' $O.log | sed "s#$R/##; s/  */ /g" | tr '\n' ';')"; }
