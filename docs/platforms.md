@@ -117,6 +117,8 @@ cwk -o app.exe -- --target=x86_64-w64-mingw32 -static -std=c++20 src/*.cpp && ./
 
 Programs that use `std::async` or `std::call_once` also need `-femulated-tls`, since the MinGW libraries store thread-local variables the way GCC does.
 
+Use `-static` with C++20 or older. In C++23, the headers and the static library of MinGW GCC 13 both define a function of `std::type_info`, and the linker reports a duplicate symbol.
+
 ## arm64 Linux
 
 The processor needs Armv8.1, which a Raspberry Pi 5 has and a Raspberry Pi 4 does not. On a machine with enough memory, install the packages of its distribution and run `./build.sh`.
