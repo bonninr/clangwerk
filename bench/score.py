@@ -1,7 +1,8 @@
 # One table for each version: what is right, how fast it is, and how far each time is from the goal
 # On the test machine: score.py run CWK NAME [checks|edits|builds ...]    all three by default, results in /root/w/scores/NAME.tsv
+#                      FTLC=/root/bin/ftlc FTLC_NAME=FTLC-0.5.0 score.py run CWK NAME turns      all three compilers in turns, results in turns-NAME.tsv
 #                      score.py table LEDGER NAME FTLC CLANG          the same for the README, in Markdown
-#                      score.py run ftlc 'FTLC 0.4.28' edits builds      the same with FTLC, or with clang 'Clang 23.1.8'
+#                      score.py run ftlc 'FTLC 0.5.0' edits builds       the same with FTLC, or with clang 'Clang 23.1.8'
 # Anywhere:            score.py show LEDGER NAME [OLD]                    NAME next to OLD and FTLC, the largest gap first
 # The ledger has a line for each measurement: version, kind (check or time), name, value, all values.
 import collections, os, re, shutil, statistics, subprocess, sys, time
@@ -28,29 +29,35 @@ def run(cwk, name, parts):
             for what, p in started:
                 text = p.communicate()[0]; open(f'{W}/{what.replace(" ", "-")}.log', 'w').write(text); note('check', what, wrong(text, p.returncode), text.strip().splitlines()[-1][:80] if text.strip() else '')
     def times(prefix, text):
-        for m in re.finditer(r'^(.+?) +(?:(Clangwerk|FTLC) +)?median +([\d.]+) s .*?\(([\d. ]+)\)', text, re.M):
+        for m in re.finditer(r'^(.+?) +(?:(Clangwerk|FTLC|Clang) +)?median +([\d.]+) s .*?\(([\d. ]+)\)', text, re.M):
             if m[2] in (None, who): note('time', f'{prefix}{m[1].strip()}', m[3], m[4])
         for l in re.findall(r'^.*(?:fails|WRONG).*$', text, re.M): note('check', f'{prefix}{l[:60]}', 1)
     def timed(script, *args, **env):
         p = start(script, *args, J='42', **env)
-        try: text = p.communicate(timeout=300 if script[:2] in ('35', '40') else 120)[0] # an edit that hangs is an error, not a slow row
+        try: text = p.communicate(timeout=300 if script[:2] in ('35', '40') or 'turns' in parts else 120)[0] # an edit that hangs is an error, not a slow row
         except subprocess.TimeoutExpired: p.kill(); subprocess.run(['pkill', '-KILL', '-x', os.path.basename(cwk)[:15]]); text = f'WRONG: {script} {" ".join(args)} hangs'
         open(f'{W}/{script[:2]}{"".join(args).replace("/", "_")}-{len(lines)}.log', 'w').write(text); return text
     def rocksdb(level): # full builds from nothing
         flags, files = (open(f'/root/cmp/rocksdb/{f}.txt').read().split() for f in ('flags', 'files')); all = []
         for turn in range(3):
             if not other: subprocess.run([cwk, '-stop', '-objdir', 'or'], cwd=W, capture_output=True); shutil.rmtree(f'{W}/or', ignore_errors=True)
-            t = time.time(); r = subprocess.run(['/root/bin/ftlc', *flags, level, '-w', *(f for f in files if 'backup_engine.cc' not in f), '-o', 'appr'] if other else [cwk, '-j', '42', '-objdir', 'or', '-o', 'appr', '--', *flags, level, '-w', *files], cwd=W, capture_output=True)
+            t = time.time(); r = subprocess.run(['/root/bin/ftlc', *flags, level, '-w', *files, '-o', 'appr'] if other else [cwk, '-j', '42', '-objdir', 'or', '-o', 'appr', '--', *flags, level, '-w', *files], cwd=W, capture_output=True)
             all.append(time.time() - t); time.sleep(.5)
             if r.returncode: note('check', f'rocksdb {level} does not build', 1, (r.stderr or b'').decode(errors='replace')[-200:].replace('\n', ' '))
         if not other: subprocess.run([cwk, '-stop', '-objdir', 'or'], cwd=W, capture_output=True); shutil.rmtree(f'{W}/or', ignore_errors=True)
         return f'{statistics.median(all):.2f}', ' '.join(f'{t:.2f}' for t in all)
+    if 'turns' in parts: # all three compilers in one run, as the speed of a rented machine changes. FTLC and FTLC_NAME: its program and its name in the ledger
+        names = {'Clangwerk': name, 'FTLC': os.environ['FTLC_NAME'], 'Clang': 'Clang-23.1.8'}
+        for project, level in ('jolt', '-O3'), ('bullet', '-O3'), ('jolt', '-O0'), ('bullet', '-O0'):
+            for m in re.finditer(r'^(.+?) +(Clangwerk|FTLC|Clang) +median +([\d.]+) s .*?\(([\d. ]+)\)', timed('38-same-files.py', project, '3', level, EDITORS='Clang Clangwerk FTLC'), re.M):
+                what = f'{project} {level} ' + ('' if m[1].startswith('full') else 'edit, ') + m[1].strip()
+                print(names[m[2]], what, m[3], m[4], flush=True); open(f'{OUT}/turns-{name}.tsv', 'a').write(f'{names[m[2]]}\ttime\t{what}\t{m[3]}\t{m[4]}\n')
     if 'edits' in parts:
         for project, level in ('jolt', '-O3'), ('bullet', '-O3'), ('jolt', '-O0'), ('bullet', '-O0'):
             times(f'{project} {level} edit, ', timed('38-same-files.py', project, '3', level, SKIP='full', EDITORS=who))
         if not other: times('rocksdb -O3 edit, ', timed('35-optimized-edits.py', cwk, '3', '-O3'))
         elif who == 'Clang': times('rocksdb -O3 edit, ', timed('40-clang-edits.py', '-O3', '3'))
-        else: # it compiles everything again after each edit, and one of the 351 files does not compile
+        else: # it compiles everything again after each edit
             t = rocksdb('-O3')
             for what in re.findall(r"^ \('([^']+)', '", open(f'{B}/35-optimized-edits.py').read(), re.M): note('time', f'rocksdb -O3 edit, {what}', *t)
     if 'builds' in parts:

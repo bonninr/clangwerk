@@ -26,7 +26,9 @@ C_FILES = []
 BUILD = {'Clang': clang_build,
  'FTLC': lambda out: subprocess.run([ftlc, *flags, *files, '-o', out], capture_output=True, text=True),
  'Clangwerk': lambda out: subprocess.run([cwk, '-v', '-j', J, '-objdir', 'ow', '-o', out, '--', *flags, *files, '-lpthread'], capture_output=True, text=True)}
-def clean(): subprocess.run([cwk, '-stop', '-objdir', 'ow'], capture_output=True); shutil.rmtree('ow', ignore_errors=True); shutil.rmtree('oc', ignore_errors=True)
+def clean():
+    if os.path.exists(cwk): subprocess.run([cwk, '-stop', '-objdir', 'ow'], capture_output=True)
+    shutil.rmtree('ow', ignore_errors=True); shutil.rmtree('oc', ignore_errors=True)
 def result(app):
     try: r = subprocess.run(['./' + app, *P['run']], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e: return repr(e)[:80]
@@ -40,7 +42,8 @@ for turn in range(0 if E('SKIP') == 'full' else rounds):
         if r.returncode: print(f'{name} fails: exit {r.returncode}, {(r.stderr + r.stdout)[-600:]}', flush=True)
         elif not turn: results[name] = result(out)
 for name, v in T.items(): print(f'full build   {name:10} median {statistics.median(v):6.2f} s  ({" ".join("%.2f" % x for x in v)})  {results.get(name)}', flush=True)
-clean(); EDITORS = E('EDITORS', 'Clangwerk FTLC').split(); BUILD['Clangwerk']('app-Clangwerk')
+clean(); EDITORS = E('EDITORS', 'Clangwerk FTLC').split()
+if 'Clangwerk' in EDITORS: BUILD['Clangwerk']('app-Clangwerk')
 if 'Clang' in EDITORS: clang_build('app-Clang')
 time.sleep(4); n = 0; U = {}; C = {}
 for turn in range(rounds):
