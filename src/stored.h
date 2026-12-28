@@ -55,6 +55,7 @@ struct Code {
     M = std::move(*got);
     return true;
   }
+  void drop() { M.reset(), context.reset(), data.clear(); } // in this order
   bool has(StringRef name) const {
     auto *G = M->getNamedValue(name);
     return G && !G->isDeclaration();
@@ -263,6 +264,7 @@ struct Merge {
   const StringMap<bool> &changed;  // the linker names of the changed functions
   const StringMap<string> &twins;  // functions that are the same as another one, which the old code may have
   const StringMap<bool> &needed;   // what only this file can define
+  const vector<string> &wanted;    // what it has to have for others
   const char *why = nullptr;       // it does not work
 
   Module *S = nullptr, *N = nullptr;
@@ -417,7 +419,7 @@ struct Merge {
     for (auto &c : changed) {
       auto *G = N->getNamedValue(c.first());
       if (!old.has(c.first())) { // it is new, or nobody used it so far
-        if (G && !G->isDeclaration() && G->hasExternalLinkage() && ++found && !place(G)) return false;
+        if (G && !G->isDeclaration() && (G->hasExternalLinkage() || is_contained(wanted, c.first())) && ++found && !place(G)) return false;
         continue;
       }
       if (isa<GlobalAlias>(S->getNamedValue(c.first()))) continue;
@@ -425,7 +427,7 @@ struct Merge {
       ++found;
       if (!place(G)) return false;
     }
-    if (!found) return fail("no function to replace");
+    if (!found && wanted.empty()) return fail("no function to replace");
     while (!todo.empty()) {
       GlobalValue *G = todo.back();
       todo.pop_back();

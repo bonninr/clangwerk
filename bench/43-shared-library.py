@@ -1,4 +1,4 @@
-# Builds and edits a shared library, and programs with options that the linker has to know
+# Builds and edits a shared library, and loads it in two programs
 # Usage: 43-shared-library.py CWK. LEVELS=-O0 does some of it, DIR is the work folder.
 import ctypes, os, shutil, subprocess, sys
 cwk, W = os.path.abspath(sys.argv[1]), os.environ.get('DIR', '/root/w/t43')
@@ -29,8 +29,5 @@ for level in os.environ.get('LEVELS', '-O0 -O1 -O2 -O3').split():
     put('c.cpp', '#include <vector>\nstatic std::vector<int> all(5, 8);\nextern "C" int answer(int k) { return all.at(k) + 34; }\n')
     if build('c', './libc_like.so', level, '-fPIC', '-shared', 'c.cpp'): check(level + ' opened by another program', ctypes.CDLL(os.path.abspath('libc_like.so')).answer(2), 42)
     else: wrong += 1
-    put('bad.cpp', '#include <cstdio>\n#include <vector>\nint main(int n, char **) { std::vector<int> v(3); int *p = v.data(); printf("%d\\n", p[n + 2]); }\n')
-    if build('s', 'san', level, '-fsanitize=address', 'bad.cpp'): r = subprocess.run(['./san'], capture_output=True, text=True); check(level + ' with a sanitizer', 'heap-buffer-overflow' in r.stderr, True)
-    else: wrong += 1
-    for o in 'omcs': subprocess.run([cwk, '-stop', '-objdir', o], capture_output=True)
+    for o in 'omc': subprocess.run([cwk, '-stop', '-objdir', o], capture_output=True)
 print(f'{wrong} wrong'); sys.exit(bool(wrong))

@@ -433,7 +433,7 @@ struct Plan {
   }
 
   // `edited` has the functions with new code.
-  bool run(const vector<string> &with_new_code) {
+  bool run(const vector<string> &with_new_code, const vector<string> &wanted = {}) {
     for (auto &A : M.getModuleInlineAsm()) // the old object has it, and it must not make anything that is only known there
       if (StringRef text = StringRef(A.Asm).trim(); !text.empty() && (!text.starts_with(".globl") || text.contains('\n') || text.contains(';'))) return fail("assembler code");
     if (!M.ifunc_empty()) return fail("an indirect function");
@@ -449,7 +449,11 @@ struct Plan {
     // What the last object has of the functions that every file can have, the rest of it still uses.
     for (auto &F : M)
       if (!F.isDeclaration() && F.hasLinkOnceLinkage() && old.find(F.getName())) F.setLinkage(F.hasLinkOnceODRLinkage() ? GlobalValue::WeakODRLinkage : GlobalValue::WeakAnyLinkage);
-    for (auto &name : with_new_code) edited.insert(name), reach(name, "the edit");
+    // The object has to have these from now on, as other files need them.
+    for (auto &name : wanted)
+      if (auto *F = M.getFunction(name); F && F->hasLinkOnceLinkage()) F->setLinkage(F->hasLinkOnceODRLinkage() ? GlobalValue::WeakODRLinkage : GlobalValue::WeakAnyLinkage);
+    for (auto *names : {&with_new_code, &wanted})
+      for (auto &name : *names) edited.insert(name), reach(name, "the edit");
     for (bool more = true; more;) {
       more = false;
       if (!spread() || !settle(more)) return false;
