@@ -10,6 +10,8 @@ def run(folder, name):
 for name in sorted(os.listdir(sys.argv[1])):
     folder = os.path.abspath(os.path.join(sys.argv[1], name)); programs = sorted(f for f in os.listdir(folder) if f.endswith('.exe') and f != 'ref.exe')
     want = run(folder, 'ref.exe') if os.path.exists(os.path.join(folder, 'ref.exe')) else (None, b'no ref.exe', b'')
+    if expected := os.path.exists(os.path.join(folder, 'expected')) and open(os.path.join(folder, 'expected'), 'rb').read():
+        print(f'{name}: the normal Clang is {"right" if want[1] == expected else "wrong"}'); want = (0, expected, b'')
     if want[0] is None or not want[1]: bad += 1; print(f'WRONG {name}: the program to compare with gives {want}'); continue
     if not programs: bad += 1; print(f'WRONG {name}: no program of cwk'); continue
     for p in programs:

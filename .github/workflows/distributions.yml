@@ -3,7 +3,7 @@ name: Distributions
 # Builds Clangwerk in a container of each distribution, with the packages that docs/platforms.md lists
 on:
   push:
-    branches: [ci]
+    branches: [main, ci]
     paths: [build.sh, 'patches/**', '.github/workflows/distributions.yml']
   schedule:
     - cron: '23 1 * * 0'

@@ -141,9 +141,23 @@ sed -i 's/^\(SQLITE_API const char \*sqlite3_libversion(void){\) return sqlite3_
 both sqlite-edited "$cc" $F sqlite3.c shell.c
 for d in sqlite sqlite-edited; do cp test.sql "$out/$d/input"; echo :memory: > "$out/$d/arguments"; done
 
+say "Limits of the MinGW libraries, only listed"
+printf '#include <functional>\n#include <future>\n#include <cstdio>\nint main() { std::function<int()> f = [] { return ASYNC; }; printf("%%d\\n", f()); }\n' > limit.cc
+limit() { # name, flags
+  local name=$1 log; shift
+  if log=$("$CWK" -once -objdir o-limit -o limit.exe -- $CWK_FLAGS "$@" limit.cc 2>&1); then echo "$name: links"; else echo "$name: does not link, $(grep -m1 -oE '(duplicate|undefined) symbol: .*' <<< "$log")"; fi; rm -rf o-limit
+}
+limit "C++20, static" -std=c++20 -DASYNC=4
+limit "C++23, static" -std=c++23 -DASYNC=4
+limit "std::async" -std=c++20 '-DASYNC=std::async([]{return(4);}).get()'
+limit "std::async with -femulated-tls" -std=c++20 -femulated-tls '-DASYNC=std::async([]{return(4);}).get()'
+
 say "Tests from bench/"
+CWK_FLAGS= CLANG=${CLANGXX:-clang++} bash "$bench/36-initialization-order.sh" | sed -n 's/^order right: //p' > order # what Linux prints
+[ -s order ] || failed "36-initialization-order.sh for Linux"
 export CWK_RUN="bash $here/record.sh"
 NAME=order CLANG=$cxx bash "$bench/36-initialization-order.sh" || failed "36-initialization-order.sh"
+mv order "$out/order-001/expected" # a normal Clang has the order wrong in programs for Windows, so its program is no reference
 NAME=bodies CLANG=$cxx bash "$bench/33-late-bodies.sh" || failed "33-late-bodies.sh"
 NAME=edit CWK_CASES=$dir/cases python3 "$bench/26-part-cases.py" "$CWK" || failed "26-part-cases.py"
 find "$out" -name '*.exe' | wc -l; du -sh "$out"

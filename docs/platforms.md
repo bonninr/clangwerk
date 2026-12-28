@@ -13,7 +13,8 @@ Clangwerk runs on Linux, and it can build programs for Windows. On Windows and m
 | Windows 10 | WSL2 | Tested |
 | Windows 11 | WSL2 | Untested |
 | macOS on Intel | Virtual machine | Untested |
-| arm64 Linux | Built on x86-64 Linux | Experimental |
+| Ubuntu 24.04 on arm64 | Native | Tested |
+| Other arm64 Linux | Built on x86-64 Linux | Experimental |
 | Programs for Windows | Built on Linux or WSL2 | Experimental |
 
 ## Requirements
@@ -116,14 +117,16 @@ cwk -o app.exe -- --target=x86_64-w64-mingw32 -static -std=c++20 src/*.cpp && ./
 
 ## arm64 Linux
 
-`cross.sh` builds an arm64 version on an x86-64 Linux machine, which is much faster than building on a small board. It uses the files of an earlier `build.sh` run without `--pgo`.
+The processor needs Armv8.1, which a Raspberry Pi 5 has and a Raspberry Pi 4 does not. On a machine with enough memory, install the packages of its distribution and run `./build.sh`.
+
+For a small board, `cross.sh` builds the arm64 version on an x86-64 Linux machine, which is much faster. It uses the files of an earlier `build.sh` run without `--pgo`.
 
 ```sh
 sudo apt install g++-14-aarch64-linux-gnu qemu-user-static
 ./build.sh && ./cross.sh
 ```
 
-Copy the content of `work-arm64/out` to `/usr/local` on the arm64 machine and install `mold` and `g++` there. The processor needs Armv8.1, which a Raspberry Pi 5 has and a Raspberry Pi 4 does not.
+Copy the content of `work-arm64/out` to `/usr/local` on the arm64 machine and install `mold` and `g++` there.
 
 ## macOS on Intel
 
