@@ -24,6 +24,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Support/Endian.h"
 
 namespace part {
 using std::string;
@@ -254,24 +255,35 @@ public:
     add(y, as, y.st_shndx == llvm::ELF::SHN_XINDEX ? section_of(i) : 0);
   }
 
-  // Has a function start with a jump to another one, which is in another object.
+  // Has a function start with a jump to another one, which is in another object. x86-64 and arm64.
   bool redirect(llvm::StringRef name, const string &to) {
     using namespace llvm::ELF;
     size_t i = defined.find(name)->second.index, section = section_of(i);
     auto y = *symbol(i);
     auto r = references.find(section);
-    if (y.getType() != STT_FUNC || y.st_size < 5 || section >= count || r == references.end()) return false;
+    if (y.getType() != STT_FUNC || section >= count || r == references.end()) return false;
     auto &s = sections()[section];
-    if (!(s.sh_flags & SHF_EXECINSTR) || y.st_value + 5 > s.sh_size) return false;
-    memcpy(data.data() + s.sh_offset + y.st_value, "\xe9\0\0\0\0", 5);
+    if (!(s.sh_flags & SHF_EXECINSTR) || y.st_value + y.st_size > s.sh_size) return false;
+    char *start = data.data() + s.sh_offset + y.st_value;
+    bool arm = reinterpret_cast<Elf64_Ehdr *>(data.data())->e_machine == EM_AARCH64;
+    // An arm64 function may start with a landing pad for indirect calls (bti c, paciasp, pacibsp), which stays. paciasp
+    // and pacibsp also sign the return address, which the new code does itself, so a plain "bti c" takes their place.
+    size_t pad = 0;
+    if (arm && y.st_size >= 4) {
+      uint32_t first = llvm::support::endian::read32le(start);
+      if (first == 0xd503245f || first == 0xd50324df || first == 0xd503233f || first == 0xd503237f) pad = 4;
+    }
+    size_t length = arm ? pad + 4 : 5;
+    if (y.st_size < length) return false;
+    memcpy(start, !arm ? "\xe9\0\0\0\0" : pad ? "\x5f\x24\x03\xd5\0\0\0\x14" : "\0\0\0\x14", length); // jmp, or b
     auto *all = reinterpret_cast<Elf64_Rela *>(data.data() + sections()[r->second].sh_offset);
     for (size_t k = 0; k < sections()[r->second].sh_size / sizeof *all; ++k)
-      if (all[k].r_offset >= y.st_value && all[k].r_offset < y.st_value + 5) all[k].r_info = 0, all[k].r_addend = 0;
+      if (all[k].r_offset >= y.st_value && all[k].r_offset < y.st_value + length) all[k].r_info = 0, all[k].r_addend = 0;
     Elf64_Sym target{};
     target.setBindingAndType(STB_GLOBAL, STT_NOTYPE);
     Elf64_Rela jump{};
-    jump.r_offset = y.st_value + 1, jump.r_addend = -4;
-    jump.setSymbolAndType(add(target, to, 0), R_X86_64_PLT32);
+    jump.r_offset = y.st_value + (arm ? pad : 1), jump.r_addend = arm ? 0 : -4;
+    jump.setSymbolAndType(add(target, to, 0), arm ? R_AARCH64_JUMP26 : R_X86_64_PLT32);
     more_references[r->second].append(reinterpret_cast<char *>(&jump), sizeof jump);
     return true;
   }
