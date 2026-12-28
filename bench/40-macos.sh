@@ -51,6 +51,16 @@ template <class T> class Row { T all[3] = {1, 2, 3}; public: Step<T> begin() { r
 inline int late(int n) { Row<int> r; return *r.begin() + n; }
 struct Logger { std::string name; Logger(std::string s) : name(std::move(s)) { events().push_back("begin " + name); } ~Logger(); };
 C
+cat > start.h <<'C'
+#pragma once
+#include "state.h"
+// Two of the files include this one, so there are two notes. The linker sees a file without it first.
+inline int seed() { return 30; }
+inline int seeded = seed() + 1;
+struct Kept { static inline std::vector<int> all{1, 2, 3}; };
+namespace notes { static Logger note("note " + std::to_string(seeded)); }
+C
+printf 'int alone() { return 0; }\n' > alone.cc
 cat > shape.h <<'C'
 #pragma once
 #include <memory>
@@ -112,6 +122,7 @@ cat > work.cc <<'C'
 #include <mutex>
 #include <numeric>
 #include <thread>
+#include "start.h"
 #include "state.h"
 static thread_local int mine = 1;
 int work() {
@@ -128,13 +139,16 @@ cat > text.cc <<'C'
 #include <regex>
 #include <sstream>
 #include <variant>
+#include "start.h"
 #include "state.h"
+static int from_start = seeded + Kept::all.back();
 std::string text() {
   std::ostringstream out; std::vector<std::string> v = {"pear", "fig", "apple"};
   std::sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.size() < b.size(); });
   for (auto &s : v) out << s << ",";
   std::variant<int, std::string> x = "v"; std::optional<double> y = 1.5; std::function<int(int)> f = [&](int n) { return n ? n + f(n - 1) : 0; };
   out << std::get<std::string>(x) << *y << f(10) << std::regex_replace(std::string("a-b-c"), std::regex("-"), "+");
+  out << " " << from_start << " " << seeded;
   return out.str();
 }
 C
@@ -161,6 +175,11 @@ edit 's/struct Named : virtual Shape \{ /struct Named : virtual Shape { long mor
 edit 's/virtual double area/virtual int sides() const { return 0; } virtual double area/' shape.h; same "a new virtual function"
 settle
 edit 's/std::to_string\(2\)/std::to_string(3)/' state.h; same "the initializer of an inline variable"
+edit 's/seed\(\) \+ 1/seed() + 2/' start.h; same "the same with a first file that does not include it"
+settle
+edit 's/return 30/return 40/' start.h; same "a function that an initializer calls"
+edit 's/2, 3\}/2, 4}/; s/"note "/"a note "/' start.h; same "a static member and a static variable in a header"
+settle; same "the same after a while"
 echo "// a comment" >> state.h; same "a comment in a header"
 touch shape.h main.cc; same "files written again"
 edit 's/return 7;/return 9;/' main.cc; printf '#pragma once\ninline int extra() { static int k = 5; return k--; }\n' > extra.h
