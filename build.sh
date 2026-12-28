@@ -44,11 +44,11 @@ if [ "$(cat "$work/patched" 2> /dev/null)" != "$sum" ]; then
   echo "$sum" > "$work/patched"
 fi
 
-sum=$(cat "$here"/patches/tpde/*.patch | sha256sum | cut -d' ' -f1)
-if [ "$(cat "$work/patched-tpde" 2> /dev/null)" != "$sum" ]; then
+tpde_sum=$(cat "$here"/patches/tpde/*.patch | sha256sum | cut -d' ' -f1)
+if [ "$(cat "$work/patched-tpde" 2> /dev/null)" != "$tpde_sum" ]; then
   git -C "$tpde" checkout -q -- .
   for p in "$here"/patches/tpde/*.patch; do git -C "$tpde" apply "$p"; echo "applied ${p##*/}"; done
-  echo "$sum" > "$work/patched-tpde"
+  echo "$tpde_sum" > "$work/patched-tpde"
 fi
 
 configure() { # build directory, options
