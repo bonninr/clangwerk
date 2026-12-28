@@ -15,7 +15,7 @@ Clangwerk is an optimized fork of Clang. It adds techniques seen in [FTLC](https
 
 It consists of four patches to Clang 23, a server that keeps parsed headers in memory between builds, the [TPDE](https://github.com/tpde2/tpde) code generator and the [mold](https://github.com/rui314/mold) linker. You call it like a compiler, with your flags and all your source files.
 
-Clangwerk keeps the Clang front end, which thousands of contributors have worked on since 2007, and the standard library already on your system. Code that compiles with Clang needs no changes. The patches add about 250 lines.
+Clangwerk keeps the Clang front end, which thousands of contributors have worked on since 2007, and the standard library already on your system. Code that compiles with Clang needs no changes. The patches add about 260 lines.
 
 Clangwerk is self-hosted. It compiles its own source code into a compiler that builds RocksDB correctly. We develop it this way. An edited function gives a new compiler in **0.3 s**.
 
@@ -98,14 +98,19 @@ Clangwerk compiles any C++ version that Clang 23 does, because Clang still reads
 | Standard library | System | System | Own |
 | Prebuilt libraries | Yes | Yes | No |
 | Optimised builds | Yes | No | Yes |
-| Target systems | All LLVM targets | x86-64 Linux | Linux, macOS, Windows, WebAssembly |
-| Files compiled in 15 projects\* | 1,733 of 1,733 | **1,733 of 1,733** | 1,619 of 1,733 |
+| Runs on x86-64 Linux | Yes | Yes | Yes |
+| Runs on arm64 Linux | Yes | Experimental | Experimental |
+| Runs on Windows | Yes | In WSL2 | Experimental |
+| Runs on macOS | Yes | No | Experimental |
+| Builds Windows programs | Yes | Experimental | Experimental |
+| Builds WebAssembly | Yes | No | Yes |
+| Popular projects that compile completely\* | 20 of 20 | **20 of 20** | 9 of 20 |
 
-C files can be in the same command as C++ files, with one `-std=` for each language. SQLite builds and runs correctly.
+C files can be in the same command as C++ files, with one `-std=` for each language. SQLite builds and passes the same tests as with Clang. DuckDB, with 2,186 files, builds and runs SQL queries.
 
 Older code builds as it is, including code with features that later versions removed, such as `std::auto_ptr`.
 
-\* googletest, leveldb, jsoncpp, EASTL, meshoptimizer, MyTinySTL, CPlusPlusThings, fmt, ninja, gperftools, BitNet, flatbuffers, cppcheck, RocksDB and z3. [RESULTS.md](RESULTS.md#popular-projects) has the details.
+\* llama.cpp, protobuf, nlohmann/json, DuckDB, googletest, leveldb, RocksDB, spdlog, flatbuffers, fmt, simdjson, Catch2, Abseil, ninja, jsoncpp, cppcheck, snappy, yaml-cpp, tinyxml2 and pugixml, with 1,703 files in total. [RESULTS.md](RESULTS.md#popular-projects) lists the files compiled in each project.
 
 ## How it works
 
@@ -145,7 +150,8 @@ Clangwerk is for the edit and test cycle. Use Clang for release builds.
 
 - It compiles at `-O0` only.
 - An edited C file compiles as a whole, on one thread.
-- It runs on x86-64 Linux. Targets for arm64 Linux and Windows are in progress.
+- It runs on Linux. For Windows, `--target=x86_64-w64-mingw32` builds the program there or in WSL2.
+- An edited file of a Windows program compiles as a whole.
 - All files share one set of flags.
 - An error in an unused header function goes to `layers.log` and does not stop the build.
 - Some files may initialise an extra copy of a static variable from a header.

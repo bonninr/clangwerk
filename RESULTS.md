@@ -109,30 +109,35 @@ The objects of two builds are compared function by function, taking the copy tha
 
 ## Popular projects
 
-We compiled 15 projects with the same flags in all three compilers. RocksDB, z3, cppcheck and flatbuffers are larger examples. The others are the most-starred C++ projects on GitHub under 20 MB that configure on a plain Ubuntu system. Clang compiles every file.
+We compiled 20 well-known C++ projects with the same flags in Clang, Clangwerk and FTLC, each file on its own. The table counts the files that compile. The last column names what the first remaining file of a project needs.
 
-| Project | Files | Clangwerk compiles | FTLC compiles |
-|---|---:|---:|---:|
-| googletest | 1 | 1 | 1 |
-| MyTinySTL | 1 | 1 | 1 |
-| jsoncpp | 4 | 4 | 4 |
-| EASTL | 10 | 10 | 10 |
-| CPlusPlusThings | 15 | 15 | 15 |
-| fmt | 21 | 21 | 16 |
-| meshoptimizer | 21 | 21 | 21 |
-| flatbuffers | 37 | 37 | 3 |
-| leveldb | 38 | 38 | 38 |
-| ninja | 38 | 38 | 37 |
-| gperftools | 39 | 39 | 36 |
-| cppcheck | 87 | 87 | 84 |
-| BitNet | 165 | 165 | 164 |
-| RocksDB | 351 | 351 | 350 |
-| z3 | 905 | 905 | 839 |
-| **Total** | **1,733** | **1,733** | **1,619** |
+| Project | Files | Clang | Clangwerk | FTLC | Needs |
+|---|---:|---:|---:|---:|---|
+| googletest | 1 | 1 | 1 | 1 |  |
+| simdjson | 1 | 1 | 1 | 1 |  |
+| pugixml | 1 | 1 | 1 | 1 |  |
+| tinyxml2 | 2 | 2 | 2 | 2 |  |
+| jsoncpp | 4 | 4 | 4 | 4 |  |
+| spdlog | 7 | 7 | 7 | 7 |  |
+| snappy | 18 | 18 | 18 | 18 |  |
+| fmt | 21 | 21 | 21 | 16 | Static assertions in the tests |
+| yaml-cpp | 31 | 31 | 31 | 31 |  |
+| leveldb | 38 | 38 | 38 | 38 |  |
+| ninja | 38 | 38 | 38 | 37 | `mknod` |
+| flatbuffers | 40 | 40 | 40 | 4 | `strtoll_l` |
+| llama.cpp | 64 | 64 | 64 | 52 | `std::float_t` |
+| cppcheck | 71 | 71 | 71 | 70 | Declaration in an `if` condition |
+| Catch2 | 108 | 108 | 108 | 107 | `unique_ptr` |
+| nlohmann/json | 130 | 130 | 130 | 119 | Allocators of `char8_t` strings |
+| protobuf | 154 | 154 | 154 | 153 | `NT_GNU_BUILD_ID` |
+| Abseil | 161 | 161 | 161 | 160 | `NT_GNU_BUILD_ID` |
+| DuckDB | 173 | 173 | 173 | 145 | `push_back` with an explicit constructor |
+| RocksDB | 640 | 640 | 640 | 403 | `std::tr1` in the bundled googletest |
+| **Total** | **1,703** | **1,703** | **1,703** | **1,369** | |
 
-leveldb, flatbuffers, cppcheck, z3 and RocksDB also link with Clangwerk, and the programs print the same as with Clang.
+For RocksDB, FTLC received the path of the installed gflags library as a flag. DuckDB joins its sources into 173 files by default. Without that it has 2,186 files, which Clangwerk builds into a program that runs SQL queries.
 
-For the counts, we compiled each file on its own. `bench/29-popular.py` repeats the test for the small projects.
+`bench/29-popular.py` repeats the test with the list in `bench/29-popular.txt`.
 
 ## Program
 

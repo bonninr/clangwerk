@@ -1,6 +1,6 @@
 # Building Clangwerk
 
-Clangwerk runs on x86-64 Linux. On Windows and macOS, use WSL2 or a virtual machine. So far we have only tested Ubuntu 24.04.
+Clangwerk runs on Linux, and it can build programs for Windows. On Windows and macOS, use WSL2 or a virtual machine. We test on Ubuntu 24.04, a Raspberry Pi 5 and Windows 10.
 
 | System | Method | State |
 |---|---|---|
@@ -10,9 +10,11 @@ Clangwerk runs on x86-64 Linux. On Windows and macOS, use WSL2 or a virtual mach
 | Arch Linux | Native | Untested |
 | openSUSE Tumbleweed | Native | Untested |
 | Ubuntu 22.04, RHEL 9 | Container | Untested |
-| Windows 10 and 11 | WSL2 | Untested |
+| Windows 10 | WSL2 | Tested |
+| Windows 11 | WSL2 | Untested |
 | macOS on Intel | Virtual machine | Untested |
-| arm64 Linux, macOS on Apple silicon | | In development |
+| arm64 Linux | Built on x86-64 Linux | Experimental |
+| Programs for Windows | Built on Linux or WSL2 | Experimental |
 
 ## Requirements
 
@@ -81,7 +83,7 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 
 ## Older distributions
 
-Their GCC is too old, so build and run `cwk` in an Ubuntu 24.04 container. The server runs as long as the container does.
+Their GCC is too old, so build and run `cwk` in an Ubuntu 24.04 container. The server stops with the container.
 
 ```sh
 docker run -it --name cwk -v "$PWD":/src -w /src ubuntu:24.04
@@ -98,7 +100,30 @@ Clangwerk runs in WSL2, the Linux subsystem of Windows. Install Ubuntu from Powe
 wsl --install -d Ubuntu-24.04
 ```
 
-Continue with the Ubuntu steps in the new window. Keep projects in the Linux file system, since access to `/mnt/c` is slow. The output is a Linux program.
+Continue with the Ubuntu steps in the new window. Keep projects in the Linux file system, since access to `/mnt/c` is slow.
+
+By default the output is a Linux program. For a Windows program, install the MinGW libraries and the LLVM linker:
+
+```sh
+sudo apt install g++-mingw-w64-x86-64-posix lld
+```
+
+Then add the target to the compiler flags. Windows runs the `.exe` file directly from the WSL2 window.
+
+```sh
+cwk -o app.exe -- --target=x86_64-w64-mingw32 -static -std=c++20 src/*.cpp && ./app.exe
+```
+
+## arm64 Linux
+
+`cross.sh` builds an arm64 version on an x86-64 Linux machine, which is much faster than building on a small board. It uses the files of an earlier `build.sh` run without `--pgo`.
+
+```sh
+sudo apt install g++-14-aarch64-linux-gnu qemu-user-static
+./build.sh && ./cross.sh
+```
+
+Copy the content of `work-arm64/out` to `/usr/local` on the arm64 machine and install `mold` and `g++` there. The processor needs Armv8.1, which a Raspberry Pi 5 has and a Raspberry Pi 4 does not.
 
 ## macOS on Intel
 

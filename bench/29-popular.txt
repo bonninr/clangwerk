@@ -1,5 +1,4 @@
 ggml-org/llama.cpp
-ocornut/imgui
 protocolbuffers/protobuf
 nlohmann/json
 duckdb/duckdb
@@ -13,9 +12,6 @@ simdjson/simdjson
 catchorg/Catch2
 abseil/abseil-cpp
 ninja-build/ninja
-Z3Prover/z3
-google/benchmark
-google/re2
 open-source-parsers/jsoncpp
 cppcheck-opensource/cppcheck
 google/snappy
