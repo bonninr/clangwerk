@@ -20,14 +20,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { cpu: x86_64, runner: ubuntu-24.04, march: x86-64-v3 }
-          - { cpu: aarch64, runner: ubuntu-24.04-arm, march: armv8.1-a }
-    name: ${{ matrix.cpu }}
+          - { name: x86_64, cpu: x86_64, runner: ubuntu-24.04, march: x86-64-v3 }
+          - { name: x86_64-v2, cpu: x86_64, runner: ubuntu-24.04, march: x86-64-v2 } # processors without AVX2
+          - { name: aarch64, cpu: aarch64, runner: ubuntu-24.04-arm, march: armv8.1-a }
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     container: quay.io/pypa/manylinux_2_28_${{ matrix.cpu }}
     timeout-minutes: 358
     concurrency: # a build without a cache takes hours, so a new push waits for it
-      group: package-${{ matrix.cpu }}-${{ github.ref }}
+      group: package-${{ matrix.name }}-${{ github.ref }}
       cancel-in-progress: false
     env:
       CCACHE_MAXSIZE: 3000M
@@ -46,8 +47,8 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-package-${{ matrix.cpu }}-${{ hashFiles('build.sh', 'patches/**') }}
-          restore-keys: ccache-package-${{ matrix.cpu }}-
+          key: ccache-package-${{ matrix.name }}-${{ hashFiles('build.sh', 'patches/**') }}
+          restore-keys: ccache-package-${{ matrix.name }}-
       - name: Build
         id: build
         timeout-minutes: 330
@@ -71,14 +72,16 @@ jobs:
         if: failure() && steps.build.outcome == 'failure'
         uses: actions/upload-artifact@v7
         with:
-          name: logs-package-${{ matrix.cpu }}
+          name: logs-package-${{ matrix.name }}
           path: work/*.log
           retention-days: 7
       - name: Pack
+        env:
+          PACKAGE_CPU: ${{ matrix.name }}
         run: bash .github/package.sh /opt/cwk work packages
       - uses: actions/upload-artifact@v7
         with:
-          name: clangwerk-${{ matrix.cpu }}
+          name: clangwerk-${{ matrix.name }}
           path: packages
           compression-level: 0
           retention-days: 30
@@ -91,6 +94,8 @@ jobs:
       matrix:
         cpu: [x86_64, aarch64]
         image: ['ubuntu:22.04', 'ubuntu:24.04', 'debian:12', 'fedora:45', 'almalinux:9']
+        include:
+          - { cpu: x86_64-v2, image: 'debian:12' }
     name: ${{ matrix.image }} ${{ matrix.cpu }}
     runs-on: ${{ matrix.cpu == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     container: ${{ matrix.image }}

@@ -2,9 +2,10 @@
 # Makes a package of an installation by build.sh, with the linker and the licences
 #
 # Usage: package.sh PREFIX SOURCES OUT_FOLDER    SOURCES is the work folder of build.sh
+# PACKAGE_CPU is the processor in the name, else that of this machine
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd) prefix=$(cd "$1" && pwd) work=$(cd "$2" && pwd); mkdir -p "$3"; out=$(cd "$3" && pwd)
-version=$("$prefix/bin/cwk" -version | cut -d' ' -f2) cpu=$(uname -m); name=clangwerk-$version-$cpu-linux
+version=$("$prefix/bin/cwk" -version | cut -d' ' -f2) cpu=$(uname -m); name=clangwerk-$version-${PACKAGE_CPU:-$cpu}-linux
 mold=mold-3.1.0-$cpu-linux
 case $cpu in
   x86_64) sum=9254744b9abdc64614d3a1fdd9b651344f5e41d2519e1a17dc41ff65a37bd76d ;;
