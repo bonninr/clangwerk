@@ -118,8 +118,13 @@ size_t malloc_usable_size(void *p) { return p ? (memory::head(p)->size & ~size_t
 // Here the libraries of the system keep their own allocator, and a block can come from there or go there. For C++, all of
 // the process uses these operators.
 #include <cstdlib>
-#include <malloc/malloc.h>
 #include <new>
+
+extern "C" { // their header brings macros with names that LLVM uses too
+size_t malloc_size(const void *);
+struct _malloc_zone_t *malloc_zone_from_ptr(const void *);
+void malloc_zone_free(struct _malloc_zone_t *, void *);
+}
 
 namespace memory {
 inline bool ours(void *p) { return base && p >= base && p < base + reserve; }

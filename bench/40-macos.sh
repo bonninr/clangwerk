@@ -36,6 +36,7 @@ inline int next_number() { static int n = 0; return ++n; }
 template <class T> struct Count { static int n; static int up() { return ++n; } };
 template <class T> int Count<T>::n = 10;
 template <class T> T twice(T x) { return x + x; }
+template <class T> struct Pair { T a, b; Pair(T a, T b) : a(a), b(b) {} Pair(T a) : Pair(a, a + 1) {} ~Pair() { a = 0; } T sum() const { return a + b; } }; // one constructor calls the other
 struct Logger { std::string name; Logger(std::string s) : name(std::move(s)) { events().push_back("begin " + name); } ~Logger(); };
 C
 cat > shape.h <<'C'
@@ -71,7 +72,7 @@ int main() {
     catch (int n) { std::cout << "int " << n << "\n"; }
     catch (...) { std::cout << "something\n"; }
   more();
-  std::cout << next_number() << " " << numbers() << " " << next_number() << " " << Count<int>::up() << " " << Count<char>::up() << "\n";
+  std::cout << next_number() << " " << numbers() << " " << next_number() << " " << Pair<int>(3).sum() << " " << Count<int>::up() << " " << Count<char>::up() << "\n";
   std::cout << twice(21) << twice(std::string("ab")) << " " << table.size() << table[word] << " " << work() << "\n" << text() << std::endl;
   return 7;
 }
@@ -105,7 +106,7 @@ int work() {
   std::atomic<int> sum = 0; std::mutex m; std::vector<std::thread> all; std::vector<int> seen;
   for (int t = 0; t < 8; ++t) all.emplace_back([&, t] { for (int k = 0; k < 1000; ++k) sum += ++mine; std::lock_guard l(m); seen.push_back(twice(t)); });
   for (auto &t : all) t.join();
-  return sum + mine + std::accumulate(seen.begin(), seen.end(), 0);
+  return sum + mine + Pair<int>(4).sum() + std::accumulate(seen.begin(), seen.end(), 0);
 }
 C
 cat > text.cc <<'C'
@@ -128,7 +129,7 @@ C
 cat > numbers.cc <<'C'
 #include "state.h"
 #include <iostream>
-int numbers() { Count<int>::up(); return next_number() * 100 + next_number(); }
+int numbers() { Count<int>::up(); if (Pair<int>(5).sum() != 11) return 1; return next_number() * 100 + next_number(); }
 void more() { for (auto &e : events()) if (e[0] == 'g') std::cout << e << "\n"; }
 C
 
@@ -175,6 +176,8 @@ edit 's/no  error/no   error/' main.cc; same "after that, another new server"
 "$cwk" -stop -objdir o -- main.cc
 rm -rf o; same "one call without a server" -once
 rm -rf o; CWK_DUPLICATES=1 same "every file with its own copies" -once
+flags="$flags -Wl,-dead_strip"; rm -rf o; same "the linker drops what is not used" -once
+flags="-std=c++20 -O0 -g $*"; rm -rf o; same "with debug information" -once
 expect "no server is left" "$(pgrep -f "$cwk" | wc -l | tr -d ' ')" 0
 cd /; [ $bad = 1 ] && echo "files in $d" || rm -rf "$d"
 echo "$steps steps, $([ $bad = 0 ] && echo all right || echo SOME WRONG)"; exit $bad

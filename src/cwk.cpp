@@ -908,7 +908,7 @@ struct StepHandler : PragmaHandler {
     step("templates");
     if (Diags.hasErrorOccurred()) {
       send(fd, "F", 1), send(fd, &g.bad_item, sizeof g.bad_item);
-      pause();
+      wait_for_end(fd);
     }
     SourceManager &SM = PP.getSourceManager();
     for (auto it = SM.fileinfo_begin(); it != SM.fileinfo_end(); ++it)
@@ -1231,6 +1231,7 @@ static void use_large_pages_for_code() {
   inv->getFrontendOpts().SkipFunctionBodies = true; // ChangesConsumer has the last word
   inv->getCodeGenOpts().DisableFree = true;
   inv->getCodeGenOpts().ClearASTBeforeBackend = false;
+  if (!g.elf) inv->getCodeGenOpts().CXXCtorDtorAliases = true; // patches/0003 counts on it, and for macOS the driver leaves it out
   CompilerInstance CI(inv);
   g.ci = &CI;
   CI.createVirtualFileSystem();

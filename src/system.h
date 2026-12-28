@@ -17,6 +17,7 @@
 constexpr const char *own_program = "/proc/self/exe", *own_files = "/proc/self/fd";
 static int open_pidfd(pid_t p) { return syscall(SYS_pidfd_open, p, 0); }
 static void before_exec() {}
+static void wait_for_end(int) { pause(); }
 static void find_sdk() {}
 static std::string environment() { return ""; }
 static bool in_sdk(const std::string &) { return false; }
@@ -35,6 +36,11 @@ static bool in_sdk(const std::string &) { return false; }
 #include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+
+#ifndef CWK_OWN_MALLOC // memory.h shares the process with the allocator of the system here
+#define CWK_SYSTEM_MALLOC
+#endif
 
 #define st_mtim st_mtimespec
 #define st_atim st_atimespec
@@ -84,6 +90,11 @@ static int open_pidfd(pid_t p) {
 // A process does not end with its parent. Layers end when nothing is left that could send them a command.
 constexpr int PR_SET_PDEATHSIG = 1;
 static int prctl(int, int) { return 0; }
+static void wait_for_end(int fd) {
+  char c;
+  while (::read(fd, &c, 1) > 0 || errno == EINTR) errno = 0;
+  _exit(0);
+}
 
 // Sockets have no such option when they open. The files close in before_exec.
 constexpr int SOCK_CLOEXEC = 0, MSG_CMSG_CLOEXEC = 0;
