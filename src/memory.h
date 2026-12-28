@@ -84,6 +84,7 @@ static void start_process() {
 }
 } // namespace memory
 
+#ifndef __APPLE__
 extern "C" {
 void *malloc(size_t n) { return memory::allocate(n, false); }
 void free(void *p) { memory::release(p); }
@@ -112,3 +113,64 @@ void *aligned_alloc(size_t align, size_t n) { return memalign(align, n); }
 int posix_memalign(void **p, size_t align, size_t n) { return (*p = memalign(align, n)) ? 0 : ENOMEM; }
 size_t malloc_usable_size(void *p) { return p ? (memory::head(p)->size & ~size_t(15)) - 8 : 0; }
 }
+
+#else
+// Here the libraries of the system keep their own allocator, and a block can come from there or go there. For C++, all of
+// the process uses these operators.
+#include <cstdlib>
+#include <malloc/malloc.h>
+#include <new>
+
+namespace memory {
+inline bool ours(void *p) { return base && p >= base && p < base + reserve; }
+inline void *allocate_aligned(size_t align, size_t n) {
+  if (align <= 16) return allocate(n, false);
+  char *p = static_cast<char *>(allocate(n + align, false));
+  if (!p) return nullptr;
+  char *q = reinterpret_cast<char *>((reinterpret_cast<uintptr_t>(p) + align - 1) & ~uintptr_t(align - 1));
+  if (q != p) head(q)->size = head(p)->size - (q - p) + 1;
+  return q;
+}
+inline void give_back(void *p) {
+  if (ours(p)) release(p);
+  else if (p) malloc_zone_free(malloc_zone_from_ptr(p), p);
+}
+inline void *certain(void *p) { return p ? p : (abort(), nullptr); }
+} // namespace memory
+
+extern "C" {
+void *malloc(size_t n) { return memory::allocate(n, false); }
+void free(void *p) { memory::give_back(p); }
+void *calloc(size_t a, size_t b) {
+  size_t n;
+  return __builtin_mul_overflow(a, b, &n) ? (errno = ENOMEM, nullptr) : memory::allocate(n, true);
+}
+void *realloc(void *p, size_t n) {
+  if (!p) return malloc(n);
+  if (!n) return free(p), nullptr;
+  const bool ours = memory::ours(p);
+  size_t room = ours ? (memory::head(p)->size & ~size_t(15)) - 8 : malloc_size(p);
+  if (ours && n <= room && (static_cast<char *>(p) >= memory::own || n > room / 2)) return p;
+  void *q = malloc(n);
+  if (q) memcpy(q, p, n < room ? n : room), free(p);
+  return q;
+}
+void *aligned_alloc(size_t align, size_t n) { return memory::allocate_aligned(align, n); }
+int posix_memalign(void **p, size_t align, size_t n) { return (*p = memory::allocate_aligned(align, n)) ? 0 : ENOMEM; }
+}
+
+void *operator new(size_t n) { return memory::certain(memory::allocate(n, false)); }
+void *operator new[](size_t n) { return memory::certain(memory::allocate(n, false)); }
+void *operator new(size_t n, const std::nothrow_t &) noexcept { return memory::allocate(n, false); }
+void *operator new[](size_t n, const std::nothrow_t &) noexcept { return memory::allocate(n, false); }
+void *operator new(size_t n, std::align_val_t a) { return memory::certain(memory::allocate_aligned(size_t(a), n)); }
+void *operator new[](size_t n, std::align_val_t a) { return memory::certain(memory::allocate_aligned(size_t(a), n)); }
+void operator delete(void *p) noexcept { memory::give_back(p); }
+void operator delete[](void *p) noexcept { memory::give_back(p); }
+void operator delete(void *p, size_t) noexcept { memory::give_back(p); }
+void operator delete[](void *p, size_t) noexcept { memory::give_back(p); }
+void operator delete(void *p, std::align_val_t) noexcept { memory::give_back(p); }
+void operator delete[](void *p, std::align_val_t) noexcept { memory::give_back(p); }
+void operator delete(void *p, size_t, std::align_val_t) noexcept { memory::give_back(p); }
+void operator delete[](void *p, size_t, std::align_val_t) noexcept { memory::give_back(p); }
+#endif

@@ -53,7 +53,7 @@ own=$prefix/lib/cwk
 mkdir -p "$own/bin" "$own/lib"
 cp -L "$b/bin/clang" "$own/bin/clang.new" && mv "$own/bin/clang.new" "$own/bin/clang" && ln -sf clang "$own/bin/clang++"
 rm -rf "$own/lib/clang" && cp -R "$b/lib/clang" "$own/lib/"
-"$CXX" $("$b/bin/llvm-config" --cxxflags) -std=c++20 -O2 -fno-rtti -w -DCWK_CLANG="\"$own/bin/clang++\"" \
+"$CXX" $("$b/bin/llvm-config" --cxxflags) -std=c++20 -O2 -fno-rtti -w -DCWK_CLANG="\"$own/bin/clang++\"" ${CWK_MORE:-} \
   -I"$llvm/clang/include" -I"$b/tools/clang/include" -c "$here/src/cwk.cpp" -o "$work/cwk.o"
 "$CXX" -o "$work/cwk" "$work/cwk.o" "$b"/lib/libclang*.a "$b"/lib/libLLVM*.a
 install -m 755 "$work/cwk" "$prefix/bin/cwk"

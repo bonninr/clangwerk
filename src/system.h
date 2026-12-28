@@ -33,12 +33,13 @@ static bool in_sdk(const std::string &) { return false; }
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/event.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 
-#define CWK_SYSTEM_MALLOC // memory.h would have to share the process with the allocator of the system
 #define st_mtim st_mtimespec
 #define st_atim st_atimespec
 
+constexpr int MADV_HUGEPAGE = MADV_NORMAL; // the system decides
 constexpr const char *own_files = "/dev/fd";
 extern "C" int _NSGetExecutablePath(char *, uint32_t *); // its header has macros with names that LLVM uses too
 static const std::string own_program = [] {
