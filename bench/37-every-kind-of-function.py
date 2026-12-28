@@ -1,5 +1,5 @@
 # An edit inside each kind of function in a header has to be in the program that the build makes
-# Usage: 37-every-kind-of-function.py CWK [LEVEL]. DIR is the work folder, CLANG the compiler to compare with.
+# Usage: 37-every-kind-of-function.py CWK [LEVEL]. LEVEL can be several flags, as in -O3+-g. DIR is the work folder, CLANG the compiler to compare with.
 import os, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 os.environ.update(CWK_CACHE='', CWK_VERIFY='1'); os.environ.setdefault('CWK_KEEP_CODE', '1') # keeps the code of small files too
@@ -113,7 +113,7 @@ def case(item):
     if right[0] == right[1]: return f'BAD CASE {what}: the edit changes nothing'
     for turn in range(5): # the old text, the new, the old after the check of the server, the new, and the old at once
         set_header((header, new)[turn % 2])
-        r = run([cwk, '-v', '-j', '8', '-objdir', 'o', '-o', 'app', '--', level, *flags, '-w', *files]); got = run(['./app']).stdout if not r.returncode else r.stderr[-200:]
+        r = run([cwk, '-v', '-j', '8', '-objdir', 'o', '-o', 'app', '--', *level.split('+'), *flags, '-w', *files]); got = run(['./app']).stdout if not r.returncode else r.stderr[-200:]
         if got != right[turn % 2]: wrong.append(f'build {turn + 1}: {got.strip()} instead of {right[turn % 2].strip()}')
         if turn < 3: time.sleep(1.5)
     run([cwk, '-stop', '-objdir', 'o'])

@@ -84,7 +84,7 @@ int main() {
 '''
 open('a.cc', 'w', newline='\n').write(A)
 def build(o, *env):
-    t = time.time(); r = subprocess.run([cwk, *(['-v'] if o == 'o' else ['-once']), '-objdir', o, '-o', 'app.' + o, '--', '-O0', '-std=c++20', '-w', *flags, 'a.cc', 'b.cc'], capture_output=True, text=True); return r.returncode, time.time() - t, r.stderr
+    t = time.time(); r = subprocess.run([cwk, *(['-v'] if o == 'o' else ['-once']), '-objdir', o, '-o', 'app.' + o, '--', os.environ.get('LEVEL', '-O0'), '-std=c++20', '-w', *flags, 'a.cc', 'b.cc'], capture_output=True, text=True); return r.returncode, time.time() - t, r.stderr
 def run(o): r = subprocess.run([*runner, './app.' + o], capture_output=True, text=True); return r.returncode, r.stdout
 E = [ # name, old text, new text
  ('static function', 'counter += x; return counter;', 'counter += x * 2; header_count += 10; return counter;'),

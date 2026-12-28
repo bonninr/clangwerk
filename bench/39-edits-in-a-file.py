@@ -93,7 +93,7 @@ def case(kind, level):
     write = lambda p, t: open(f'{d}/{p}', 'w', newline='\n').write(t)
     write('all.h', '#pragma once\nint other();\ninline int shared(int a) { return a * 3; }\n')
     write('b.cpp', HEAD + '#include "all.h"\nint other() { std::vector<int> v(4, shared(2)); return int(v.size()) + v[0]; }\n')
-    flags = ['-std=c++20', '-w', level, 'a.cpp', 'b.cpp', '-lpthread']
+    flags = ['-std=c++20', '-w', *level.split('+'), 'a.cpp', 'b.cpp', '-lpthread']
     run = lambda c: subprocess.run(c, cwd=d, capture_output=True, text=True, errors='replace', timeout=60)
     wrong, how = [], []
     try:

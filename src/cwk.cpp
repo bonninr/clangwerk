@@ -180,6 +180,7 @@ struct Shared {
   std::atomic<bool> background, cancel;
   std::atomic<unsigned> part_size; // from twice as many instructions a file is cut into parts
   std::atomic<bool> spare;         // there are fewer files than threads
+  std::atomic<bool> swapped;       // the layers have old function bodies of the headers in objdir/swapped
   sem_t slots; // how many more compilers may run, over all layers
   std::atomic<pid_t> running[max_layers][max_jobs]; // the compilers
   std::atomic<char> state[1]; // one for each file and unit
@@ -312,6 +313,8 @@ static struct {
   Paths dropped;        // items that do not compile together with the others
   vector<Group> in_order; // the groups before a change put some items last
   Paths moved_up;         // the items that load earlier than before for that
+  Paths swapped;          // headers with new function bodies that the layers do not have yet
+  std::set<unsigned> trying; // files of which nothing but functions changed, perhaps
   bool keep_order = false; // some items need others before them
   int generation = 0, listener = -1, client = -1;
   NameIndex names_of;
@@ -1210,7 +1213,7 @@ static uint64_t text_key(llvm::StringRef text) { return llvm::xxh3_64bits(text) 
 // Writes the code of a file for the next edit (see stored.h). With a free thread, another process does it.
 static pid_t keeper = 0;
 static void keep_code(const llvm::Module &M) {
-  static const size_t least = getenv("CWK_KEEP_CODE") ? atoi(getenv("CWK_KEEP_CODE")) : 500; // instructions
+  static const size_t least = getenv("CWK_KEEP_CODE") ? atoi(getenv("CWK_KEEP_CODE")) : 1; // instructions
   unlink(object(g.file, ".bc").c_str()); // whatever happens now, it is not the code of the next object
   if (!may_share() || share.on || M.debug_compile_units_begin() != M.debug_compile_units_end()) return;
   size_t size = 0;
@@ -1422,7 +1425,7 @@ static bool compile(const vector<unsigned> &todo) {
   };
   auto one = [&](unsigned i, unsigned worker) {
     if (why.clear(); once(i, worker)) return true;
-    if (!g.optimised || g.shared->cancel || g.shared->state[i] != Whole) return false;
+    if (!g.optimised || g.shared->cancel || g.shared->swapped || g.shared->state[i] != Whole) return false;
     string log = g.verbose ? read_file(output(i, ".log")) : "";
     if (size_t at = log.find("cwk: the whole file: "); at != string::npos) why = log.substr(at, log.find('\n', at) - at);
     g.shared->state[i] = Unknown;
@@ -1496,6 +1499,119 @@ static void ignore_unused() {
                             "unused-const-variable", "undefined-internal", "undefined-inline"})
     D.setSeverityForGroup(diag::Flavor::WarningOrError, group, diag::Severity::Ignored);
 }
+// After an edit of nothing but function bodies in headers, the layers stay until the answer. They have most bodies as
+// text, so a compiler puts the new text there.
+struct NewBodies {
+  struct Header {
+    llvm::StringRef old;
+    string now, path;
+    vector<part::Hunk> hunks; // in the old text
+  };
+  llvm::DenseMap<FileID, Header> headers;
+  llvm::DenseSet<const FunctionDecl *> done;
+
+  // The header of a function and its body in both texts, if it changed.
+  Header *changed(const FunctionDecl *F, part::Range &was, part::Range &is) {
+    SourceManager &SM = g.ci->getSourceManager();
+    auto [file, at] = SM.getDecomposedExpansionLoc(F->getLocation());
+    auto it = headers.find(file);
+    if (it == headers.end() || it->second.hunks.empty()) return nullptr;
+    Header &H = it->second;
+    if (std::none_of(H.hunks.begin(), H.hunks.end(), [&, at = at](auto &h) { return h.end >= at; })) return nullptr;
+    const LangOptions &options = g.ci->getLangOpts();
+    FunctionTypeLoc type = F->getFunctionTypeLoc();
+    if (!type || type.getRParenLoc().isInvalid() || F->getLocation().isMacroID() || type.getRParenLoc().isMacroID()) {
+      const unsigned end = SM.getDecomposedExpansionLoc(F->getEndLoc()).second;
+      if (std::none_of(H.hunks.begin(), H.hunks.end(), [&, at = at](auto &h) { return h.end >= at && h.begin <= end; })) return nullptr;
+      whole_file("a function of a header that a macro makes");
+    }
+    const unsigned end = SM.getFileOffset(type.getRParenLoc()) + 1;
+    auto range = part::definition(H.old, end, options);
+    if (!range) {
+      if (std::none_of(H.hunks.begin(), H.hunks.end(), [&](auto &h) { return h.end >= end && h.begin <= SM.getDecomposedExpansionLoc(F->getEndLoc()).second; })) return nullptr;
+      whole_file("a function of a header with another form");
+    }
+    if (std::none_of(H.hunks.begin(), H.hunks.end(), [&](auto &h) { return h.end > range->begin && h.begin <= range->close; })) return nullptr;
+    auto after = part::definition(H.now, part::old_offset(H.hunks, end), options);
+    if (!after || after->begin != part::old_offset(H.hunks, range->begin) || after->close != part::old_offset(H.hunks, range->close))
+      whole_file("a function of a header ends elsewhere");
+    return was = *range, is = *after, &H;
+  }
+  // Whether a macro is now what it was at a place in a header.
+  bool same_macro(const IdentifierInfo *II, SourceLocation at, llvm::DenseSet<const IdentifierInfo *> &seen) {
+    if (!II || !II->hadMacroDefinition() || !seen.insert(II).second) return true;
+    if (II->getName() == "__COUNTER__") return false;
+    auto &PP = g.ci->getPreprocessor();
+    auto *D = PP.getLocalMacroDirectiveHistory(II);
+    if (!D || D->getPrevious() || !isa<DefMacroDirective>(D)) return false;
+    auto *M = D->getMacroInfo();
+    if (!M->isBuiltinMacro() && D->getLocation().isValid() && !g.ci->getSourceManager().isBeforeInTranslationUnit(D->getLocation(), at)) return false;
+    return llvm::all_of(M->tokens(), [&](const Token &t) { return same_macro(t.isAnnotation() || t.isLiteral() ? nullptr : t.getIdentifierInfo(), at, seen); });
+  }
+  void put(FunctionDecl *F, LateParsedTemplate &late, const Header &H, part::Range is) {
+    SourceManager &SM = g.ci->getSourceManager();
+    auto &PP = g.ci->getPreprocessor();
+    const SourceLocation at = late.Toks.back().getLocation();
+    llvm::DenseSet<const IdentifierInfo *> seen;
+    const string body = H.now.substr(is.begin, is.close + 1 - is.begin);
+    for (auto &[kind, word] : part::tokens(body, g.ci->getLangOpts()))
+      if (kind == tok::raw_identifier && !same_macro(PP.getIdentifierInfo(word), at, seen)) whole_file("a macro that has changed since");
+    if (llvm::StringRef(H.path).find_first_of("\"\\\n") != llvm::StringRef::npos) whole_file("the name of a header");
+    static const char *last = "cwk_end_of_a_new_body";
+    const string text = "#line " + std::to_string(1 + llvm::StringRef(H.now).take_front(is.begin).count('\n')) + " \"" + H.path + "\"\n" + body + "\n" + last + "\n";
+    FileID made = SM.createFileID(llvm::MemoryBuffer::getMemBufferCopy(text, H.path), SrcMgr::C_User, 0, 0, at);
+    if (!PP.getCurrentLexer() || PP.EnterSourceFile(made, nullptr, at)) whole_file("no way to read a new body");
+    CachedTokens tokens;
+    for (Token t;;) {
+      PP.Lex(t);
+      if (t.is(tok::eof) || t.isAnnotation()) whole_file("a new body that is not complete");
+      if (t.is(tok::identifier) && t.getIdentifierInfo()->isStr(last)) break;
+      // Everything in it is where the old one ends, for the names that it can see.
+      t.setLocation(SM.createExpansionLoc(SM.getSpellingLoc(t.getLocation()), at, at, t.getLength()));
+      tokens.push_back(t);
+    }
+    PP.RemoveTopOfLexerStack();
+    if (tokens.empty() || !tokens.back().is(tok::r_brace) || g.ci->getDiagnostics().hasErrorOccurred()) whole_file("a new body that is not complete");
+    tokens.front().setFlagValue(Token::StartOfLine, late.Toks.front().isAtStartOfLine());
+    late.Toks = std::move(tokens);
+    done.insert(F);
+  }
+  void run() {
+    SourceManager &SM = g.ci->getSourceManager();
+    std::set<string> paths;
+    const string list = g.shared->swapped ? read_file(g.objdir + "/swapped") : "";
+    for (llvm::StringRef rest = list, l; !rest.empty();)
+      if (std::tie(l, rest) = rest.split('\n'); !l.empty()) paths.insert(l.str());
+    if (paths.empty()) return;
+    for (unsigned n = 0; n < SM.local_sloc_entry_size(); ++n) {
+      auto &E = SM.getLocalSLocEntry(n);
+      if (!E.isFile() || !E.getFile().getContentCache().OrigEntry) continue;
+      string path = path_of(E.getFile().getContentCache().OrigEntry->getFileEntry());
+      if (!paths.count(path)) continue;
+      FileID file = SM.getFileID(SourceLocation::getFromRawEncoding(E.getOffset()));
+      Header H{SM.getBufferData(file), read_file(path), path, {}};
+      auto hunks = part::compare(H.now, H.old, g.ci->getLangOpts());
+      if (!hunks) whole_file("a preprocessor line in a header");
+      H.hunks = *hunks;
+      headers[file] = std::move(H);
+    }
+    vector<std::pair<FunctionDecl *, LateParsedTemplate *>> late;
+    for (auto &[D, text] : g.ci->getSema().LateParsedTemplateMap)
+      if (auto *F = const_cast<FunctionDecl *>(D); F->isLateTemplateParsed() && !text->Toks.empty() && headers.count(SM.getDecomposedExpansionLoc(F->getLocation()).first)) late.push_back({F, text.get()});
+    part::Range was, is;
+    for (auto &[F, text] : late)
+      if (auto *H = changed(F, was, is)) put(F, *text, *H, is);
+  }
+  // Everything that the new code defines has to have its new body.
+  void check(const FunctionDecl *F) {
+    if (headers.empty() || !F) return;
+    if (auto *T = F->getTemplateInstantiationPattern()) F = T;
+    if (const FunctionDecl *D = nullptr; F->isDefined(D)) F = D;
+    part::Range was, is;
+    if (!done.count(F) && changed(F, was, is)) whole_file("a function of a header that the layer has parsed");
+  }
+} new_bodies;
+
 // If the server asks for a part of the file, finds the places that changed.
 static void find_changed_functions(SourceManager &SM) {
   if (g.shared->state[g.unit] != Asked) return;
@@ -1503,7 +1619,7 @@ static void find_changed_functions(SourceManager &SM) {
   changes.base = read_file(object(g.file, ".text"));
   auto hunks = part::compare(changes.base, changes.text, g.ci->getLangOpts());
   auto give_up = [&](const char *why) {
-    if (!g.optimised) whole_file(why);
+    if (!g.optimised || g.shared->swapped) whole_file(why);
     if (g.verbose) fprintf(stderr, "cwk: the whole file: %s\n", why); // this compiler goes on with it
     changes.code = {}, changes.touched.clear();
     g.shared->state[g.unit] = Unknown;
@@ -1532,6 +1648,7 @@ static void find_changed_functions(SourceManager &SM) {
       if (kind == tok::raw_identifier && known.find(word) == known.end() && !llvm::StringRef(changes.base).contains(word)) changes.fresh.insert(word.str());
   }
   g.shared->state[g.unit] = Whole; // should this compiler crash
+  if (g.optimised) new_bodies.run();
   ignore_unused();
 }
 
@@ -1890,6 +2007,9 @@ struct ChangesConsumer : MultiplexConsumer {
     if (auto &options = g.ci->getCodeGenOpts(); g.optimised) g.passes_disabled = options.DisableLLVMPasses, options.DisableLLVMPasses = true;
     MultiplexConsumer::HandleTranslationUnit(C);
     if (g.ci->getDiagnostics().hasErrorOccurred() || !generator->GetModule()) return;
+    if (changes.on && g.optimised)
+      for (auto &F : *generator->GetModule())
+        if (!F.isDeclaration()) new_bodies.check(dyn_cast_or_null<FunctionDecl>(generator->GetDeclForMangledName(F.getName())));
     if (changes.on)
       for (auto &F : *generator->GetModule())
         if (F.isDeclaration() && !F.use_empty() && !changes.has(F.getName())) find_twin(*generator, F.getName(), changes.twins);
@@ -2687,11 +2807,16 @@ static void compile_from(const Work &work, const std::set<unsigned> &parts) {
     if (!todo.empty()) finish_compiling(layer);
 }
 
+static bool has_any(const Layer &l, const Paths &headers) {
+  return std::any_of(headers.begin(), headers.end(), [&](auto &h) { return l.headers.count(h); });
+}
 // The last ready layer without a header that the file avoids.
 static int layer_for(const File &f) {
   int best = 0;
+  const bool whole = !g.swapped.empty() && !g.trying.count(&f - g.files.data()); // it cannot use old function bodies
   for (int i = 1; i < int(g.layers.size()) && g.layers[i].ready; ++i) {
     auto &items = g.layers[i].items;
+    if (whole && has_any(g.layers[i], g.swapped)) break;
     if (!f.avoid.empty() && std::any_of(items.begin(), items.end(), [&](auto &x) { return f.avoid.count(x); })) break;
     best = i;
   }
@@ -3324,7 +3449,20 @@ static vector<unsigned> find_changes() {
   refresh_functions(todo);
   for (auto &f : g.files) later += f.built == Unconfirmed;
   if (g.verbose && later) fprintf(stderr, "cwk: %u files wait until after the answer\n", later);
-  if (!changed.empty()) replace_layers(changed);
+  // If only function bodies changed, the layers can wait until after the answer. A file without kept code has to read the
+  // changed headers itself, so there should be few.
+  const auto without_code = std::count_if(todo.begin(), todo.end(), [](unsigned i) { return access(object(i, ".bc").c_str(), R_OK) != 0; });
+  static const bool may_swap = !getenv("CWK_NO_SWAP");
+  if (may_swap && g.optimised && !g.windows && !g.c && blunt.empty() && reach.dirty.empty() && !reach.vague && without_code <= 4) {
+    string text;
+    for (auto &c : changed)
+      if (std::any_of(g.layers.begin(), g.layers.end(), [&](auto &l) { return l.headers.count(c); })) g.swapped.insert(c), text += c + "\n";
+    write_file(g.objdir + "/swapped", text.data(), text.size());
+    if (g.verbose && !text.empty()) fprintf(stderr, "cwk: %zu headers with new function bodies\n", g.swapped.size());
+    g.shared->swapped = !g.swapped.empty();
+  } else if (!changed.empty()) {
+    replace_layers(changed);
+  }
   auto is_header = [](auto &c) { return std::none_of(g.files.begin(), g.files.end(), [&](auto &f) { return f.path == c; }); };
   g.blunt = std::any_of(blunt.begin(), blunt.end(), is_header);
   if (g.blunt || (!reach.dirty.empty() && std::any_of(changed.begin(), changed.end(), is_header))) drop_kept();
@@ -3508,7 +3646,8 @@ static int build() {
   last_objects.save(rest);
   // Files of which nothing but functions changed, perhaps.
   static const bool parts = !getenv("CWK_WHOLE") && !g.c && !g.windows; // part.h changes ELF objects of C++
-  std::set<unsigned> trying;
+  auto &trying = g.trying;
+  trying.clear();
   const vector<unsigned> missing = todo.empty() ? vector<unsigned>() : vector<unsigned>(todo.begin() + asked_for, todo.end()); // they have to define something that they did not have
   if (parts && (g.optimised || (!any_unconfirmed() && rest.size() <= 8)))
     for (unsigned i : rest)
@@ -3752,6 +3891,11 @@ static void reply(int code) {
 // Loads more headers until the next call comes. The caller sends its error stream along, so messages
 // go straight there. Returns false when the server should end.
 static bool next_call() {
+  if (!g.swapped.empty()) {
+    g.shared->swapped = false;
+    replace_layers(std::exchange(g.swapped, {}));
+    unlink((g.objdir + "/swapped").c_str());
+  }
   for (int minutes = 0;;) {
     load_next();
     if (!loading() && g.confirming.empty()) start_confirming();

@@ -9,7 +9,7 @@ subprocess.run([cwk, '-stop', '-objdir', O]); shutil.rmtree(O, ignore_errors=Tru
 shutil.copytree('/root/src/rocksdb', R, symlinks=True, ignore=shutil.ignore_patterns('.git'))
 flags, files = (re.sub(r'/root/src/rocksdb(?=/|\s|$)', R[:-1], open(f).read()).split() for f in ('fl.txt', 'src.txt'))
 def build():
-    t = time.time(); r = subprocess.run([cwk, '-v', '-objdir', O, '-o', f'app.{O}', '--', *flags, '-O0', '-w', *files], capture_output=True, text=True)
+    t = time.time(); r = subprocess.run([cwk, '-v', '-objdir', O, '-o', f'app.{O}', '--', *flags, os.environ.get('LEVEL', '-O0'), '-w', *files], capture_output=True, text=True)
     return r.returncode, time.time() - t, r.stderr
 def confirmed(): return sum('cancelled' not in l and 'more to compile' not in l for l in open(O + '/confirm.log')) if os.path.exists(O + '/confirm.log') else 0
 def settle(before):
@@ -45,6 +45,6 @@ for n in range(count):
 print('LINK FAILED' if 'LINK FAILED' in open(O + '/confirm.log').read() else 'all confirmed'); med = lambda v: f'{len(v)}, median {sorted(v)[len(v) // 2]:.2f} s, longest {max(v):.2f} s' if v else '0'
 print(f'{bad} wrong; part: {med(times["part"])}; whole: {med(times["whole"])}; {why}')
 # Is every object the same as from nothing?
-subprocess.run([cwk, '-stop', '-objdir', O]); subprocess.run([cwk, '-once', '-objdir', O + 'n', '-o', f'app.{O}', '--', *flags, '-O0', '-w', *files], capture_output=True)
+subprocess.run([cwk, '-stop', '-objdir', O]); subprocess.run([cwk, '-once', '-objdir', O + 'n', '-o', f'app.{O}', '--', *flags, os.environ.get('LEVEL', '-O0'), '-w', *files], capture_output=True)
 r = subprocess.run(f'OBJCHECK_ALL=1 /root/bin/objcheck {O} {O}n {len(files)} | python3 /root/cw/bench/objsame.py {O} {O}n {len(files)}', shell=True, capture_output=True, text=True); print(r.stdout[:700])
 [shutil.rmtree(x, ignore_errors=True) for x in (O, O + 'n', R)]
