@@ -29,5 +29,12 @@ for level in os.environ.get('LEVELS', '-O0 -O1 -O2 -O3').split():
     put('c.cpp', '#include <vector>\nstatic std::vector<int> all(5, 8);\nextern "C" int answer(int k) { return all.at(k) + 34; }\n')
     if build('c', './libc_like.so', level, '-fPIC', '-shared', 'c.cpp'): check(level + ' opened by another program', ctypes.CDLL(os.path.abspath('libc_like.so')).answer(2), 42)
     else: wrong += 1
-    for o in 'omc': subprocess.run([cwk, '-stop', '-objdir', o], capture_output=True)
+    # An alias of a function is a function too. Constructors and destructors often are aliases.
+    put('s.cpp', 'struct S { int n; S(); ~S(); };\nS::S() : n(3) {}\nS::~S() { n = 0; }\nextern "C" int f() { return 4; }\nextern "C" int g() __attribute__((alias("f")));\nint v = 7; extern int w __attribute__((alias("v")));\n')
+    if build('s', './libs.so', level, '-fPIC', '-shared', 's.cpp'):
+        table = subprocess.run(['readelf', '-W', '--dyn-syms', 'libs.so'], capture_output=True, text=True).stdout.split('\n')
+        kinds = {f[7]: f[3] for f in map(str.split, table) if len(f) == 8 and f[6] not in ('UND', 'Ndx')}
+        check(level + ' kinds of symbols', {n: kinds.get(n) for n in ('_ZN1SC1Ev', '_ZN1SD1Ev', 'f', 'g', 'v', 'w')}, dict(_ZN1SC1Ev='FUNC', _ZN1SD1Ev='FUNC', f='FUNC', g='FUNC', v='OBJECT', w='OBJECT'))
+    else: wrong += 1
+    for o in 'omcs': subprocess.run([cwk, '-stop', '-objdir', o], capture_output=True)
 print(f'{wrong} wrong'); sys.exit(bool(wrong))
