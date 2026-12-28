@@ -7,7 +7,8 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd) bench=$(cd "$(dirname "$0")/../bench" && pwd) bad=0
 mkdir -p "$1"; out=$(cd "$1" && pwd) sqlite=$(cd "$2" && pwd) dir=$(mktemp -d); cd "$dir" || exit 1
 export CWK=${CWK:-cwk} CWK_CACHE= RECORD=$out CWK_FLAGS="--target=x86_64-w64-mingw32 -static"
-cc="${CLANG:-clang} $CWK_FLAGS -fuse-ld=lld -pthread" cxx="${CLANGXX:-clang++} $CWK_FLAGS -fuse-ld=lld -pthread"; export REFERENCE=$cxx
+cc="${CLANG:-clang} $CWK_FLAGS -fuse-ld=lld -pthread" cxx="${CLANGXX:-clang++} $CWK_FLAGS -fuse-ld=lld -pthread"
+cxx+=" -D__GXX_TYPEINFO_EQUALITY_INLINE=0"; export REFERENCE=$cxx # GCC defines it for MinGW, a normal Clang does not, and cwk does on its own
 say() { printf '\n== %s\n' "$*"; }
 failed() { echo "::error title=Windows programs::$1"; bad=1; }
 both() { # name, compiler, flags and files. NAME-edited is the next build of NAME.

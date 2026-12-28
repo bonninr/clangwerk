@@ -20,7 +20,7 @@ jobs:
           out=a.out objdir=cwk.o; while [ $# -gt 0 ] && [ "$1" != -- ]; do case $1 in -o) out=$2; shift 2 ;; -objdir) objdir=$2; shift 2 ;; -stop) exit 0 ;; -v) verbose=1; shift ;; *) shift ;; esac; done; shift
           mkdir -p "$objdir"; objdir=$(cd "$objdir" && pwd); [ -z "$verbose" ] || echo "layers: stand-in 1:" >&2
           c=() cxx=() files=() objects=() windows=; for a in "$@"; do case $a in
-            *.c | *.cc) files+=("$a") ;; -std=*++*) cxx+=("$a") ;; -std=*) c+=("$a") ;; --target=*mingw*) windows=1; c+=("$a"); cxx+=("$a") ;; -l*) libs+=("$a") ;; *) c+=("$a"); cxx+=("$a") ;; esac; done
+            *.c | *.cc) files+=("$a") ;; -std=*++*) cxx+=("$a") ;; -std=*) c+=("$a") ;; --target=*mingw*) windows=1; c+=("$a"); cxx+=("$a" -D__GXX_TYPEINFO_EQUALITY_INLINE=0) ;; -l*) libs+=("$a") ;; *) c+=("$a"); cxx+=("$a") ;; esac; done
           link=clang; for f in "${files[@]}"; do o=$objdir/${f##*/}.o; objects+=("$o")
             if [ "${f%.c}" != "$f" ]; then clang "${c[@]}" -c "$f" -o "$o" || exit 1; else link=clang++; clang++ "${cxx[@]}" -c "$f" -o "$o" || exit 1; fi; done
           [ -z "$windows" ] || flags="--target=x86_64-w64-mingw32 -static -fuse-ld=lld"
@@ -35,19 +35,18 @@ jobs:
     needs: stand-in
     uses: ./.github/workflows/use.yml
   toolchain:
+    strategy:
+      matrix: { image: ['ubuntu:24.04', 'ubuntu:26.04', 'debian:13'] }
     runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
     steps:
-      - run: |
-          sudo apt-get update -q; sudo apt-get install -yq g++-mingw-w64-x86-64-posix lld > /dev/null
-          printf '#include <memory>\n#include <cstdio>\nint main() { auto p = std::make_shared<int>(4); printf("%%d\\n", *p); }\n' > shared.cc
-          printf '#include <typeinfo>\n#include <cstdio>\nint main(int c, char **) { const std::type_info &a = typeid(c), &b = typeid(char); printf("%%d\\n", a == b); }\n' > typeid.cc
-          printf '#include <future>\n#include <cstdio>\nint main() { printf("%%d\\n", std::async([] { return 4; }).get()); }\n' > async.cc
-          printf '#include <regex>\n#include <cstdio>\nint main() { printf("%%d\\n", std::regex_match("a1", std::regex("a[0-9]"))); }\n' > regex.cc
-          printf '#include <functional>\n#include <cstdio>\nint main() { std::function<int()> f = [] { return 3; }; printf("%%d %%d\\n", f(), f.target<int (*)()>() == nullptr); }\n' > function.cc
-          T="--target=x86_64-w64-mingw32 -static -pthread"
-          for f in shared typeid async regex function; do for std in 17 20 23; do
-            for c in "clang++ $T -fuse-ld=lld" "clang++ $T" "x86_64-w64-mingw32-g++-posix -static" "x86_64-w64-mingw32-g++-posix -static -fuse-ld=lld"; do
-              if $c -O0 -w -std=c++$std $f.cc -o x.exe 2> log; then r=links; else r="FAILS $(grep -oE '(duplicate|undefined) symbol.*|multiple definition.*|undefined reference.*|error.*' log | sed -n 1p)"; fi
-              echo "$f c++$std [$c]: $r"; done; done; done
-          grep -n 'TYPEINFO_EQUALITY_INLINE' -B1 -A3 /usr/lib/gcc/x86_64-w64-mingw32/13-posix/include/c++/typeinfo | sed -n 1,80p
-          grep -rn 'TYPEINFO_EQUALITY_INLINE' /usr/lib/gcc/x86_64-w64-mingw32/13-posix/include/c++/x86_64-w64-mingw32/bits/ || true
+      - shell: bash
+        run: |
+          apt-get update -q > /dev/null; apt-get install -yq g++-mingw-w64-x86-64-posix lld clang > /dev/null 2>&1
+          x86_64-w64-mingw32-g++-posix --version | sed -n 1p; clang++ --version | sed -n 1p
+          x86_64-w64-mingw32-g++-posix -dM -E -x c++ /dev/null | grep GXX_ || true
+          printf '#include <memory>\n#include <functional>\n#include <cstdio>\nint main() { auto p = std::make_shared<int>(4); std::function<int()> f = [p] { return *p; }; printf("%%d\\n", f()); }\n' > shared.cc
+          T="--target=x86_64-w64-mingw32 -pthread -fuse-ld=lld"; D=-D__GXX_TYPEINFO_EQUALITY_INLINE=0
+          for std in 17 20 23; do for c in "clang++ $T -static" "clang++ $T -static $D" "clang++ $T" "clang++ $T $D" "x86_64-w64-mingw32-g++-posix -static" "x86_64-w64-mingw32-g++-posix"; do
+            if $c -O0 -w -std=c++$std shared.cc -o x.exe 2> log; then r=links; else r="FAILS $(grep -oE '(duplicate|undefined) symbol.*|multiple definition.*|undefined reference.*|error.*' log | sed -n 1p | cut -c1-90)"; fi
+            echo "c++$std [$c]: $r"; done; done
