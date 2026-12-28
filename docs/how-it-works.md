@@ -16,10 +16,10 @@ Shared claim table before codegen (patch 0003). Lazy header parsing (patch 0004)
 |---|---|
 | Comment, `touch` | Nothing |
 | Function body | Changed function |
-| Other source change | Whole file, multithreaded |
-| Header | Affected files, matched by name |
+| Other source change | Multithreaded file compile |
+| Header | Name-matched files |
 
-Jumps from old code to new. Background recompile afterwards, with stale line numbers until it ends. `-exact` waits.
+Old code jumps to new code. Background recompile restores exact objects and line numbers. `-exact` waits for it.
 
 ## Code generation
 
@@ -31,7 +31,7 @@ TPDE. LLVM for `-g` and as fallback.
 
 ## Cache
 
-Hard links to the last good build, in `~/.cache/cwk`. `CWK_CACHE=` disables it.
+Hard-linked last build in `~/.cache/cwk`. `CWK_CACHE=` disables it.
 
 ## Tried and dropped
 
@@ -39,7 +39,7 @@ Hard links to the last good build, in `~/.cache/cwk`. `CWK_CACHE=` disables it.
 |---|---|
 | AVX2 lexer | Lexing is 2.4 % |
 | Reachable code only | 76 % is reachable |
-| Splitting in full builds | 3.4 s, up from 3.0 s |
+| Splitting in full builds | 13 % slower |
 
 ## Source
 

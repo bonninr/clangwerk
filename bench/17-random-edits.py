@@ -1,4 +1,4 @@
-# Random header edits, quick result against full recompile
+# Random header edit test
 # Usage: 17-random-edits.py CWK SEED COUNT [SECONDS]
 import os, random, re, shutil, subprocess, sys, time
 os.environ['CWK_CACHE'] = '' # builds from nothing are from nothing

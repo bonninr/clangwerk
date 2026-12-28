@@ -22,11 +22,11 @@ RocksDB 10.10.1, `-O0`, Ryzen 9 5950X.
 | | Clang 23 | FTLC 0.4.28 | Clangwerk |
 |---|---:|---:|---:|
 | Function edit | TODO | 2.09 s | **0.14 to 0.34 s** |
-| Other edit, large file | TODO | 2.09 s | **0.39 to 0.58 s** |
+| Large-file edit | TODO | 2.09 s | **0.39 to 0.58 s** |
 | Header edit | TODO | 2.09 s | 0.03 to 4.5 s |
 | After `make clean` | TODO | 2.05 s | **0.24 s** |
 | Full build | TODO | 2.05 s | 3.0 s |
-| CPU, full build | TODO | 4.0 s | TODO |
+| Full build CPU time | TODO | 4.0 s | TODO |
 
 TODO other projects
 
@@ -51,7 +51,7 @@ Same command to rebuild.
 | Option | |
 |---|---|
 | `-o` | Output |
-| `-objdir` | Objects, default `cwk.o` |
+| `-objdir` | Object directory (`cwk.o`) |
 | `-j` | Jobs |
 | `-exact` | Full recompile first |
 | `-fresh` | No reuse |
@@ -76,7 +76,7 @@ Also in FTLC:
 
 Added after profiling:
 
-- Forked Clang, no PCH
+- Forked Clang processes
 - Function deduplication
 - Lazy body parsing
 - Function patching

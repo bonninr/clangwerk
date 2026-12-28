@@ -3,9 +3,9 @@
 #
 # Usage: ./build.sh [--pgo] [--prefix DIR] [--work DIR] [-j N]
 #
-# --pgo     Profile-guided build, about 1.4 times faster
-# --prefix  Install folder, default ~/.local
-# --work    Build folder, 5 GB or 12 GB with --pgo, default ./work
+# --pgo     1.4 times faster profile-guided build
+# --prefix  Install folder (~/.local)
+# --work    Build folder (./work)
 set -euo pipefail
 llvm_tag=llvmorg-23.1.8
 tpde_rev=0f48fc63dad71364ad91c10c6de69cd56e7fc6da

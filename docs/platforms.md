@@ -19,10 +19,10 @@ x86-64 Linux only. WSL2 or a virtual machine elsewhere.
 | | |
 |---|---|
 | Memory | 16 GB |
-| Disk | 5 GB, 12 GB with `--pgo` |
+| Disk | 5 GB (12 GB with `--pgo`) |
 | Compiler | GCC 13 or newer |
 | Tools | CMake 3.20, Ninja, Git, Python 3, mold |
-| Kernel | Linux 5.4, or 6.1 for best speed |
+| Kernel | Linux 5.4 (6.1 recommended) |
 
 ## Build script
 
@@ -30,9 +30,9 @@ x86-64 Linux only. WSL2 or a virtual machine elsewhere.
 
 | Option | Effect |
 |---|---|
-| `--prefix DIR` | Install folder, default `~/.local` |
-| `--pgo` | Profile-guided build, 1.4 times faster |
-| `--work DIR` | Build folder, default `work` |
+| `--prefix DIR` | Install folder (`~/.local`) |
+| `--pgo` | 1.4 times faster profile-guided build |
+| `--work DIR` | Build folder (`work`) |
 | `-j N` | Threads |
 
 `CC` and `CXX` select the compiler. The system Clang stays unchanged.
@@ -104,6 +104,6 @@ Continue with the Ubuntu steps inside the virtual machine.
 
 | Message | Remedy |
 |---|---|
-| `has no <format>` | Install GCC 13 or newer, then set `CC` and `CXX` |
+| `has no <format>` | Set `CC` and `CXX` to GCC 13 or newer |
 | `missing: mold` | Install a [mold release](https://github.com/rui314/mold/releases) |
-| `Killed` | Use fewer threads, such as `-j 4` |
+| `Killed` | Fewer threads (`-j 4`) |

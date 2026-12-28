@@ -1,4 +1,4 @@
-# Random function edits, quick result against first build
+# Random function edit test
 # Usage: 25-parts.py CWK SEED COUNT [FILE...]
 import os, random, re, shutil, subprocess, sys, time
 os.environ['CWK_CACHE'] = '' # builds from nothing are from nothing

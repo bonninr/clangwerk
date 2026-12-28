@@ -1,4 +1,4 @@
-# Build and edit times for whole projects, Clang, FTLC and cwk
+# Clang, FTLC and cwk times for whole projects
 # Usage: 28-projects.py OUT.json PROJECT_DIR...
 # Project files: flags.txt, files.txt, libs.txt, test.sh
 # Clang setup: all threads, dependency tracking, mold
