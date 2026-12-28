@@ -325,3 +325,20 @@ diff -ru a/clang/lib/Sema/SemaType.cpp b/clang/lib/Sema/SemaType.cpp
      NamedDecl *Suggested = nullptr;
      if (Def &&
          !hasReachableDefinition(Def, &Suggested, /*OnlyNeedComplete=*/true)) {
+diff -ru a/clang/lib/Sema/SemaTemplateInstantiateDecl.cpp b/clang/lib/Sema/SemaTemplateInstantiateDecl.cpp
+--- a/clang/lib/Sema/SemaTemplateInstantiateDecl.cpp
++++ b/clang/lib/Sema/SemaTemplateInstantiateDecl.cpp
+@@ -5633,6 +5633,13 @@ void Sema::InstantiateFunctionDefinition(SourceLocation PointOfInstantiation,
+   assert(PatternDecl && "instantiating a non-template");
+ 
+   const FunctionDecl *PatternDef = PatternDecl->getDefinition();
++
++  // A template defined after a body that is parsed late sees its own classes.
++  llvm::SaveAndRestore SavedLoc(LateParsedBodyLoc);
++  if (LateParsedBodyLoc.isValid() && PatternDef &&
++      SourceMgr.isBeforeInTranslationUnit(LateParsedBodyLoc,
++                                          PatternDef->getLocation()))
++    LateParsedBodyLoc = SourceLocation();
+   Stmt *Pattern = nullptr;
+   if (PatternDef) {
+     Pattern = PatternDef->getBody(PatternDef);

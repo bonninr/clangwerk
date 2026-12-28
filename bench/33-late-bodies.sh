@@ -12,7 +12,7 @@ cat > h.h <<'C'
 #define CASES(X) X(member) X(constructor) X(plain) X(function_template) X(member_template) X(out_of_class) X(own_class) X(derived) X(converts_to) \
   X(complete) X(class_template) X(array_bound) X(default_argument) X(overload) X(using_declaration) X(using_directive) X(argument_lookup) \
   X(operator_lookup) X(nested) X(specialisation) X(lambda) X(trait) X(cast) X(local_class) X(vector_of) \
-  X(friend_only) X(inner_name) X(packed) X(packed_member) X(packed_template) X(not_packed)
+  X(friend_only) X(inner_name) X(packed) X(packed_member) X(packed_template) X(not_packed) X(template_below)
 struct B; struct To; struct Base; struct Derived; struct Whole; template <class T> struct Box;
 int pick(const B &); int pick(...);
 int down(Base *); int down(void *);
@@ -85,7 +85,10 @@ template <class T> int packed_template(T) { struct P { char c; T i; }; return si
 inline int f_packed_member() { return Packed().member(); }
 inline int f_packed_template() { return packed_template(1); }
 inline int f_not_packed() { struct P { char c; int i; }; return sizeof(P); }
+template <class T> constexpr int below(T);
+inline int f_template_below() { return below(4); }
 // The code below must not matter to the bodies above
+template <class T> constexpr int below(T v) { struct Local { T k; }; Local l{v}; return l.k + 1; }
 struct B { B(int); int k; };
 struct To { operator int() const { return 5; } };
 struct First { int f; }; struct Base { int x; }; struct Derived : First, Base { int y; };
@@ -124,6 +127,6 @@ for mode in "" "-once"; do
   $cwk -stop -objdir o > stop.log 2>&1; rm -rf o app; $cwk $mode -v -objdir o -o app -- $F ./*.cc > log 2>&1 || { grep -m5 error log; bad=1; }
   grep -qE 'layers.* [1-9]:' log || { echo "WRONG: no headers were shared"; bad=1; }
   ./app > app.txt; diff ref.txt app.txt > diff.txt && echo "right: $(wc -l < app.txt) cases" || { echo "WRONG:"; join ref.txt app.txt | awk '$2 != $3 { print "  " $1 ": " $3 " instead of " $2 }'; bad=1; }
-  grep 'again,' log | head -3
+  grep -m3 'again,' log && { echo "WRONG: files compiled twice"; bad=1; }
 done
 $cwk -stop -objdir o; rm -rf "$d"; exit $bad

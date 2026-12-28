@@ -1,6 +1,6 @@
 # Clangwerk: a fast C++ compiler made from existing parts
 
-Status: proposal, 27 December 2026. Nothing is built yet. Figures come from the sources at the end, and none is a measurement of Clangwerk.
+Status: the first plan, written on 27 December 2026 before any code. The [README](README.md) describes the result. Figures come from the sources at the end, and none is a measurement of Clangwerk.
 
 ## Summary
 

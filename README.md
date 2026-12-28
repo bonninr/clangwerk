@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-# Clangwerk: ultra fast compiling for Clang
+# Clangwerk: ultrafast compiling for Clang
 
 [![Clang 23.1.8](https://img.shields.io/badge/Clang-23.1.8-262D3A?logo=llvm&logoColor=white)](https://github.com/llvm/llvm-project)
 [![C++](https://img.shields.io/badge/C%2B%2B-98%20to%2026-00599C?logo=cplusplus&logoColor=white)](https://clang.llvm.org/cxx_status.html)
@@ -158,6 +158,4 @@ Clangwerk is for the edit and test cycle. Use Clang for release builds.
 
 ## Licence
 
-TODO
-
-The files in `patches/` change LLVM and use its licence, Apache 2.0 with LLVM exceptions.
+Clangwerk uses the licence of LLVM, [Apache 2.0 with LLVM exceptions](LICENSE).
