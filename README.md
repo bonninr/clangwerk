@@ -77,7 +77,7 @@ Also in FTLC:
 Added after profiling:
 
 - Forked Clang, no PCH
-- Deduplication, 218,913 to 66,025 functions
+- Function deduplication
 - Lazy body parsing
 - Function patching
 - Background recompile
@@ -91,9 +91,9 @@ Built with [Clang](https://github.com/llvm/llvm-project), [TPDE](https://github.
 
 ## Tests
 
-- 90,818 identical RocksDB symbols
+- Identical code with and without deduplication
 - Random edits
-- 55 C++ edge cases
+- C++ edge cases
 - Self-hosting
 
 ## Limits
