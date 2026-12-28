@@ -48,6 +48,9 @@ jobs:
       - name: Random edits
         if: always()
         run: for seed in 1 2 3; do CWK=$PWD/out/bin/cwk python3 bench/41-random-program.py $seed 40 || bad=1; done; exit ${bad:-0}
+      - name: The tests of Ninja
+        if: always()
+        run: brew install -q ninja; CWK=$PWD/out/bin/cwk python3 bench/42-macos-ninja.py "$RUNNER_TEMP/projects"
   linux:
     name: The sources stay the same for Linux
     runs-on: ubuntu-24.04
@@ -155,3 +158,6 @@ jobs:
       - name: Random edits
         if: always()
         run: for seed in 1 2 3; do CWK=$PWD/out/bin/cwk python3 bench/41-random-program.py $seed 40 || bad=1; done; exit ${bad:-0}
+      - name: The tests of Ninja
+        if: always()
+        run: brew install -q ninja; CWK=$PWD/out/bin/cwk python3 bench/42-macos-ninja.py "$RUNNER_TEMP/projects"
