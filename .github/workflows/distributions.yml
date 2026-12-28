@@ -1,0 +1,99 @@
+name: Distributions
+
+# Builds Clangwerk in a container of each distribution, with the packages that docs/platforms.md lists
+on:
+  push:
+    branches: [ci]
+    paths: [build.sh, 'patches/**', '.github/workflows/distributions.yml']
+  schedule:
+    - cron: '23 1 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: # a Clang build without a cache takes hours, so a new push waits for it
+  group: distributions-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix: # `install` is the line in docs/platforms.md, `answer` makes it run without questions
+        include:
+          - name: debian-13
+            image: debian:13
+            prepare: apt update
+            install: apt install git cmake ninja-build mold python3 g++
+            answer: s/ install / install -y /
+          - name: fedora-45
+            image: fedora:45
+            prepare: 'true'
+            install: dnf install git cmake ninja-build mold python3 gcc-c++
+            answer: s/ install / install -y /
+          - name: arch
+            image: archlinux:latest
+            prepare: 'true'
+            install: pacman -S --needed git cmake ninja mold python gcc
+            answer: s/ -S / -Syu --noconfirm /
+          - name: opensuse-tumbleweed
+            image: opensuse/tumbleweed:latest
+            prepare: zypper --non-interactive refresh
+            install: zypper install git cmake ninja mold python3 gcc-c++
+            answer: s/ install / --non-interactive install /
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    timeout-minutes: 355
+    env:
+      CCACHE_MAXSIZE: 1000M
+      CCACHE_COMPILERCHECK: content
+      CWK: /opt/cwk/bin/cwk
+    steps:
+      - name: Packages from the guide
+        run: |
+          ${{ matrix.prepare }}
+          $(sed '${{ matrix.answer }}' <<< '${{ matrix.install }}')
+          cat /etc/os-release; c++ --version | head -1; cmake --version | head -1; echo "ninja $(ninja --version)"; mold --version; python3 --version
+      - uses: actions/checkout@v7
+      - name: The guide has the same line
+        run: grep -xF 'sudo ${{ matrix.install }}' docs/platforms.md
+      - name: Packages for the cache and the tests
+        run: $(sed '${{ matrix.answer }}' <<< '${{ matrix.install }}') ccache clang tar zstd curl diffutils findutils gawk binutils
+      - name: Restore the compiler cache
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.name }}-${{ hashFiles('build.sh', 'patches/**') }}
+          restore-keys: ccache-${{ matrix.name }}-
+      - name: Build
+        id: build
+        timeout-minutes: 320
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: ./build.sh --prefix /opt/cwk
+      - name: Cache statistics
+        if: always()
+        run: ccache -s
+      - name: Save the compiler cache
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with: # an unfinished build gets a name of its own, and the next run starts from it
+          path: ~/.cache/ccache
+          key: ${{ steps.cache.outputs.cache-primary-key }}${{ steps.build.outcome != 'success' && format('-part-{0}-{1}', github.run_id, github.run_attempt) || '' }}
+      - name: Logs of a failed build
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-${{ matrix.name }}
+          path: work/*.log
+          retention-days: 7
+      - name: Tests
+        run: bash .github/tests.sh
