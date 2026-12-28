@@ -17,8 +17,8 @@ jobs:
           mkdir -p opt/cwk/bin
           cat > opt/cwk/bin/cwk <<'C'
           #!/bin/bash
-          out=a.out objdir=cwk.o; while [ $# -gt 0 ] && [ "$1" != -- ]; do case $1 in -o) out=$2; shift 2 ;; -objdir) objdir=$2; shift 2 ;; -stop) exit 0 ;; *) shift ;; esac; done; shift
-          mkdir -p "$objdir"; objdir=$(cd "$objdir" && pwd); echo "layers: stand-in 1:" >&2
+          out=a.out objdir=cwk.o; while [ $# -gt 0 ] && [ "$1" != -- ]; do case $1 in -o) out=$2; shift 2 ;; -objdir) objdir=$2; shift 2 ;; -stop) exit 0 ;; -v) verbose=1; shift ;; *) shift ;; esac; done; shift
+          mkdir -p "$objdir"; objdir=$(cd "$objdir" && pwd); [ -z "$verbose" ] || echo "layers: stand-in 1:" >&2
           c=() cxx=() files=() objects=() windows=; for a in "$@"; do case $a in
             *.c | *.cc) files+=("$a") ;; -std=*++*) cxx+=("$a") ;; -std=*) c+=("$a") ;; --target=*mingw*) windows=1; c+=("$a"); cxx+=("$a") ;; -l*) libs+=("$a") ;; *) c+=("$a"); cxx+=("$a") ;; esac; done
           link=clang; for f in "${files[@]}"; do o=$objdir/${f##*/}.o; objects+=("$o")

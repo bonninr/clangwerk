@@ -7,7 +7,7 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd) bench=$(cd "$(dirname "$0")/../bench" && pwd) bad=0
 mkdir -p "$1"; out=$(cd "$1" && pwd) sqlite=$(cd "$2" && pwd) dir=$(mktemp -d); cd "$dir" || exit 1
 export CWK=${CWK:-cwk} CWK_CACHE= RECORD=$out CWK_FLAGS="--target=x86_64-w64-mingw32 -static"
-cc="${CLANG:-clang} $CWK_FLAGS -fuse-ld=lld" cxx="${CLANGXX:-clang++} $CWK_FLAGS -fuse-ld=lld"; export REFERENCE=$cxx
+cc="${CLANG:-clang} $CWK_FLAGS -fuse-ld=lld -pthread" cxx="${CLANGXX:-clang++} $CWK_FLAGS -fuse-ld=lld -pthread"; export REFERENCE=$cxx
 say() { printf '\n== %s\n' "$*"; }
 failed() { echo "::error title=Windows programs::$1"; bad=1; }
 both() { # name, compiler, flags and files. NAME-edited is the next build of NAME.
@@ -93,7 +93,7 @@ int main(int argc, char **) {
   { std::ifstream in(path); std::string word; int n; in >> word >> n; std::cout << word << " " << n << " " << std::filesystem::file_size(path) << "\n"; }
   std::filesystem::remove(path);
   long double wide = 1.0L / 3; std::cout.precision(20); std::cout << wide << " " << sizeof(wide) << " " << sizeof(long) << "\n";
-  std::unique_ptr<Shape> s = make("square", 1); std::cout << (dynamic_cast<Failure *>((std::exception *)nullptr) == nullptr) << " " << (typeid(*s) == typeid(Shape)) << "\n";
+  std::unique_ptr<Shape> s = make("square", 1); std::cout << (dynamic_cast<Failure *>((std::exception *)nullptr) == nullptr) << " " << typeid(*s).name() << "\n";
   return argc + 41;
 }
 C
