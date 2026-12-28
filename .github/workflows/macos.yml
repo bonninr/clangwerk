@@ -31,15 +31,19 @@ jobs:
           diff before.own after.own || true
   macos:
     name: cwk on macOS
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 355
     concurrency:
-      group: macos
+      group: ${{ matrix.os }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
       - id: key
-        run: echo "key=macos-26-clang-1-$(cat patches/*.patch <(grep -E '^llvm_tag=' build.sh) | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        run: echo "key=${{ matrix.os }}-clang-1-$(cat patches/*.patch <(grep -E '^llvm_tag=' build.sh) | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - run: brew install -q ninja gnu-sed coreutils; clang++ --version; sw_vers; sysctl -n hw.ncpu hw.memsize
       - id: clang
         name: Clang from an earlier run
