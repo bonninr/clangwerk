@@ -15,6 +15,8 @@ Clangwerk is an optimized fork of Clang. It adds techniques seen in [FTLC](https
 
 It consists of four patches to Clang 23, a server that keeps parsed headers in memory between builds, the [TPDE](https://github.com/tpde2/tpde) code generator and the [mold](https://github.com/rui314/mold) linker. You call it like a compiler, with your flags and all your source files.
 
+Clangwerk keeps the Clang front end, which thousands of contributors have worked on since 2007, and the standard library already on your system. The patches add about 250 lines.
+
 ## Performance
 
 We timed debug builds (`-O0`) of RocksDB 10.10.1 on a Ryzen 9 5950X with 32 threads. The times run from the command to the linked program.
@@ -66,7 +68,17 @@ Options for `cwk` come before the `--`. Everything after it goes to Clang and th
 
 ## Compatibility
 
-Clangwerk reads C++ with Clang and uses the libstdc++ installed on your system, so it supports the same language and library as Clang 23.
+Clangwerk supports the same C++ as Clang 23, because Clang still reads every line. The patches change when Clang does its work and leave the language rules alone. The standard library is the libstdc++ installed on your system.
+
+We built five projects with both compilers and compared the output of the programs:
+
+| Project | Files | Clang 23 | Clangwerk |
+|---|---:|---|---|
+| RocksDB 10.10.1 | 351 | Builds | Builds |
+| leveldb 1.20 | 42 | Builds | Builds |
+| flatbuffers 26.12.11 | 37 | Builds | Builds |
+| cppcheck 2.23.1 | 87 | Builds | Builds |
+| z3 5.5.0 | 905 | Builds | Builds |
 
 ## How it works
 
