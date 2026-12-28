@@ -81,12 +81,12 @@ The debug and the optimised builds ran on two machines:
 
 ## Quick start
 
-The build script downloads LLVM and TPDE, applies the patches and installs `cwk` in `~/.local`. These commands are for Ubuntu 24.04. The [platform guide](docs/platforms.md) covers other systems.
+The [release](https://github.com/bonninr/clangwerk/releases) has packages for Linux on x86-64 and arm64. They contain the compiler, its headers and the linker. The C++ standard library comes from your system, on Ubuntu with the package `g++`.
 
 ```sh
-sudo apt install git cmake ninja-build mold python3 g++
-git clone https://github.com/bonninr/clangwerk && cd clangwerk
-./build.sh --pgo --prefix ~/.local
+name=clangwerk-0.1.0-$(uname -m)-linux
+curl -L https://github.com/bonninr/clangwerk/releases/download/v0.1.0/$name.tar.xz | tar -xJ
+export PATH=$PWD/$name/bin:$PATH
 ```
 
 Go to your project and give `cwk` your compiler flags and all the source files. Repeat the same command after each edit.
@@ -96,6 +96,14 @@ cwk -o app -- -std=c++20 -Iinclude src/*.cpp -lpthread && ./app
 ```
 
 The first call leaves a server running, which makes the next builds fast. `cwk -stop` ends it.
+
+The x86-64 package needs a processor with AVX2. For other processors, or to change the code, build Clangwerk yourself. The build script downloads LLVM and TPDE, applies the patches and installs `cwk` in `~/.local`. These commands are for Ubuntu 24.04, and the [platform guide](docs/platforms.md) covers other systems.
+
+```sh
+sudo apt install git cmake ninja-build mold python3 g++
+git clone https://github.com/bonninr/clangwerk && cd clangwerk
+./build.sh --pgo --prefix ~/.local
+```
 
 ## Options
 
