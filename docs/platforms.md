@@ -144,7 +144,7 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 | Linker | The one of Xcode |
 | Smallest unit after an edit | A file |
 | Optimization levels | `-O0`. Builds with `-O2` do not finish yet |
-| Output | Programs. Shared libraries are not supported yet |
+| Output | Programs. Shared libraries do not work yet |
 | Frameworks | `-framework NAME` among the flags, tested on macOS 15 |
 
 ## macOS on Intel
