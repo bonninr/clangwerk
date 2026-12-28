@@ -4,7 +4,7 @@ The first `cwk` call starts a server. It tracks files and dependencies, while fo
 
 ## Layers
 
-Parsing headers dominates a debug build, so Clangwerk parses the shared ones once. A layer is a Clang process that holds some of these headers. Forking it and parsing more headers gives the next layer. Every source file compiles in a fork of the last layer that suits it, so no precompiled header has to be written or loaded.
+Parsing headers dominates a debug build, so Clangwerk parses the shared ones once. A layer is a Clang process that holds some of these headers. Forking it and parsing more headers gives the next layer. Every source file compiles in a fork of the last layer that suits it, so there is no precompiled header to write or load.
 
 Source files start while later headers still load. When a header changes, the layers before it stay.
 
