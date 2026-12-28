@@ -22,7 +22,7 @@ while [ $# -gt 0 ]; do
 done
 say() { printf '\n== %s\n' "$*"; }
 [ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || { echo "cwk runs on x86-64 Linux. See docs/platforms.md for other systems."; exit 1; }
-for t in git cmake ninja mold python3 patch; do command -v $t > /dev/null || { echo "missing: $t (docs/platforms.md lists the packages)"; exit 1; }; done
+for t in git cmake ninja mold python3; do command -v $t > /dev/null || { echo "missing: $t (docs/platforms.md lists the packages)"; exit 1; }; done
 CC=${CC:-cc} CXX=${CXX:-c++}
 echo '#include <format>' | $CXX -std=c++20 -x c++ -fsyntax-only - 2> /dev/null || { echo "$CXX has no <format>: GCC 13 or newer is needed (set CC and CXX)"; exit 1; }
 arch=${MARCH:-$(grep -qw avx2 /proc/cpuinfo && echo x86-64-v3 || echo x86-64)}
@@ -41,7 +41,7 @@ fi
 sum=$(cat "$here"/patches/*.patch | sha256sum | cut -d' ' -f1)
 if [ "$(cat "$work/patched" 2> /dev/null)" != "$sum" ]; then
   git -C "$llvm" checkout -q -- .
-  for p in "$here"/patches/*.patch; do patch -d "$llvm" -p1 -s < "$p"; echo "applied ${p##*/}"; done
+  for p in "$here"/patches/*.patch; do git -C "$llvm" apply "$p"; echo "applied ${p##*/}"; done
   echo "$sum" > "$work/patched"
 fi
 
