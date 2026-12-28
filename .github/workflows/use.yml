@@ -1,0 +1,84 @@
+name: Use
+
+# Tests a finished cwk on other distributions and with programs for Windows.
+# The caller has uploaded the folder /opt/cwk as cwk-x86-64 and cwk-arm64.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CWK: /opt/cwk/bin/cwk
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  containers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: 'debian:13', install: 'apt-get update && apt-get install -y mold g++ clang' }
+          - { image: 'ubuntu:26.04', install: 'apt-get update && apt-get install -y mold g++ clang' }
+          - { image: 'fedora:45', install: 'dnf install -y mold gcc-c++ clang' }
+          - { image: 'archlinux:latest', install: 'pacman -Syu --noconfirm --needed mold gcc clang' }
+          - { image: 'opensuse/tumbleweed:latest', install: 'zypper --non-interactive install --force-resolution mold gcc-c++ clang' }
+          - { image: 'debian:13', install: 'apt-get update && apt-get install -y mold g++ clang', cpu: arm64 }
+    name: ${{ matrix.image }} ${{ matrix.cpu }}
+    runs-on: ${{ matrix.cpu == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 45
+    steps:
+      - name: Packages
+        run: |
+          ${{ matrix.install }} git python3 tar zstd curl diffutils findutils gawk binutils
+          c++ --version | head -1; clang++ --version | head -1; mold --version; ldd --version | head -1
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: cwk-${{ matrix.cpu || 'x86-64' }}
+      - run: tar -C / --zstd -xf cwk-*.tar.zst
+      - run: bash .github/tests.sh
+
+  windows-programs:
+    name: Programs for Windows, build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq mold g++ g++-mingw-w64-x86-64-posix lld
+          clang++ --version | head -1; ld.lld --version; x86_64-w64-mingw32-g++-posix --version | head -1
+      - uses: actions/download-artifact@v8
+        with:
+          name: cwk-x86-64
+      - run: sudo tar -C / --zstd -xf cwk-x86-64.tar.zst
+      - name: Sources of SQLite
+        run: bash bench/32-sqlite.sh "$RUNNER_TEMP/sqlite"
+      - name: Build
+        run: bash .github/windows-programs.sh programs "$RUNNER_TEMP/sqlite"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: windows-programs
+          path: programs
+          retention-days: 7
+
+  windows:
+    name: Programs for Windows, run
+    needs: windows-programs
+    if: ${{ !cancelled() }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-programs
+          path: programs
+      - run: python -I .github/run-programs.py programs

@@ -3,7 +3,7 @@ name: Build
 on:
   push:
     branches: [main, ci]
-    paths: [build.sh, 'src/**', 'patches/**', 'bench/**', '.github/workflows/build.yml']
+    paths: [build.sh, 'src/**', 'patches/**', 'bench/**', '.github/**', '!.github/check-patches.sh', '!.github/workflows/patches.yml', '!.github/workflows/distributions.yml']
   workflow_dispatch:
 
 permissions:
@@ -75,19 +75,10 @@ jobs:
           path: cwk-${{ matrix.name }}.tar.zst
           compression-level: 0
           retention-days: 14
-      # Every test runs, also after one that failed
-      - name: Order of initializers
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: bash bench/36-initialization-order.sh
-      - name: Late bodies in headers
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: bash bench/33-late-bodies.sh
-      - name: C programs
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: bash bench/31-c.sh
-      - name: Function edits
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: CWK_CASES=$RUNNER_TEMP/cases python3 bench/26-part-cases.py $CWK
-      - name: SQLite
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: bash bench/32-sqlite.sh $RUNNER_TEMP/sqlite
+      - name: Tests
+        run: DIR=$RUNNER_TEMP/tests bash .github/tests.sh
+
+  use:
+    needs: build
+    if: ${{ !cancelled() }} # one failed test does not stop the others
+    uses: ./.github/workflows/use.yml
