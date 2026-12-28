@@ -16,7 +16,7 @@ class Header:
     def __init__(self, i):
         self.i, self.up = i, sorted(rnd.sample(range(i), min(i, rnd.randrange(0, 4))))
         self.n = {k: number() for k in ('fa', 'fb', 'ga', 'gb', 'ta', 'tb', 'ca', 'cb', 'cc', 'da', 'v', 'sa', 'sb')}
-        self.fields, self.methods, self.notes, self.wide = 0, 0, 0, False
+        self.fields, self.methods, self.notes, self.wide, self.off = 0, 0, 0, False, True
         self.lib = rnd.sample(STANDARD, 2)
 
     def text(self):
@@ -26,7 +26,7 @@ class Header:
             f'inline unsigned f{i}(unsigned x) {{ static unsigned calls = 0; ++calls; return x * {n["fa"]} + {n["fb"]} + calls + {" + ".join(low)}; }}',
             f'inline {"unsigned long" if self.wide else "unsigned"} g{i}(unsigned x) {{ return [=] {{ return f{i}(x) ^ {n["ga"]}u; }}() + {n["gb"]}; }}',
             f'template <class T> T t{i}(T x) {{ std::vector<T> v(3, x); for (auto &e : v) e += {n["ta"]}; return v[0] + v[2] * T({n["tb"]}); }}',
-            f'struct C{i} {{ unsigned a = {n["ca"]}; ' + ''.join(f'unsigned more{k} = {k + 1}; ' for k in range(self.fields)) + f'virtual ~C{i}() = default; '
+            f'struct C{i} {{\n{"//" * self.off}unsigned hidden = 5;\nunsigned a = {n["ca"]}; ' + ''.join(f'unsigned more{k} = {k + 1}; ' for k in range(self.fields)) + f'virtual ~C{i}() = default; '
             + ''.join(f'virtual unsigned extra{k}() {{ return {k}; }} ' for k in range(self.methods))
             + f'virtual unsigned get(unsigned x) const {{ return a * x + {n["cb"]} + sizeof(*this); }} unsigned plain(unsigned x) {{ return get(x) + t{i}<unsigned>(x); }} }};',
             f'struct D{i} : {base} {{ std::vector<unsigned> own{{1, 2, {n["da"]}}}; unsigned get(unsigned x) const override {{ return {base}::get(x) + own[2]; }} }};' if self.up else
@@ -37,18 +37,19 @@ class Header:
             f'template <class T> struct S{i} {{ static T value; static T up() {{ return value += {n["sa"]}; }} }};', f'template <class T> T S{i}<T>::value = start{i}({n["sb"]});', ''])
 
     def edit(self):
-        kind = rnd.choice(['number'] * 8 + ['field', 'method', 'note', 'include', 'wide'])
+        kind = rnd.choice(['number'] * 8 + ['field', 'method', 'note', 'include', 'wide', 'comment'])
         if kind == 'number': k = rnd.choice(sorted(self.n)); self.n[k] = number(); return f'{k} in h{self.i}'
         if kind == 'field': self.fields = (self.fields + 1) % 3
         if kind == 'method': self.methods = (self.methods + 1) % 3
         if kind == 'note': self.notes ^= 1
         if kind == 'wide': self.wide ^= True
+        if kind == 'comment': self.off ^= True
         if kind == 'include' and self.i: self.up = sorted(rnd.sample(range(self.i), min(self.i, rnd.randrange(1, 4))))
         return f'{kind} in h{self.i}'
 
 
 class File:
-    def __init__(self, s): self.s, self.up, self.n, self.notes = s, sorted(rnd.sample(range(HEADERS), min(HEADERS, rnd.randrange(1, 4)))), number(), 0; self.uses = self.some()
+    def __init__(self, s): self.s, self.up, self.n, self.notes = s, sorted(rnd.sample(range(HEADERS), min(HEADERS, rnd.randrange(1, 4)))), number(), 0; self.uses = self.some(); self.off = True
 
     def some(self):
         forms = ['f{j}(x)', 'c{j}(x)', 'g{j}(x)', 't{j}<unsigned>(x)', 't{j}<unsigned long>(x)', 'D{j}().plain(x)', 'static_cast<const C{j} &>(C{j}()).get(x)', 'v{j}', 'S{j}<unsigned>::up()', 'D{j}().get(x)']
@@ -56,14 +57,16 @@ class File:
 
     def text(self):
         return '\n'.join([f'#include "h{j}.h"' for j in self.up] + ['#include <cstdio>', '// a note' * self.notes, f'static unsigned mine = v{self.up[0]} + {self.n};',
-            f'static unsigned help(unsigned x) {{ return x ^ {self.n}; }}', f'unsigned run{self.s}(unsigned x) {{', '  unsigned r = mine;', *(f'  r = r * 31 + {u};' for u in self.uses), '  return help(r);', '}', ''])
+            f'static unsigned base = {self.n + 1};', f'struct Set{self.s} {{ Set{self.s}(unsigned n) {{ base = n; }} }};', '//' * self.off + f'static Set{self.s} set({self.n});',
+            f'static unsigned help(unsigned x) {{ return x ^ {self.n} ^ base; }}', f'unsigned run{self.s}(unsigned x) {{', '  unsigned r = mine;', *(f'  r = r * 31 + {u};' for u in self.uses), '  return help(r);', '}', ''])
 
     def edit(self):
-        kind = rnd.choice(['number', 'uses', 'uses', 'include', 'note'])
+        kind = rnd.choice(['number', 'uses', 'uses', 'include', 'note', 'comment'])
         if kind == 'number': self.n = number()
         if kind == 'uses': self.uses = self.some()
         if kind == 'include': self.up = sorted(rnd.sample(range(HEADERS), min(HEADERS, rnd.randrange(1, 4)))); self.uses = self.some()
         if kind == 'note': self.notes ^= 1
+        if kind == 'comment': self.off ^= True
         return f'{kind} in s{self.s}'
 
 

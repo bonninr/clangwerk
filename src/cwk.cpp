@@ -2152,6 +2152,7 @@ static void drop_stale_claims() {
 
 // A file may no longer have a function that others only declare. Gives each such function to a file that
 // uses it, and returns the files to compile for that.
+static std::set<unsigned> lacking; // those files until they have compiled. They need a new object even if their text stays the same
 static vector<unsigned> replace_missing() {
   vector<unsigned> chosen;
   for (auto &name : g.orphans) {
@@ -2174,7 +2175,7 @@ static vector<unsigned> replace_missing() {
     if (g.verbose) fprintf(stderr, "cwk: %s now comes from %s\n", name.c_str(), g.files[best].path.c_str());
   }
   g.orphans.clear();
-  for (unsigned i : chosen) g.files[i].built = No;
+  for (unsigned i : chosen) g.files[i].built = No, lacking.insert(i);
   return chosen;
 }
 
@@ -2445,7 +2446,7 @@ static int build() {
   std::set<unsigned> trying;
   if (parts && !any_unconfirmed() && rest.size() <= 8)
     for (unsigned i : rest)
-      if (g.files[i].base && layer_for(g.files[i]) > 0 && !access(object(i, ".text").c_str(), R_OK) && !access(object(i).c_str(), R_OK)) trying.insert(i);
+      if (!lacking.count(i) && g.files[i].base && layer_for(g.files[i]) > 0 && !access(object(i, ".text").c_str(), R_OK) && !access(object(i).c_str(), R_OK)) trying.insert(i);
   auto compile_rest = [&] {
     for (int round = 0; !rest.empty() || !first.empty(); ++round) {
       std::map<int, vector<unsigned>> by_layer = std::exchange(first, {});
@@ -2478,9 +2479,11 @@ static int build() {
             again.push_back(i);
             continue;
           } else if (s == Done && shared.count(i)) {
+            lacking.erase(i);
             f.built = Unconfirmed, f.part = File::Shares, f.base = false, g.linked = false;
             f.proven = g.generation, f.proven_layer = layer;
           } else if (s == Done || s == Same) {
+            lacking.erase(i);
             f.built = Yes, f.proven = g.generation, f.proven_layer = layer, f.base = true;
             if (s == Done || f.part) g.linked = false;
             f.part = File::None;
@@ -2507,8 +2510,10 @@ static int build() {
           if (!trying.count(i) && g.files[i].part != File::Shares) read_symbols(i);
         unread.clear();
         refresh_functions(rest);
-        for (unsigned i : replace_missing())
+        for (unsigned i : replace_missing()) {
+          trying.erase(i);
           if (std::find(rest.begin(), rest.end(), i) == rest.end()) rest.push_back(i);
+        }
         g.undivided.insert(rest.begin(), rest.end()); // only a whole object shows what it has
         add(rest);
         round = -1;
@@ -2533,8 +2538,11 @@ static int build() {
     add(rest), compile_rest(), g.compiled = todo, g.linked = ok && link_program();
   }
   bool again = !g.symbols_known;
-  if (!g.linked) // a file that could not have a function may have changed since
-    for (auto &entry : g.symbols) again |= !std::exchange(entry.second.cannot, {}).empty();
+  if (!g.linked) // no file has a function that several share, or one that could not have it has changed since
+    for (auto &entry : g.symbols) {
+      auto &y = entry.second;
+      again |= !std::exchange(y.cannot, {}).empty() || (y.files.empty() && !y.users.empty() && g.claims.find(Claims::key(entry.first()), false));
+    }
   if (!g.linked && again) {
     // Perhaps a file claimed a function and then failed. With all symbols known, another file can have it.
     for (unsigned i = 0; i < g.files.size(); ++i) read_symbols(i);
@@ -2542,6 +2550,7 @@ static int build() {
     drop_stale_claims();
     unread.clear();
     rest = replace_missing();
+    for (unsigned i : rest) trying.erase(i);
     if (!rest.empty()) add(rest), compile_rest(), g.compiled = todo, g.linked = ok && link_program();
   }
   g.program = stamp(g.out);
@@ -2579,6 +2588,7 @@ static void end_confirming(bool link) {
         f.avoid.insert(g.layers[layer].items.begin(), g.layers[layer].items.end());
         continue;
       }
+      if (done) lacking.erase(i);
       f.built = done ? Yes : No; // a file that failed compiles again with the next call, which can report it
       confirmed += done, differ += s == Done && !f.cut, cut += f.cut;
       f.cut &= !done;
