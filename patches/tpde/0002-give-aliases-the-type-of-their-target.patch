@@ -1,0 +1,14 @@
+diff --git a/tpde/src/AssemblerElf.cpp b/tpde/src/AssemblerElf.cpp
+index 87fc041..847c621 100644
+--- a/tpde/src/AssemblerElf.cpp
++++ b/tpde/src/AssemblerElf.cpp
+@@ -191,7 +191,8 @@ void AssemblerElf::sym_copy(SymRef dst, SymRef src) {
+   }
+   dst_ptr->st_size = src_ptr->st_size;
+   dst_ptr->st_value = src_ptr->st_value;
+-  // Don't copy st_info.
++  // The binding stays its own. The type goes along, or an alias of a function would be data.
++  dst_ptr->st_info = (dst_ptr->st_info & 0xf0) | (src_ptr->st_info & 0x0f);
+ }
+ 
+ SymRef AssemblerElf::sym_add(const std::string_view name,

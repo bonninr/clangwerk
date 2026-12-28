@@ -1523,6 +1523,7 @@ static bool emit(llvm::Module &M, const string &path) {
     PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
     PB.buildO0DefaultPipeline(OptimizationLevel::O0).run(M, MAM);
   }
+  if (g.windows) ungroup_initializers(M); // the linker would run those of inline variables after the others of the file
   vector<uint8_t> buf;
   static const bool comparable = getenv("CWK_COMPARABLE"); // the same back end for all, to compare builds
   const bool debug = g.ci->getCodeGenOpts().getDebugInfo() != llvm::codegenoptions::NoDebugInfo; // TPDE writes none
