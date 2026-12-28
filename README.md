@@ -116,6 +116,8 @@ The same command after each edit builds the changes.
 - **Sources:** C++ files; C files go in as objects or libraries
 - **CPU time, build from nothing:** TODO CPU-seconds for RocksDB, 4.0 with FTLC
 - **Targets:** x86-64 Linux; arm64 Linux and Windows are in development
+- **Unused header functions:** an error in one that no file calls goes to `layers.log`; the build continues
+- **Static variables in headers:** a file may initialise its own copy from a shared header that it does not include
 
 ## Licence
 
