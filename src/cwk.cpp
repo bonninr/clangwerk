@@ -63,6 +63,7 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/GlobalDecl.h"
+#include "clang/AST/MangleNumberingContext.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Basic/DiagnosticOptions.h"
 #include "clang/Basic/TargetInfo.h"
@@ -1894,6 +1895,12 @@ struct NewBodies {
       const unsigned end = SM.getDecomposedExpansionLoc(F->getEndLoc()).second;
       if (std::none_of(H.hunks.begin(), H.hunks.end(), [&, at = at](auto &h) { return h.end >= at && h.begin <= end; })) return nullptr;
       stale_layer("a function of a header that a macro makes");
+// Reaches a private member of Clang, the numbers that it has given to what is inside of each function.
+using NumbersInside = llvm::DenseMap<const DeclContext *, std::unique_ptr<MangleNumberingContext>> ASTContext::*;
+NumbersInside numbers_inside(ASTContext *);
+template <NumbersInside member> struct Reach { friend NumbersInside numbers_inside(ASTContext *) { return member; } };
+template struct Reach<&ASTContext::MangleNumberingContexts>;
+
     }
     const unsigned end = SM.getFileOffset(type.getRParenLoc()) + 1;
     auto range = part::definition(H.old, end, options);
@@ -1965,15 +1972,7 @@ struct NewBodies {
     Sema &S = g.ci->getSema();
     auto *body = dyn_cast<CompoundStmt>(F->getBody());
     if (!body || body->hasStoredFPFeatures() || F->isConstexpr() || F->getReturnType()->getContainedDeducedType()) stale_layer("a function of a special kind");
-    // The linker names of what is inside of a function have numbers, which would go on from the old body.
-    std::set<llvm::StringRef> inside;
-    for (Decl *D : F->decls()) {
-      if (isa<TagDecl>(D)) stale_layer("a function with a class or a lambda");
-      if (auto *V = dyn_cast<VarDecl>(D); V && V->isStaticLocal() && V->getIdentifier()) inside.insert(V->getName());
-    }
-    const llvm::StringRef text = llvm::StringRef(H.now).slice(is.begin, is.close + 1);
-    for (auto &[kind, word] : part::tokens(text, g.ci->getLangOpts()))
-      if (kind == tok::raw_identifier && inside.count(word)) stale_layer("a function with a static variable");
+    if (llvm::any_of(F->decls(), [](Decl *D) { return isa<TagDecl>(D); })) stale_layer("a function with a class or a lambda");
     auto late = std::make_unique<LateParsedTemplate>();
     late->Toks = read(H, was, is, SM.getLocForStartOfFile(SM.getDecomposedExpansionLoc(F->getLocation()).first).getLocWithOffset(was.close));
     late->D = F->getDescribedFunctionTemplate() ? static_cast<Decl *>(F->getDescribedFunctionTemplate()) : F;
@@ -1998,6 +1997,8 @@ struct NewBodies {
     }
   }
   // Finds the functions in these headers that have a body.
+    // The linker names of static variables have numbers, which start again.
+    (F->getASTContext().*numbers_inside(nullptr)).erase(F);
   void find(DeclContext *DC, vector<FunctionDecl *> &found) {
     SourceManager &SM = g.ci->getSourceManager();
     for (Decl *D : DC->noload_decls()) {
