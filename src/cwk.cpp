@@ -2468,6 +2468,7 @@ static int build() {
         refresh_functions(rest);
         for (unsigned i : replace_missing())
           if (std::find(rest.begin(), rest.end(), i) == rest.end()) rest.push_back(i);
+        g.undivided.insert(rest.begin(), rest.end()); // only a whole object shows what it has
         add(rest);
         round = -1;
       }
