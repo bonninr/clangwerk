@@ -71,10 +71,14 @@ else
     -DCOMPILER_RT_BUILD_LIBFUZZER=OFF -DCOMPILER_RT_BUILD_MEMPROF=OFF -DCOMPILER_RT_BUILD_ORC=OFF -DCOMPILER_RT_BUILD_CTX_PROFILE=OFF "${host[@]}"
   build first clang lld llvm-ar llvm-ranlib llvm-profdata runtimes
   b=$work/first/bin; own=(-DCMAKE_C_COMPILER="$b/clang" -DCMAKE_CXX_COMPILER="$b/clang++" -DLLVM_USE_LINKER=lld)
-  say "Clang 2 of 3: records a profile"
-  configure recording -DLLVM_ENABLE_PROJECTS=clang "${own[@]}" "${flags[@]}" -DLLVM_BUILD_INSTRUMENTED=IR -DLLVM_BUILD_RUNTIME=OFF
-  build recording clang
-  "$here/bench/train.sh" "$work/recording/bin/clang++" "$b/llvm-profdata" "$work/training" "$jobs"
+  if [ "$(cat "$work/profiled" 2> /dev/null)" != "$sum" ]; then
+    say "Clang 2 of 3: records a profile"
+    configure recording -DLLVM_ENABLE_PROJECTS=clang "${own[@]}" "${flags[@]}" -DLLVM_BUILD_INSTRUMENTED=IR -DLLVM_BUILD_RUNTIME=OFF
+    build recording clang
+    "$here/bench/train.sh" "$work/recording/bin/clang++" "$b/llvm-profdata" "$work/training" "$jobs"
+    rm -rf "$work/clang" # objects of two profiles do not link
+    echo "$sum" > "$work/profiled"
+  fi
   say "Clang 3 of 3: with the profile and ThinLTO"
   configure clang -DLLVM_ENABLE_PROJECTS=clang "${own[@]}" "${flags[@]}" -DLLVM_PROFDATA_FILE="$work/training/all.profdata" -DLLVM_ENABLE_LTO=Thin \
     -DLLVM_PARALLEL_LINK_JOBS=2 -DCMAKE_AR="$b/llvm-ar" -DCMAKE_RANLIB="$b/llvm-ranlib"
