@@ -4,15 +4,15 @@ A resident server, `cwk`, links Clang and TPDE as libraries.
 
 ## Layers
 
-A layer is a forked Clang with some shared headers parsed. Each source file compiles in a fork of the last layer that suits it. Conflicting files fall back a layer.
+Chain of forked Clang processes, each with more shared headers parsed. Source files compile in forks of the last suitable layer and fall back on conflict.
 
-Headers load in the order that unlocks the most source text, and files start in the meantime. A header edit rebuilds the layers from that header on.
+Header order maximises unlocked source text. Compilation overlaps header loading. Header edits invalidate later layers only.
 
-## Sharing functions
+## Deduplication
 
-Compilers claim inline and template functions in a shared table. The first claim generates the code, the rest emit a declaration (patch 0003).
+Shared claim table for inline and template functions, consulted before codegen (patch 0003).
 
-Header function bodies stay as tokens until needed (patch 0004). Lookup ignores later declarations.
+Lazy body parsing for headers, with lookup fixed at the point of definition (patch 0004).
 
 ## Edits
 
@@ -23,7 +23,7 @@ Header function bodies stay as tokens until needed (patch 0004). Lookup ignores 
 | Other source change | The file, split across idle threads |
 | Header | Files that mention a changed name |
 
-A changed function goes into a second object. The old code jumps to it. A full recompile of all dependents then runs at low priority. Until it finishes, line numbers below the edit can be stale. `-exact` waits for it.
+Function edits emit a second object and patch a jump into the old code. A low-priority full recompile follows. Line numbers below the edit can be stale until then. `-exact` waits for it.
 
 ## Code generation
 
@@ -31,11 +31,11 @@ TPDE, with LLVM as fallback and for `-g`.
 
 ## Memory
 
-Code and data sit on 2 MB pages. A fork never reuses free blocks from its parent, and hash tables keep spare room for forks (patch 0002). Both cut page copies.
+2 MB pages for code and data. Forks never reuse inherited free blocks. Hash tables get spare capacity before forking (patch 0002).
 
 ## Cache
 
-`~/.cache/cwk` keeps hard links to the last good build. `CWK_CACHE=` disables it.
+Hard links to the last good build in `~/.cache/cwk`. Disabled by `CWK_CACHE=`.
 
 ## Tried and dropped
 

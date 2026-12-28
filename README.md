@@ -67,25 +67,25 @@ Real Clang front end, stock libstdc++.
 
 ## How it works
 
-Ideas also found in FTLC:
+Also in FTLC:
 
-- Whole-program compilation in one job
-- Headers parsed once
-- Library functions compiled on first use
-- Large files split between threads
-- Bump allocation on huge pages
-- Object files without an assembler
+- Whole-program compilation
+- Single header parse
+- Lazy library functions
+- Intra-file parallelism
+- Huge-page allocator
+- Direct object emission
 
 Added after profiling Clang:
 
-- `fork()` from a live Clang with the headers parsed, no PCH
-- Each inline or template function compiled once: 66,025 in RocksDB, down from 218,913
-- Header function bodies parsed on demand
-- Function-level recompilation, old code patched with a jump to the new
-- Full recompile in the background after each quick one
-- Header edits tracked by name, so most dependents can wait
-- Allocator tuned for copy-on-write, a third fewer page faults
-- Content hashes, so `touch` triggers no rebuild
+- Forked Clang, no PCH
+- Function deduplication before codegen, 218,913 to 66,025 in RocksDB
+- Lazy body parsing
+- Function-level recompilation
+- Background full recompile
+- Name-based header invalidation
+- Copy-on-write-aware allocator, a third fewer page faults
+- Content-hash invalidation
 
 [Details](docs/how-it-works.md)
 
@@ -93,10 +93,10 @@ Built with [Clang](https://github.com/llvm/llvm-project), [TPDE](https://github.
 
 ## Tests
 
-- All 90,818 functions and variables in RocksDB match a build without sharing
-- Random function and header edits, including edits during background work
-- 55 edits around statics, lambdas, exceptions, threads and virtual functions
-- Self-hosting, including a RocksDB build with the result
+- Codegen identical with and without deduplication, 90,818 RocksDB symbols
+- Random function and header edits, also during background work
+- 55 edits around statics, lambdas, exceptions, threads, virtual functions
+- Self-hosting
 
 ## Limits
 
