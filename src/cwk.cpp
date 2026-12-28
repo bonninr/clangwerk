@@ -1882,11 +1882,7 @@ struct NewBodies {
       if (auto *H = changed(F, was, is)) unparse(F, *H, was, is);
     // The server only asks for this if nothing else changed since it read the header. A layer can have an older text.
     for (auto &[file, H] : headers)
-      for (size_t k = 0; k < H.hunks.size(); ++k) {
-        auto &h = H.hunks[k];
-        if (H.done[k] || (part::tokens(H.old.slice(h.old_begin, h.old_end), g.ci->getLangOpts()).empty() && part::tokens(llvm::StringRef(H.now).slice(h.begin, h.end), g.ci->getLangOpts()).empty())) continue;
-        stale_layer("a change that is in no function");
-      }
+      if (llvm::is_contained(H.done, false)) stale_layer("a change that is in no function");
   }
   // Everything that the new code defines has to have its new body.
   void check(const FunctionDecl *F) {
@@ -2285,10 +2281,14 @@ struct ChangesConsumer : MultiplexConsumer {
     if (changes.on && !g.ci->getDiagnostics().hasErrorOccurred()) {
       for (size_t i = 0; i < changes.hunks.size(); ++i) { // is there anything but new functions?
         if (changes.found[i]) continue;
+        const auto &h = changes.hunks[i];
         string rest;
-        for (unsigned at = changes.hunks[i].begin; at < changes.hunks[i].end; ++at)
+        for (unsigned at = h.begin; at < h.end; ++at)
           if (llvm::none_of(changes.added, [&](auto &f) { return at >= f.begin && at <= f.close; })) rest += changes.text[at];
-        if (!part::tokens(rest, g.ci->getLangOpts()).empty()) whole_file("a change outside of functions");
+        // Without a new function in it, even an empty difference is a change: a digit less, or no // any more.
+        if (llvm::none_of(changes.added, [&](auto &f) { return f.begin < h.end && f.close >= h.begin; }) || !part::tokens(rest, g.ci->getLangOpts()).empty() ||
+            !part::tokens(llvm::StringRef(changes.base).slice(h.old_begin, h.old_end), g.ci->getLangOpts()).empty())
+          whole_file("a change outside of functions");
       }
       if (!changes.added.empty()) { // headers that only this file has can know the name too
         auto &SM = g.ci->getSourceManager();
@@ -4147,7 +4147,6 @@ static int build() {
   if (first_build && !todo.empty()) drop_kept(); // it is not known whether the functions in them are still right
   drop_stale_claims();
   vector<unsigned> rest = todo, unread = todo;
-  const size_t asked_for = todo.size();
   if (g.symbols_known) // a background compiler that was stopped may have left some out
     for (unsigned i : replace_missing())
       if (std::find(rest.begin(), rest.end(), i) == rest.end()) rest.push_back(i), todo.push_back(i), unread.push_back(i);
@@ -4161,13 +4160,12 @@ static int build() {
   static const bool parts = !getenv("CWK_WHOLE") && !g.c && !g.windows; // part.h changes ELF objects of C++
   auto &trying = g.trying;
   trying.clear();
-  const vector<unsigned> missing = todo.empty() ? vector<unsigned>() : vector<unsigned>(todo.begin() + asked_for, todo.end()); // they have to define something that they did not have
   if (parts && (g.optimised || (!any_unconfirmed() && rest.size() <= 8)))
     for (unsigned i : rest)
       if ((g.optimised || (g.files[i].base && layer_for(g.files[i]) > 0)) && !access(object(i, ".text").c_str(), R_OK) && !access(object(i, g.optimised ? ".bc" : ".o").c_str(), R_OK)) trying.insert(i);
   // The kept code gives the same object again, unless the compiler knows which functions are missing.
   auto alone = [&](unsigned i) { return parts && g.optimised && !access(object(i, ".text").c_str(), R_OK) && !access(object(i, ".bc").c_str(), R_OK) && !access(object(i, ".why").c_str(), R_OK); };
-  for (unsigned i : missing)
+  for (auto &[i, names] : asked_to_have) // also those of a background compiler that was stopped
     if (!alone(i)) trying.erase(i);
   std::map<int, vector<unsigned>> first; // files that are compiled already, by layer
   if (todo.size() > g.jobs) {
@@ -4303,8 +4301,11 @@ static int build() {
     add(rest), compile_rest(), g.compiled = todo, g.linked = ok && link_program();
   }
   bool again = !g.symbols_known;
-  if (!g.linked) // a file that could not have a function may have changed since
-    for (auto &entry : g.symbols) again |= !std::exchange(entry.second.cannot, {}).empty();
+  if (!g.linked) // no file has a function that several share, or one that could not have it has changed since
+    for (auto &entry : g.symbols) {
+      auto &y = entry.second;
+      again |= !std::exchange(y.cannot, {}).empty() || (y.files.empty() && !y.users.empty() && g.claims.find(Claims::key(entry.first()), false));
+    }
   if (!g.linked && again) {
     // Perhaps a file claimed a function and then failed. With all symbols known, another file can have it.
     for (unsigned i = 0; i < g.files.size(); ++i) read_symbols(i);
@@ -4312,6 +4313,7 @@ static int build() {
     drop_stale_claims();
     unread.clear();
     rest = replace_missing();
+    for (unsigned i : rest) trying.erase(i);
     if (!rest.empty()) add(rest), compile_rest(), g.compiled = todo, g.linked = ok && link_program();
   }
   g.program = stamp(g.out);
