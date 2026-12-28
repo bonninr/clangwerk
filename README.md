@@ -13,26 +13,24 @@
 
 ---
 
-Clang for the edit-build-run loop. In RocksDB (351 files), a function edit rebuilds and links in **0.14 to 0.34 s**.
-
-Debug builds only, x86-64 Linux. Clang 23.1.8 with four small patches, TPDE for code generation, mold for linking.
+Fast debug builds with Clang. RocksDB, 351 files, rebuilds in **0.14 to 0.34 s** after a function edit.
 
 ## Performance
 
-RocksDB 10.10.1 at `-O0`, Ryzen 9 5950X, 32 threads, linking included.
+RocksDB 10.10.1, `-O0`, Ryzen 9 5950X.
 
 | | Clang 23 | FTLC 0.4.28 | Clangwerk |
 |---|---:|---:|---:|
 | Function edit | TODO | 2.09 s | **0.14 to 0.34 s** |
-| Other edit, large source file | TODO | 2.09 s | **0.39 to 0.58 s** |
-| New function in a header, 218 dependent files | TODO | 2.09 s | **0.03 s** |
-| Rebuild after `make clean` | TODO | 2.05 s | **0.24 s** |
+| Other edit, large file | TODO | 2.09 s | **0.39 to 0.58 s** |
+| Header edit, 218 dependents | TODO | 2.09 s | **0.03 s** |
+| After `make clean` | TODO | 2.05 s | **0.24 s** |
 | Full build | TODO | 2.05 s | 3.0 s |
-| CPU time, full build | TODO | 4.0 s | TODO |
+| CPU, full build | TODO | 4.0 s | TODO |
 
 TODO other projects
 
-More in [RESULTS.md](RESULTS.md).
+[All results](RESULTS.md)
 
 ## Quick start
 
@@ -42,50 +40,50 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 ./build.sh --pgo --prefix ~/.local
 ```
 
-This builds LLVM and TPDE from upstream sources. [Other systems](docs/platforms.md)
+[Other systems](docs/platforms.md)
 
 ```sh
 cwk -o app -- -std=c++20 -Iinclude src/*.cpp -lpthread && ./app
 ```
 
-Same command for every rebuild.
+Same command to rebuild.
 
 | Option | |
 |---|---|
-| `-o FILE` | Output binary |
-| `-objdir DIR` | Object directory, default `cwk.o` |
-| `-j N` | Jobs, default all threads |
-| `-exact` | Recompile all dependents before linking |
-| `-fresh` | Ignore previous builds |
-| `-once` | No resident server |
+| `-o` | Output |
+| `-objdir` | Objects, default `cwk.o` |
+| `-j` | Jobs |
+| `-exact` | Full recompile before linking |
+| `-fresh` | No reuse |
+| `-once` | No server |
 | `-v` | Timings |
-| `-stop` | Stop the server |
+| `-stop` | Stop server |
 
 ## Compatibility
 
-Real Clang front end, stock libstdc++.
+Clang front end, system libstdc++.
 
 ## How it works
 
 Also in FTLC:
 
 - Whole-program compilation
-- Single header parse
-- Lazy library functions
-- Intra-file parallelism
-- Huge-page allocator
-- Direct object emission
+- Header reuse
+- Lazy library
+- Threading
+- Huge pages
+- No assembler
 
-Added after profiling Clang:
+Added after profiling:
 
-- Forked Clang, no PCH
-- Function deduplication before codegen, 218,913 to 66,025 in RocksDB
-- Lazy body parsing
-- Function-level recompilation
-- Background full recompile
-- Name-based header invalidation
-- Copy-on-write-aware allocator, a third fewer page faults
-- Content-hash invalidation
+- Forking
+- Deduplication, 218,913 to 66,025 functions
+- Lazy parsing
+- Function patching
+- Background recompile
+- Name tracking
+- Copy-on-write allocator
+- Hashing
 
 [Details](docs/how-it-works.md)
 
@@ -93,18 +91,19 @@ Built with [Clang](https://github.com/llvm/llvm-project), [TPDE](https://github.
 
 ## Tests
 
-- Codegen identical with and without deduplication, 90,818 RocksDB symbols
-- Random function and header edits, also during background work
-- 55 edits around statics, lambdas, exceptions, threads, virtual functions
+- 90,818 identical RocksDB symbols
+- Random edits
+- 55 C++ edge cases
 - Self-hosting
 
 ## Limits
 
-- `-O0` only
-- C++ only, one set of flags per program
-- Errors in unused header functions go to `layers.log`
-- Some files may initialise an extra copy of a header static
-- arm64 Linux and Windows targets in progress
+- `-O0`, C++, x86-64 Linux
+- One flag set per program
+- Non-fatal errors in unused header functions
+- Duplicate initialisation of some header statics
+
+arm64 and Windows in progress.
 
 ## Licence
 

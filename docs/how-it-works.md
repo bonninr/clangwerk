@@ -1,49 +1,45 @@
 # How Clangwerk works
 
-A resident server, `cwk`, links Clang and TPDE as libraries.
+Resident server with Clang and TPDE built in.
 
 ## Layers
 
-Chain of forked Clang processes, each with more shared headers parsed. Source files compile in forks of the last suitable layer and fall back on conflict.
-
-Header order maximises unlocked source text. Compilation overlaps header loading. Header edits invalidate later layers only.
+Forked Clang processes with preparsed headers. Each file forks the last layer it fits. Header edits invalidate later layers only.
 
 ## Deduplication
 
-Shared claim table for inline and template functions, consulted before codegen (patch 0003).
-
-Lazy body parsing for headers, with lookup fixed at the point of definition (patch 0004).
+Shared claim table before codegen (patch 0003). Lazy header parsing (patch 0004).
 
 ## Edits
 
 | Edit | Compiled before linking |
 |---|---|
 | Comment, `touch` | Nothing |
-| Function body | That function |
-| Other source change | The file, split across idle threads |
-| Header | Files that mention a changed name |
+| Function body | Function |
+| Other source change | File, split across threads |
+| Header | Files with a changed name |
 
-Function edits emit a second object and patch a jump into the old code. A low-priority full recompile follows. Line numbers below the edit can be stale until then. `-exact` waits for it.
+Old code jumps to the new. A background recompile follows. Line numbers can be stale until then. `-exact` waits.
 
 ## Code generation
 
-TPDE, with LLVM as fallback and for `-g`.
+TPDE. LLVM as fallback and for `-g`.
 
 ## Memory
 
-2 MB pages for code and data. Forks never reuse inherited free blocks. Hash tables get spare capacity before forking (patch 0002).
+2 MB pages. No reuse of inherited blocks. Spare hash table capacity before forks (patch 0002).
 
 ## Cache
 
-Hard links to the last good build in `~/.cache/cwk`. Disabled by `CWK_CACHE=`.
+Last good build in `~/.cache/cwk`, as hard links. `CWK_CACHE=` disables it.
 
 ## Tried and dropped
 
 | Idea | Reason |
 |---|---|
-| AVX2 lexer | Lexing is 2.4 % of compile time |
-| Compiling reachable code only | 76 % of RocksDB is reachable |
-| Splitting files in full builds | 3.4 s instead of 3.0 s |
+| AVX2 lexer | Lexing is 2.4 % |
+| Reachable code only | 76 % is reachable |
+| Splitting in full builds | 3.4 s, up from 3.0 s |
 
 ## Source
 
