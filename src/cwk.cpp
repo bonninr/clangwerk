@@ -3,6 +3,8 @@
 //   cwk [-j N] [-o app] [-objdir DIR] [-v] [-once] [-exact] [-fresh] -- <clang flags> a.cc b.cc ... [libraries]
 //   cwk -stop [-objdir DIR]
 //
+// C files (*.c) share headers with each other and compile whole. In a C++ program, a second server has them.
+//
 // With -fresh, nothing from earlier builds is used.
 //
 // The first call starts a server. Calling the same command again compiles only what changed, and
@@ -241,6 +243,9 @@ static struct {
   vector<string> flags;
   vector<string> libraries;      // what the linker gets after the objects
   bool verbose = false, once = false, exact = false;
+  bool c = false;                // the files are C
+  bool list_only = false;        // instead of a program, write the list of its objects to `out`
+  vector<string> c_part;         // the command for the C files of a C++ program: a server of their own compiles them
   uint64_t key = 0;
 
   // All processes
@@ -1185,13 +1190,13 @@ static void use_large_pages_for_code() {
   // Clang leaves out an exception guard if it has already generated the called function and saw that it does
   // not throw. The object would then depend on the shared headers and on what other files emit.
   InferNoThrow = false;
-  if (!getenv("CWK_DUPLICATES")) EmittedElsewhere = emitted_elsewhere;
-  if (!getenv("CWK_DUPLICATES")) InstantiateNow = instantiate_now;
+  if (g.c) g.store_bodies = false; // C has no functions that several files define
+  if (!g.c && !getenv("CWK_DUPLICATES")) EmittedElsewhere = emitted_elsewhere, InstantiateNow = instantiate_now;
   ParseNow = parse_now;
   DelayInlineBodies = g.store_bodies;
   string text;
-  for (int i = 0; i <= max_layers; ++i) text += "#pragma cwk step\n;\n";
-  string main_file = g.objdir + "/cwk-main.cc";
+  for (int i = 0; i <= max_layers; ++i) text += g.c ? "#pragma cwk step\nextern int cwk_step;\n" : "#pragma cwk step\n;\n";
+  string main_file = g.objdir + (g.c ? "/cwk-main.c" : "/cwk-main.cc");
   write_file(main_file, text.data(), text.size());
   spdlog::set_level(spdlog::level::off); // TPDE reports what it hands back to LLVM
   llvm::InitializeNativeTarget();
@@ -1199,6 +1204,7 @@ static void use_large_pages_for_code() {
   llvm::InitializeNativeTargetAsmParser();
 
   vector<const char *> args = {CWK_CLANG};
+  if (g.c) args.push_back("--driver-mode=gcc");
   for (auto &f : g.flags) args.push_back(f.c_str());
   args.push_back("-fsyntax-only");
   args.push_back(main_file.c_str());
@@ -1602,7 +1608,7 @@ static void choose_headers() {
 static unsigned shares_of(unsigned i, unsigned spare) {
   static const char *each = getenv("CWK_SHARES"); // so many for every file
   static const bool never = [] {
-    if (getenv("CWK_WHOLE") || (getenv("CWK_COMPARABLE") && !each)) return true;
+    if (g.c || getenv("CWK_WHOLE") || (getenv("CWK_COMPARABLE") && !each)) return true;
     return std::any_of(g.flags.begin(), g.flags.end(), [](llvm::StringRef f) { return f.starts_with("-fprofile") || f.starts_with("-fcoverage") || f == "--coverage" || f.starts_with("-fsanitize"); });
   }();
   const File &f = g.files[i];
@@ -1668,13 +1674,23 @@ static std::set<unsigned> unite(std::map<int, vector<unsigned>> &by_layer) {
       if (unsigned o = Claims::file(g.claims.owners[k]); o > g.files.size()) g.claims.give(g.claims.owners[k], file_of(o - 1) + 1);
   return done;
 }
+// What a compiler reported, without the line that says that the file was included from the main file of cwk.
+static string log_of(const string &path) {
+  string text = read_file(path), all;
+  for (llvm::StringRef rest = text, l; !rest.empty();) {
+    std::tie(l, rest) = rest.split('\n');
+    if (!l.contains("In file included from ") || !l.contains("/cwk-main.c")) all += l.str() + "\n";
+  }
+  return all;
+}
+
 // The messages of all shares. What is not in a function they all report.
 static string messages(unsigned i, bool shares) {
-  if (!shares) return read_file(object(i, ".log"));
+  if (!shares) return log_of(object(i, ".log"));
   string all;
   std::set<string> seen;
   for (unsigned k = 0; k < g.files[i].shares; ++k) {
-    string text = read_file(output(g.files[i].first_unit + k, ".log")), block;
+    string text = log_of(output(g.files[i].first_unit + k, ".log")), block;
     auto end = [&] {
       if (!block.empty() && seen.insert(block).second) all += block;
       block.clear();
@@ -1781,14 +1797,42 @@ static bool any_part() {
   return std::any_of(g.files.begin(), g.files.end(), [](auto &f) { return f.part == File::Made || f.part == File::Shares; });
 }
 
+// The C files of a C++ program. Their headers mean something else in C, so nothing is shared with the C++ files.
+static string c_objects() { return g.objdir + "/c/objects"; }
+
+static pid_t start_c() {
+  if (g.c_part.empty()) return -1;
+  vector<string> cmd = g.c_part;
+  if (g.verbose) cmd.insert(cmd.begin() + 1, "-v");
+  return run(cmd);
+}
+
+static bool finish_c(pid_t &p) {
+  if (p < 0) return true;
+  bool ok = wait_ok(std::exchange(p, -1));
+  if (!ok || stamp(c_objects()).time >= g.program.time) g.linked = false;
+  return ok;
+}
+
 static bool link_program() {
   // A copy of the program may be running, so the new one replaces the file instead of its content.
   string made = g.out + ".new";
   vector<string> cmd = {CWK_CLANG, "-fuse-ld=mold", "-pthread", "-o", made};
+  if (g.c) cmd.insert(cmd.begin() + 1, "--driver-mode=gcc");
+  const size_t first = cmd.size();
   for (unsigned i = 0; i < g.files.size(); ++i)
     if (g.files[i].part == File::Made) cmd.push_back(object(i, ".old.o")), cmd.push_back(object(i, ".part.o"));
     else if (g.files[i].part == File::Shares) for (unsigned k = 0; k < g.files[i].shares; ++k) cmd.push_back(object(i, share_ext(k, ".o").c_str()));
     else cmd.push_back(object(i));
+  if (g.list_only) {
+    string list;
+    for (size_t k = first; k < cmd.size(); ++k) list += cmd[k] + "\n";
+    return write_file(made, list.data(), list.size()) && !rename(made.c_str(), g.out.c_str());
+  }
+  if (!g.c_part.empty()) {
+    std::ifstream list(c_objects());
+    for (string l; std::getline(list, l);) cmd.push_back(l);
+  }
   cmd.insert(cmd.end(), g.libraries.begin(), g.libraries.end());
   // If a program with parts of files does not link, whole files follow, and only their messages count.
   return wait_ok(run(cmd, any_part() ? g.objdir + "/link.log" : "")) && !rename(made.c_str(), g.out.c_str());
@@ -2220,8 +2264,10 @@ static int build() {
   g.idle = false;
   double t = now();
   int64_t began = clock_ns();
+  pid_t c_files = start_c();
   vector<unsigned> todo = find_changes();
   note("look for changes", t);
+  if (todo.empty() && !finish_c(c_files)) return 1;
   for (auto &l : g.libraries)
     if (l[0] != '-' && stamp(l).time > g.program.time) g.linked = false;
   if (todo.empty() && g.linked && stamp(g.out) == g.program) return 0;
@@ -2253,7 +2299,7 @@ static int build() {
   };
   std::map<unsigned, Paths> avoided; // what each file avoided before this build
   // Files of which nothing but functions changed, perhaps.
-  static const bool parts = !getenv("CWK_WHOLE");
+  static const bool parts = !getenv("CWK_WHOLE") && !g.c; // part.h knows the names of C++
   std::set<unsigned> trying;
   if (parts && !any_unconfirmed() && rest.size() <= 8)
     for (unsigned i : rest)
@@ -2327,6 +2373,7 @@ static int build() {
     }
   };
   compile_rest();
+  ok &= finish_c(c_files);
   note("compile", c);
 
   g.compiled = todo, g.began = began;
@@ -2591,10 +2638,12 @@ int main(int argc, char **argv) {
     else if (a == "-v") g.verbose = true;
     else if (a == "-once") g.once = true;
     else if (a == "-exact") g.exact = true;
+    else if (a == "-objects") g.list_only = true;
     else if (a == "-fresh") fresh = true;
     else if (a == "-stop") stop = true;
     else return fprintf(stderr, "cwk: unknown option %s\n", a.c_str()), 2;
   }
+  vector<string> c_files, c_flags;
   for (++i; i < argc; ++i) {
     llvm::StringRef a = argv[i];
     bool source = !a.starts_with("-") && (a.ends_with(".cc") || a.ends_with(".cpp") || a.ends_with(".cxx"));
@@ -2603,15 +2652,30 @@ int main(int argc, char **argv) {
       g.libraries.push_back(a.str());
       continue;
     }
-    if (!source) {
+    bool c_source = !a.starts_with("-") && a.ends_with(".c");
+    if (!source && !c_source) {
       if (a.starts_with("-O") && a != "-O0") g.exact = true; // names.h relies on calls that stay calls
-      g.flags.push_back(a.str());
+      bool standard = a.starts_with("-std="), cxx = a.contains("++"); // there can be one for each language
+      if (!standard || cxx) g.flags.push_back(a.str());
+      if (!standard || !cxx) c_flags.push_back(a.str());
       continue;
     }
     char *real = realpath(argv[i], nullptr);
     if (!real) return perror(argv[i]), 1;
-    g.files.push_back({real});
+    if (c_source) c_files.push_back(real);
+    else g.files.push_back({real});
     free(real);
+  }
+  if (g.files.empty() && !c_files.empty()) {
+    g.c = g.exact = true; // names.h knows the rules of C++
+    g.flags = c_flags;
+    for (auto &f : c_files) g.files.push_back({f});
+  } else if (!c_files.empty()) {
+    g.c_part = {"/proc/self/exe", "-objects", "-objdir", g.objdir + "/c", "-o", c_objects(), "-j", std::to_string(g.jobs)};
+    if (g.once) g.c_part.push_back("-once");
+    g.c_part.push_back("--");
+    g.c_part.insert(g.c_part.end(), c_flags.begin(), c_flags.end());
+    g.c_part.insert(g.c_part.end(), c_files.begin(), c_files.end());
   }
   // A server fits one command in one directory, and one build of cwk.
   string all = std::to_string(stamp("/proc/self/exe").time);
@@ -2619,6 +2683,12 @@ int main(int argc, char **argv) {
   for (int k = 1; k < argc; ++k)
     if (string(argv[k]) != "-v" && string(argv[k]) != "-fresh") all += string("\n") + argv[k];
   g.key = std::hash<string>()(all);
+  if (!g.c_part.empty() && (stop || fresh)) {
+    mkdir(g.objdir.c_str(), 0755);
+    vector<string> cmd = g.c_part;
+    cmd.insert(cmd.begin() + 1, stop ? "-stop" : "-fresh");
+    if (!wait_ok(run(cmd)) && !stop) return 1;
+  }
   if (fresh) { // nothing from earlier builds
     ask(true);
     unlink(state_file().c_str());
@@ -2648,8 +2718,12 @@ int main(int argc, char **argv) {
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) return perror("cwk"), 1;
   if (fork() == 0) {
     setsid();
-    close(ends[0]);
     g.client = ends[1];
+    // The server outlives the caller, so it must not hold what it inherited: a lock, a pipe of make.
+    vector<int> open_files;
+    for (auto &e : std::filesystem::directory_iterator("/proc/self/fd")) open_files.push_back(atoi(e.path().filename().c_str()));
+    for (int fd : open_files)
+      if (fd > 2 && fd != g.listener && fd != g.client) close(fd);
     serve();
   }
   close(ends[1]);
