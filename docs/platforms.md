@@ -1,33 +1,50 @@
 # Building Clangwerk
 
-`cwk` runs on x86-64 Linux. It relies on `fork()`, ELF files, and Linux memory calls. Other systems run it in a Linux environment.
+`cwk` needs x86-64 Linux. It uses `fork()`, ELF files and Linux memory calls.
+Windows and macOS run it inside a Linux system.
 
-| System | How | State |
+| System | Method | State |
 |---|---|---|
-| Ubuntu 24.04 | native | tested |
-| Debian 13 | native | not tested yet |
-| Fedora 42 and later | native | not tested yet |
-| Arch Linux | native | not tested yet |
-| openSUSE Tumbleweed | native | not tested yet |
-| Older distributions (Ubuntu 22.04, RHEL 9) | container | not tested yet |
-| Windows 10 and 11 | WSL2 | not tested yet |
-| macOS on Intel | Linux virtual machine | not tested yet |
-| arm64 Linux, macOS on Apple silicon | | in progress |
+| Ubuntu 24.04 | Native | Tested |
+| Debian 13 | Native | Untested |
+| Fedora 42 | Native | Untested |
+| Arch Linux | Native | Untested |
+| openSUSE Tumbleweed | Native | Untested |
+| Ubuntu 22.04, RHEL 9 | Container | Untested |
+| Windows 10 and 11 | WSL2 | Untested |
+| macOS on Intel | Virtual machine | Untested |
+| arm64 Linux, macOS on Apple silicon | | In development |
 
-## What it takes
+## Requirements
 
-- 16 GB of memory, 5 GB of disk (12 GB with `--pgo`)
-- GCC 13 or newer for the standard library's `<format>`, CMake 3.20, Ninja, Git, Python 3, mold
-- Linux 5.4 or newer. From 6.1 on, `cwk` also puts its memory back on huge pages, which makes it faster.
+| | |
+|---|---|
+| Memory | 16 GB |
+| Disk | 5 GB, 12 GB with `--pgo` |
+| Compiler | GCC 13 or newer |
+| Tools | CMake 3.20, Ninja, Git, Python 3, mold |
+| Kernel | Linux 5.4; from 6.1 on `cwk` restores large pages |
 
-`build.sh` downloads the upstream sources of LLVM 23.1.8 and TPDE at fixed versions, applies `patches/`, and builds everything. It installs `bin/cwk` and `lib/cwk`, which holds the Clang that belongs to it. The Clang of the system stays as it is.
+## Build script
+
+`build.sh` downloads LLVM 23.1.8 and TPDE at fixed versions, applies `patches/`,
+builds `cwk` and compiles a test program with it.
+
+| Option | Effect |
+|---|---|
+| `--prefix DIR` | Install folder, `~/.local` by default; receives `bin/cwk` and `lib/cwk` |
+| `--pgo` | Builds Clang three times, the last time with a profile and ThinLTO; `cwk` then takes 3.3 s where it took 4.7 s |
+| `--work DIR` | Folder for sources and builds, `work` by default |
+| `-j N` | Number of threads |
+
+`CC` and `CXX` choose the compiler. The system's own Clang stays as it is.
 
 ## Ubuntu and Debian
 
 ```sh
 sudo apt install git cmake ninja-build mold python3 g++
 git clone https://github.com/bonninr/clangwerk && cd clangwerk
-./build.sh --prefix ~/.local
+./build.sh --pgo
 ```
 
 ## Fedora
@@ -35,7 +52,7 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 ```sh
 sudo dnf install git cmake ninja-build mold python3 gcc-c++
 git clone https://github.com/bonninr/clangwerk && cd clangwerk
-./build.sh --prefix ~/.local
+./build.sh --pgo
 ```
 
 ## Arch Linux
@@ -43,7 +60,7 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 ```sh
 sudo pacman -S --needed git cmake ninja mold python gcc
 git clone https://github.com/bonninr/clangwerk && cd clangwerk
-./build.sh --prefix ~/.local
+./build.sh --pgo
 ```
 
 ## openSUSE
@@ -51,29 +68,33 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 ```sh
 sudo zypper install git cmake ninja mold python3 gcc-c++
 git clone https://github.com/bonninr/clangwerk && cd clangwerk
-./build.sh --prefix ~/.local
+./build.sh --pgo
 ```
 
-## Older distributions: container
+## Older distributions
+
+A container brings a newer GCC. The `cwk` server lives as long as the container.
 
 ```sh
 docker run -it --name cwk -v "$PWD":/src -w /src ubuntu:24.04
 apt update && apt install -y git cmake ninja-build mold python3 g++
 ```
 
-Then as for Ubuntu. The server of `cwk` lives as long as the container, so keep the container and build in it with `docker exec`.
+The Ubuntu steps follow inside the container.
 
-## Windows: WSL2
+## Windows
 
-In PowerShell:
+WSL2 runs Ubuntu inside Windows. In PowerShell:
 
 ```powershell
 wsl --install -d Ubuntu-24.04
 ```
 
-Then, in the Ubuntu window, as for Ubuntu. Keep the project inside the Linux file system (`~/project`, not `/mnt/c/...`): reading many small files from a Windows drive is slow. The programs that come out are Linux programs.
+The Ubuntu steps follow in the new window. Projects belong in the Linux file
+system (`~/project`), because access to `/mnt/c` is slow. The programs run on
+Linux.
 
-## macOS on Intel: virtual machine
+## macOS on Intel
 
 ```sh
 brew install lima
@@ -81,20 +102,12 @@ limactl start --name=cwk --cpus=8 --memory=16 template://ubuntu-24.04
 limactl shell cwk
 ```
 
-Then as for Ubuntu, with the project inside the virtual machine.
+The Ubuntu steps follow inside the virtual machine.
 
-## The fast build
+## Messages
 
-```sh
-./build.sh --pgo --prefix ~/.local
-```
-
-This builds Clang three times and takes about four times as long. The last build uses a profile of the first ones at work, so `cwk` runs about 1.4 times faster. All published figures come from such a build.
-
-## If something fails
-
-| Message | Cause |
+| Message | Remedy |
 |---|---|
-| `has no <format>` | GCC is older than 13. Install a newer one and set `CC=gcc-14 CXX=g++-14`. |
-| `missing: mold` | The distribution has no mold package. Take a release from https://github.com/rui314/mold/releases. |
-| The build stops without a message | Usually too little memory. Use `-j 4`. |
+| `has no <format>` | Install GCC 13 or newer and set `CC=gcc-14 CXX=g++-14` |
+| `missing: mold` | Install mold, or a release from https://github.com/rui314/mold/releases |
+| `Killed` during the build | Lower the number of threads, for example `-j 4` |

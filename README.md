@@ -5,19 +5,41 @@
   </picture>
 </p>
 
-<p align="center"><b>Ultra fast compiling for Clang.</b><br>Edit a function in a 351-file C++ project and run the new program <b>0.14 seconds</b> later.</p>
+### Ultra fast compiling for Clang.
 
-Clangwerk turns Clang into a compiler that keeps up with you. It keeps Clang alive between builds, generates each piece of code once for the whole program, and after an edit compiles only what changed, down to a single function. The language and the standard library stay those of Clang and your system.
+[![Clang 23.1.8](https://img.shields.io/badge/Clang-23.1.8-262D3A?logo=llvm&logoColor=white)](https://github.com/llvm/llvm-project)
+[![C++](https://img.shields.io/badge/C%2B%2B-98%20to%2026-00599C?logo=cplusplus&logoColor=white)](https://clang.llvm.org/cxx_status.html)
+[![platform](https://img.shields.io/badge/Linux-x86--64-555?logo=linux&logoColor=white)](docs/platforms.md)
 
-| RocksDB, 351 files, debug build | Clang 23 | FTLC 0.4.28 | Clangwerk |
-|---|---|---|---|
-| Edit the body of a function | TODO | 2.09 s | **0.14-0.34 s** |
-| Any other edit of a large source file | TODO | 2.09 s | **0.39-0.58 s** |
-| New function in a header that 218 files use | TODO | 2.09 s | **0.03 s** |
+---
+
+Clangwerk is a debug-build compiler for C++. It keeps Clang in memory between
+builds, generates each function once per program, and after an edit compiles
+the functions that changed. In RocksDB, 351 files, an edited function runs
+**0.14 s** after the call.
+
+- **Language:** Clang 23's own parser, checks and messages
+- **Standard library:** the system's libstdc++, unchanged
+- **Changes to Clang:** four patches, 254 added lines
+- **System:** x86-64 Linux; Windows through WSL2
+
+## Performance
+
+RocksDB 10.10.1, debug build, from the call to the linked program.
+Ryzen 9 5950X, 32 threads.
+
+| | Clang 23 | FTLC 0.4.28 | Clangwerk |
+|---|---:|---:|---:|
+| Edit in a function body | TODO | 2.09 s | **0.14 to 0.34 s** |
+| Other edits of a large source file | TODO | 2.09 s | **0.39 to 0.58 s** |
+| New function in a header with 218 users | TODO | 2.09 s | **0.03 s** |
 | Build after `make clean` | TODO | 2.05 s | **0.24 s** |
 | Build from nothing | TODO | 2.05 s | 3.0 s |
 
-<sub>From the call to the linked program, on a Ryzen 9 5950X with 32 threads. [How it was measured](#measurements).</sub>
+TODO other projects
+
+[RESULTS.md](RESULTS.md) has the method, the CPU times and the steps in
+between. `bench/28-projects.py` repeats the comparison.
 
 ## Quick start
 
@@ -27,86 +49,77 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 ./build.sh --pgo --prefix ~/.local
 ```
 
-Give `cwk` your compiler flags and all source files. Call it again after each edit.
+`build.sh` downloads the upstream sources of LLVM and TPDE, applies the
+patches and installs `cwk`. [docs/platforms.md](docs/platforms.md) covers other
+distributions, Windows and macOS.
 
 ```sh
 cwk -o app -- -std=c++20 -Iinclude src/*.cpp -lpthread && ./app
 ```
 
-The first call starts a server that waits for the next one. `cwk -stop` ends it. Guides for each system are in [docs/platforms.md](docs/platforms.md).
+The same command after each edit builds the changes.
 
-## Clang's C++
+| Option | Effect |
+|---|---|
+| `-o FILE` | Name of the program |
+| `-objdir DIR` | Folder for objects, `cwk.o` by default |
+| `-j N` | Number of threads, all by default |
+| `-exact` | Compiles every dependent file before the answer |
+| `-fresh` | Ignores earlier builds |
+| `-once` | One build, then the server ends |
+| `-v` | Times and files of each step |
+| `-stop` | Ends the server |
 
-Clang's own parser and semantic analysis read every line, and the standard library is the one that your system ships, unchanged. Close to two decades of work on Clang, and more on libstdc++, come along for free: language support, error messages, and code that already builds with Clang.
+## Compatibility
 
-The speed comes from not doing the same work twice.
+- **C++ support:** Clang 23.1.8, C++98 to C++26
+- **Standard library:** the system's libstdc++
 
-## How it gets there
+## Techniques
 
-### Ideas that FTLC explored too
+**Explored by FTLC, also in Clangwerk**
+- **Whole program:** one server knows all files, their headers and their functions
+- **Headers:** one reading per header for all files
+- **Library functions:** compilation on first use
+- **Threads inside a file:** several compilers for the functions of one large file
+- **Memory:** own allocator on 2 MB pages
+- **Object code:** direct output, no assembler
 
-| Technique | In FTLC | In Clangwerk |
-|---|---|---|
-| The whole program is one job | One process compiles all files together | One server knows all files. Each file still compiles on its own |
-| Each header is read once | Results are kept with the macros they depended on | Files start from a live Clang that has read the shared headers |
-| Library functions wait until they are used | Bodies of its own library | Bodies of every inline and template function in shared headers |
-| Large files on several threads | Inside one process | Several processes share the functions of a file |
-| Memory in large blocks and huge pages | Own allocator | Own allocator, made for processes that fork |
-| No assembler | Writes the program itself | TPDE writes object files, mold links them |
+**Components**
+- **[Clang](https://github.com/llvm/llvm-project):** reads C++
+- **[TPDE](https://github.com/tpde2/tpde):** writes machine code in a single pass
+- **[mold](https://github.com/rui314/mold):** links the program
 
-### What it is made of
+**Added after profiling Clang**
+- **Forked compilers:** each file starts from a copy-on-write copy of a Clang that has the shared headers in memory
+- **Function ownership:** a table in shared memory names one file per function; RocksDB's files ask for 218,913 inline and template functions, 66,025 of them different
+- **Function bodies on demand:** Clang stores header functions as tokens and parses the ones that a file emits
+- **Function-level edits:** new code for the changed functions, and a jump from the old code to the new
+- **Background confirmation:** a whole compile after the answer, so that the objects equal those of a build from nothing
+- **Change tracking by name:** a header edit compiles the files that mention what changed
+- **Fork-aware allocator:** a third fewer page faults
+- **Content check:** a changed time stamp with the same content causes no work
 
-- **[Clang 23](https://github.com/llvm/llvm-project)** reads C++. Four small patches, 254 added lines, let it put work off until it is needed.
-- **[TPDE](https://github.com/tpde2/tpde)** generates machine code in a single pass. LLVM takes over where TPDE does not reach.
-- **[mold](https://github.com/rui314/mold)** links.
+[docs/how-it-works.md](docs/how-it-works.md) describes each one.
 
-### What profiling added
+## Tests
 
-- **Forked compilers**: a precompiled header without the file. Each compiler is a copy-on-write `fork()` of a Clang that has already read the headers.
-- **One owner for each function**: 351 files ask for 218,913 inline and template functions, and 66,025 of them are different. A table in shared memory lets the first file that needs one generate it for all.
-- **Bodies on demand**: function bodies in headers stay unread until some file emits them.
-- **Function-level edits**: only the functions that changed compile. The old code jumps to the new code, and a whole compile confirms the result in the background.
-- **Changes tracked by name**: a header edit recompiles the files that can notice it, not every file that includes it.
-- **Idle threads split large files** during an edit.
-- **Memory that suits forking**: a compiler never writes to pages of its parent, which removes a third of the page faults.
-
-[docs/how-it-works.md](docs/how-it-works.md) explains each one.
-
-## Measurements
-
-TODO table of projects
-
-| | Clang | FTLC | Clangwerk |
-|---|---|---|---|
-| CPU time, RocksDB from nothing | TODO | 4.0 s | TODO |
-| Optimised builds | yes | yes | debug only |
-| Targets | all of LLVM's | x86-64, arm64, WebAssembly; Linux, macOS, Windows | x86-64 Linux |
-
-- **Same edits, same machine, same flags** for all three. Clang gets 32 threads, dependency tracking and mold. `bench/28-projects.py` repeats everything.
-- **Every program is run** after every build, and its output is compared.
-- More figures and findings: [RESULTS.md](RESULTS.md).
-
-## Is the program right?
-
-- **Same code**: with each function generated once, the 76,313 shared and 14,505 local functions and variables of RocksDB match a build in which every file makes its own. 0 differ.
-- **Edits**: random edits of functions and headers, awkward C++ (static variables, lambdas, exceptions, threads, virtual functions), and edits that arrive while the last ones still compile. The scripts are in `bench/`.
-- **It builds itself**: `cwk` compiles its own source, and the result builds RocksDB.
+- **Same code:** 76,313 shared and 14,505 local functions and variables of RocksDB, equal to those of a build with one copy per file
+- **Function edits:** random edits in all source files, and 55 edits of a file with static variables, lambdas, exceptions, threads and virtual functions
+- **Header edits:** random edits, also while the files of the last edit still compile
+- **Self-build:** `cwk` compiles its own source; the resulting `cwk` builds RocksDB
 
 ## Limits
 
-- Debug builds (`-O0`). For a release, use Clang with the same flags.
-- All files of one call share the same flags. C++ sources only.
-- `-g` is not tested yet.
-- Until the background compile ends, a second or two, line numbers in functions that did not change can be those from before the edit.
-
-## Next
-
-- arm64 Linux and Windows programs as targets
-- Debug information
-- Reading `compile_commands.json`, with flags per file
+- **Optimisation:** `-O0` only; use Clang for release builds
+- **Flags:** one set for all files of a call
+- **Sources:** C++ files; C files go in as objects or libraries
+- **CPU time, build from nothing:** TODO CPU-seconds for RocksDB, 4.0 with FTLC
+- **Targets:** x86-64 Linux; arm64 Linux and Windows are in development
 
 ## Licence
 
 TODO
 
-Clang and LLVM, TPDE and mold are projects of their own authors. The files in `patches/` change LLVM and are under its licence, Apache 2.0 with LLVM exceptions.
+`patches/` changes LLVM and has LLVM's licence, Apache 2.0 with LLVM
+exceptions.

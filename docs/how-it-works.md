@@ -1,41 +1,81 @@
 # How Clangwerk works
 
-Clangwerk is one program, `cwk`. It contains Clang and TPDE as libraries, starts a server on the first call, and stays ready for the next one. `src/cwk.cpp` holds the server and the compiler processes, `src/names.h` finds out whom a header change reaches, `src/part.h` handles single functions, and `src/memory.h` is the memory allocator. `patches/` has four small patches for Clang.
+`cwk` is one program with Clang and TPDE as libraries. The first call starts a
+server for the calls that follow.
 
-## Processes instead of precompiled headers
+| File | Content |
+|---|---|
+| `src/cwk.cpp` | Server, layers, compilers |
+| `src/names.h` | Reach of a header change |
+| `src/part.h` | Single functions and shares of a file |
+| `src/memory.h` | Memory allocator |
+| `patches/` | Four patches for Clang and LLVM |
 
-- **Layers**: a layer is a live Clang process that has read some shared headers. The next layer is a `fork()` of it that has read more. Memory is shared copy-on-write, so nothing is written to disk and read back.
-- **Compilers**: each source file compiles in a `fork()` of a layer. It finds the shared headers already parsed, and the operating system copies only the pages that it changes. Files stay isolated from each other.
-- **Order**: headers load in the order that unlocks the most work first, and files start while later headers still load.
-- **After a header edit**: only the layers from that header on are replaced.
-- **Safety**: a file that does not go with the shared headers steps back a layer, in the end to none. Then it compiles as with plain Clang.
+## Processes
 
-## Each piece of code once per program
+- **Server:** knows the files, their dependencies and their symbols; parses nothing
+- **Layer:** a live Clang process with some shared headers in memory; each layer is a `fork()` of the one before with more headers
+- **Compiler:** a `fork()` of a layer that parses one source file and writes its object
 
-- **Shared functions**: an inline or template function lands in every file that uses it: 218,913 copies of 66,025 functions in RocksDB. The compilers share a table in memory. The first one to need a function claims it and generates it, and the others only declare it (patch 0003).
-- **Templates on demand**: the bodies of template functions are instantiated when code generation asks for them, by the one file that emits them.
-- **Bodies on demand**: inline and template function bodies in shared headers stay as tokens until some file emits them (patch 0004). Name lookup then sees only what was declared before that place, as the language asks.
+The kernel copies a page when a compiler writes to it. A file that does not go
+with the shared headers steps back a layer, in the last case to an empty Clang.
+
+**Header order.** The server puts the headers first that let the most source
+text start. Files compile while later headers load. A header edit replaces the
+layers from that header on.
+
+## Functions
+
+**Ownership.** Every file that uses an inline or template function would emit
+its own copy. The compilers share a table of function names. The first compiler
+that needs a function claims it, and the others declare it (patch 0003).
+
+**Bodies on demand.** Clang stores the bodies of inline and template functions
+in shared headers as tokens. It parses a body when a file emits the function
+(patch 0004). Name lookup then ignores what the header declares after that
+place.
 
 ## Edits
 
-- **Function bodies**: `cwk` compares the text of the file with the text of the last object. If only bodies of functions differ, it compiles those functions and nothing else. The old code of each one becomes a jump to the new one.
-- **Anything else in a large file**: idle threads share it. Each takes a part of the functions, first come, first served, and the linker joins the results.
-- **Headers**: an index of names tells which files can notice a change. Those compile before the answer.
-- **Confirmation**: right after the answer, a whole compile runs in the background with low priority and replaces the quick result. The objects are then the same as in a build from nothing. With `-exact`, everything compiles before the answer.
+| Edit | Work before the answer |
+|---|---|
+| Comment, time stamp | None |
+| Function bodies | The changed functions |
+| Other changes in a source file | The file; idle threads share its functions |
+| Header | The files that mention a changed name |
 
-## Code and linking
+**Function bodies.** `cwk` compares the source with the text of the last object.
+If the changes lie inside functions, it compiles these functions into a second
+object and writes a jump to the new code at the start of the old code.
 
-- **TPDE** writes the machine code in one pass. A file that TPDE hands back goes through LLVM's own code generator.
-- **mold** links.
-- **Clang on huge pages**: the compiler's own code and data use 2 MB pages, which makes `fork()` and memory access cheaper.
-- **Allocator**: memory that belongs to a parent process is never touched again, so that a compiler copies fewer pages. That removed a third of the page faults.
+**Confirmation.** After the answer, the server compiles the edited file and the
+other dependent files again with low priority. It replaces the quick objects and
+links. `-exact` does this work before the answer.
 
-## Rebuilds of something built before
+**Line numbers.** Until the confirmation ends, functions behind an edit keep the
+line numbers from before it.
 
-The last good build stays as a second name for the same files in `~/.cache/cwk`. After `make clean` or in a new session, `cwk` starts from there and compares contents, not only times. `-fresh` turns this off for one build, `CWK_CACHE=` for all.
+## Machine code
 
-## What was found by profiling and left out
+TPDE writes object files in a single pass. LLVM's own code generator takes over
+for modules that TPDE does not support and for builds with `-g`. mold links.
 
-- **AVX2 in the lexer**: lexing is 2.4 % of a file.
-- **Compiling only what `main` reaches**: 76 % of the code of RocksDB is reachable, so it saves little.
-- **Splitting large files in a build from nothing**: all threads are busy already, and the split adds work (3.0 s to 3.4 s). It is used for edits only.
+## Memory
+
+- **Large pages:** the code and the data of `cwk` use 2 MB pages
+- **Allocator:** a new process leaves the free blocks of its parent alone, so the kernel copies fewer pages
+- **Hash tables:** a layer keeps its tables half full, so that a compiler finds room (patch 0002)
+
+## Last build
+
+The server links the objects of the last good build into `~/.cache/cwk`. A new
+server without objects starts from there and compares contents. `-fresh` ignores
+this copy for one build. An empty `CWK_CACHE` turns it off.
+
+## Profiling results without a change
+
+| Idea | Finding |
+|---|---|
+| AVX2 in the lexer | Lexing takes 2.4 % of a file |
+| Code for reachable functions only | `main` reaches 76 % of RocksDB's code |
+| Shares of large files in a build from nothing | 3.4 s with shares, 3.0 s with whole files; all threads have work already |
