@@ -5,8 +5,8 @@ Clangwerk runs on Linux, and it can build programs for Windows. On Windows and m
 | System | Method | State |
 |---|---|---|
 | Ubuntu 24.04 | Native | Tested |
-| Debian 13 | Native | Untested |
-| Fedora 42 | Native | Untested |
+| Debian 13 | Native | Tested |
+| Fedora 45 | Native | Tested |
 | Arch Linux | Native | Untested |
 | openSUSE Tumbleweed | Native | Untested |
 | Ubuntu 22.04, RHEL 9 | Container | Untested |
