@@ -57,7 +57,7 @@ line numbers from before it.
 
 ## Machine code
 
-TPDE writes object files in a single pass. LLVM's own code generator takes over
+TPDE writes object files in a single pass. The LLVM code generator takes over
 for modules that TPDE does not support and for builds with `-g`. mold links.
 
 ## Memory
@@ -77,5 +77,5 @@ this copy for one build. An empty `CWK_CACHE` turns it off.
 | Idea | Finding |
 |---|---|
 | AVX2 in the lexer | Lexing takes 2.4 % of a file |
-| Code for reachable functions only | `main` reaches 76 % of RocksDB's code |
+| Code for reachable functions only | `main` reaches 76 % of the RocksDB code |
 | Shares of large files in a build from nothing | 3.4 s with shares, 3.0 s with whole files; all threads have work already |

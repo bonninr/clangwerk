@@ -37,7 +37,7 @@ builds `cwk` and compiles a test program with it.
 | `--work DIR` | Folder for sources and builds, `work` by default |
 | `-j N` | Number of threads |
 
-`CC` and `CXX` choose the compiler. The system's own Clang stays as it is.
+`CC` and `CXX` choose the compiler. The system Clang stays unchanged.
 
 ## Ubuntu and Debian
 

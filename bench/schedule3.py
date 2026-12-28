@@ -34,7 +34,7 @@ def closure(item): # headers that an item brings, from the files that include it
     return graph_needs[item]
 popular = sorted((i for i in count if count[i] >= len(files) // 70), key=lambda i: (i[0] != '<', -count[i]))
 sizes = {f: os.path.getsize(SRC + '/' + f[len(R):]) if f not in missing_src else 1000 for f in files}
-# A file's time was measured with the popular headers read, so it includes the others.
+# The time of a file was measured with the popular headers read, so it includes the others.
 known = set(system)
 for i in popular: known |= closure(i)
 extra = {f: C(needs[f] - known) for f in files}; own = {f: max(.01, own[f] - extra[f]) for f in files}

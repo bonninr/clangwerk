@@ -19,7 +19,7 @@ the functions that changed. In RocksDB, 351 files, an edited function runs
 **0.14 s** after the call.
 
 - **Language:** Clang 23's own parser, checks and messages
-- **Standard library:** the system's libstdc++, unchanged
+- **Standard library:** system libstdc++, unchanged
 - **Changes to Clang:** four patches, 254 added lines
 - **System:** x86-64 Linux; Windows through WSL2
 
@@ -73,7 +73,7 @@ The same command after each edit builds the changes.
 ## Compatibility
 
 - **C++ support:** Clang 23.1.8, C++98 to C++26
-- **Standard library:** the system's libstdc++
+- **Standard library:** system libstdc++
 
 ## Techniques
 
@@ -92,7 +92,7 @@ The same command after each edit builds the changes.
 
 **Added after profiling Clang**
 - **Forked compilers:** each file starts from a copy-on-write copy of a Clang that has the shared headers in memory
-- **Function ownership:** a table in shared memory names one file per function; RocksDB's files ask for 218,913 inline and template functions, 66,025 of them different
+- **Function ownership:** a table in shared memory names one file per function; the RocksDB files ask for 218,913 inline and template functions, 66,025 of them different
 - **Function bodies on demand:** Clang stores header functions as tokens and parses the ones that a file emits
 - **Function-level edits:** new code for the changed functions, and a jump from the old code to the new
 - **Background confirmation:** a whole compile after the answer, so that the objects equal those of a build from nothing
@@ -123,5 +123,4 @@ The same command after each edit builds the changes.
 
 TODO
 
-`patches/` changes LLVM and has LLVM's licence, Apache 2.0 with LLVM
-exceptions.
+`patches/` changes LLVM under the LLVM licence, Apache 2.0 with LLVM exceptions.
