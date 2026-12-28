@@ -110,6 +110,7 @@ Options for `cwk` come before the `--`. Everything after it goes to Clang and th
 | `-fresh` | Ignore earlier builds |
 | `-once` | Exit after one build |
 | `-v` | Print timings |
+| `-version` | Print the version |
 
 ## Compatibility
 

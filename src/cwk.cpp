@@ -115,6 +115,7 @@ extern bool FoldingSetSparse; // patches/0002
 #include "coff.h"
 #include "join.h"
 #include "keep.h"
+#include "lines.h"
 #include "names.h"
 #include "part.h"
 
@@ -434,7 +435,10 @@ static struct {
   llvm::StringRef text;
   string base; // the text that the last object was made from
   vector<part::Hunk> hunks;
-  vector<bool> found; // hunks that are in a function
+  vector<part::Hunk> all; // with those that only change comments
+  vector<bool> found;     // hunks that are in a function
+  lines::Places places;   // in the old text
+  std::set<unsigned> moved; // those of them that are on another line now
   struct Function {
     FunctionDecl *decl;
     part::Range range;
@@ -460,6 +464,8 @@ static struct {
 
   bool has(llvm::StringRef name) const { return code.M ? code.has(name) && !names.count(name) && !stored::belongs(name, names) : old.has(name); }
 } changes;
+
+static lines::Places places; // in this file, by the text as it is now
 
 // The Clang for its headers and for linking. It is next to this program, wherever someone put the two.
 static const string &own_clang() {
@@ -665,7 +671,13 @@ struct SharedHeaderGuard : PPCallbacks {
   }
   void SourceRangeSkipped(SourceRange R, SourceLocation) override { braces.skip(R); }
   void MacroUndefined(const Token &Name, const MacroDefinition &, const MacroDirective *) override { macro(Name); }
-  void MacroExpands(const Token &T, const MacroDefinition &MD, SourceRange, const MacroArgs *) override { use(T, MD); }
+  void MacroExpands(const Token &T, const MacroDefinition &MD, SourceRange, const MacroArgs *) override {
+    use(T, MD);
+    if (const MacroInfo *I = MD.getMacroInfo(); !I || !I->isBuiltinMacro() || T.getIdentifierInfo()->getName() != "__LINE__") return;
+    auto [F, at] = SM.getDecomposedExpansionLoc(T.getLocation());
+    const DeclContext *C = g.ci->getSema().CurContext;
+    if (F == g.first) places.all[at] = C && !C->isFileContext() && !C->isDependentContext();
+  }
   void Defined(const Token &T, const MacroDefinition &MD, SourceRange) override { use(T, MD, true); }
   void Ifdef(SourceLocation, const Token &T, const MacroDefinition &MD) override { use(T, MD); }
   void Ifndef(SourceLocation, const Token &T, const MacroDefinition &MD) override { use(T, MD, true); }
@@ -678,7 +690,9 @@ struct SharedHeaderGuard : PPCallbacks {
     fresh = view::seen.contains(header) || !g.headers.count(to) ? SourceLocation() : Loc;
     view::arrivals.push_back({Loc, header}), view::seen.add(header);
   }
+  // A header without a guard is read again here, so only the others can be different from what the file would have.
   void FileSkipped(const FileEntryRef &F, const Token &, SrcMgr::CharacteristicKind) override {
+    if (fresh.isValid() && risky) without_shared("it defines a macro that they use, before " + path_of(F.getFileEntry()));
     if (fresh.isValid() && misplaced(braces.place(fresh), SM, F)) without_shared("it includes one of them inside of braces: " + path_of(F.getFileEntry()));
   }
 };
@@ -702,9 +716,7 @@ struct UsedHeaders : RecursiveASTVisitor<UsedHeaders> {
     if (TagDecl *D = T->getAsTagDecl()) use(D), use(D->getDefinition());
     return true;
   }
-  // A header without a guard is read again here, so only the others can be different from what the file would have.
 };
-    if (fresh.isValid() && risky) without_shared("it defines a macro that they use, before " + path_of(F.getFileEntry()));
 
 // The steps that Clang takes at the end of a file. Done once for the shared headers.
 static void finish_templates(Sema &S) {
@@ -1611,6 +1623,23 @@ static bool emit_changed(llvm::Module &M, const string &path) {
   return write_file(path, all.data(), all.size());
 }
 
+// Completes the places that depend on the number of their line. __LINE__ is there already.
+static void find_places(SourceManager &SM) {
+  if (changes.on)
+    for (auto [at, alone] : changes.places.all)
+      if (auto now = part::new_offset(changes.all, at)) places.all.try_emplace(*now, alone); // the functions that this compiler has skipped
+  auto known = [](const char *name) { return g.ast->Idents.find(name) != g.ast->Idents.end(); };
+  bool there = known("__builtin_LINE");
+  if (known("__builtin_source_location"))
+    for (auto *N : g.ast->getTranslationUnitDecl()->lookup(&g.ast->Idents.get("std")))
+      if (auto *std = dyn_cast<NamespaceDecl>(N))
+        for (auto *D : std->lookup(&g.ast->Idents.get("source_location"))) there |= !view::hides(D->getLocation());
+  if (!there) return;
+  lines::Defaults V(SM, g.first, places);
+  for (Decl *D : g.ast->getTranslationUnitDecl()->decls())
+    if (D->getLocation().isValid() && !(SM.getFileID(SM.getExpansionLoc(D->getLocation())) < g.first)) V.TraverseDecl(D);
+}
+
 // Writes the files that this one includes or uses. The server adds what those include.
 static bool write_deps(SourceManager &SM, const string &path = "") {
   UsedHeaders V(SM);
@@ -1866,6 +1895,12 @@ template struct Private<&Preprocessor::InCachingLexMode, &Preprocessor::CurToken
 bool has_read_ahead(const Preprocessor &PP);
 bool in_macro(const Preprocessor &PP);
 
+// Reaches a private member of Clang, the numbers that it has given to what is inside of each function.
+using NumbersInside = llvm::DenseMap<const DeclContext *, std::unique_ptr<MangleNumberingContext>> ASTContext::*;
+NumbersInside numbers_inside(ASTContext *);
+template <NumbersInside member> struct Reach { friend NumbersInside numbers_inside(ASTContext *) { return member; } };
+template struct Reach<&ASTContext::MangleNumberingContexts>;
+
 // Functions that are used only by skipped ones would look unused.
 static void ignore_unused() {
   auto &D = g.ci->getDiagnostics();
@@ -1906,12 +1941,6 @@ struct NewBodies {
       const unsigned end = SM.getDecomposedExpansionLoc(F->getEndLoc()).second;
       if (std::none_of(H.hunks.begin(), H.hunks.end(), [&, at = at](auto &h) { return h.end >= at && h.begin <= end; })) return nullptr;
       stale_layer("a function of a header that a macro makes");
-// Reaches a private member of Clang, the numbers that it has given to what is inside of each function.
-using NumbersInside = llvm::DenseMap<const DeclContext *, std::unique_ptr<MangleNumberingContext>> ASTContext::*;
-NumbersInside numbers_inside(ASTContext *);
-template <NumbersInside member> struct Reach { friend NumbersInside numbers_inside(ASTContext *) { return member; } };
-template struct Reach<&ASTContext::MangleNumberingContexts>;
-
     }
     const unsigned end = SM.getFileOffset(type.getRParenLoc()) + 1;
     auto range = part::definition(H.old, end, options);
@@ -1976,6 +2005,8 @@ template struct Reach<&ASTContext::MangleNumberingContexts>;
     vector<Decl *> inside(F->decls_begin(), F->decls_end());
     for (Decl *D : inside)
       if (!isa<ParmVarDecl>(D) && D->getLexicalDeclContext() == F) F->removeDecl(D);
+    // The linker names of static variables have numbers, which start again.
+    (F->getASTContext().*numbers_inside(nullptr)).erase(F);
   }
   // A function that the layer has parsed goes back to one of which only the text is known.
   void unparse(FunctionDecl *F, Header &H, part::Range was, part::Range is) {
@@ -2008,8 +2039,6 @@ template struct Reach<&ASTContext::MangleNumberingContexts>;
     }
   }
   // Finds the functions in these headers that have a body.
-    // The linker names of static variables have numbers, which start again.
-    (F->getASTContext().*numbers_inside(nullptr)).erase(F);
   void find(DeclContext *DC, vector<FunctionDecl *> &found) {
     SourceManager &SM = g.ci->getSourceManager();
     for (Decl *D : DC->noload_decls()) {
@@ -2076,7 +2105,7 @@ static void find_changed_functions(SourceManager &SM) {
   if (g.shared->state[g.unit] != Asked) return new_bodies.run();
   changes.text = SM.getBufferData(g.first);
   changes.base = read_file(object(g.file, ".text"));
-  auto hunks = part::compare(changes.base, changes.text, g.ci->getLangOpts());
+  auto hunks = part::compare(changes.base, changes.text, g.ci->getLangOpts(), &changes.all);
   auto give_up = [&](const char *why) {
     if (!g.optimised || g.shared->swapped) whole_file(why);
     if (g.verbose) fprintf(stderr, "cwk: the whole file: %s\n", why); // this compiler goes on with it
@@ -2084,6 +2113,16 @@ static void find_changed_functions(SourceManager &SM) {
     g.shared->state[g.unit] = Unknown;
   };
   if (!hunks) return give_up("a preprocessor line or a long comment");
+  if (!changes.places.read(read_file(object(g.file, ".lines")), text_key(changes.base))) return give_up("the lines of its functions are not known");
+  for (int k = -1, lines = 0; k < int(changes.all.size()); ++k) {
+    if (k >= 0) lines += changes.text.slice(changes.all[k].begin, changes.all[k].end).count('\n') - llvm::StringRef(changes.base).slice(changes.all[k].old_begin, changes.all[k].old_end).count('\n');
+    if (!lines) continue;
+    const unsigned from = changes.all[k].old_end, to = k + 1 < int(changes.all.size()) ? changes.all[k + 1].old_begin : ~0u;
+    for (auto it = changes.places.all.lower_bound(from); it != changes.places.all.end() && it->first < to; ++it) {
+      if (!it->second) return changes.moved.clear(), give_up("the number of a line outside of functions");
+      changes.moved.insert(it->first);
+    }
+  }
   if (g.optimised) {
     stored::File kept;
     stored::Change last; // of an edit that the server has not put into the kept code
@@ -2108,7 +2147,7 @@ static void find_changed_functions(SourceManager &SM) {
       if (!changes.code.has(name) && !llvm::is_contained(changes.touched, name)) changes.touched.push_back(name.str());
     }
   }
-  if (hunks->empty() && changes.touched.empty() && changes.wanted.empty()) { // only comments
+  if (hunks->empty() && changes.touched.empty() && changes.wanted.empty() && changes.moved.empty()) { // only comments
     g.shared->state[g.unit] = Same;
     _exit(0);
   }
@@ -2322,7 +2361,7 @@ struct ChangesConsumer : MultiplexConsumer {
       if (at >= f.range.begin && at <= f.range.close) return false; // in a class in a changed function
     auto &hunks = changes.hunks;
     const bool inside = std::any_of(hunks.begin(), hunks.end(), [&, at = at](auto &h) { return h.begin <= at && at < h.end; });
-    if (!inside && std::none_of(hunks.begin(), hunks.end(), [&, at = at](auto &h) { return h.begin > at; })) return true;
+    if (!inside && changes.moved.empty() && std::none_of(hunks.begin(), hunks.end(), [&, at = at](auto &h) { return h.begin > at; })) return true;
     FunctionTypeLoc type = F->getFunctionTypeLoc();
     if (!type || type.getRParenLoc().isInvalid()) return true;
     auto [end_file, end] = SM.getDecomposedExpansionLoc(type.getRParenLoc());
@@ -2338,15 +2377,17 @@ struct ChangesConsumer : MultiplexConsumer {
     bool changed = false;
     for (size_t i = 0; i < hunks.size(); ++i)
       if (range->begin < hunks[i].begin && hunks[i].end <= range->close) changes.found[i] = changed = true;
-    if (!changed) return true;
+    const unsigned old_begin = part::old_offset(changes.all, range->begin), old_close = part::old_offset(changes.all, range->close);
+    const auto first_moved = changes.moved.lower_bound(old_begin), last_moved = changes.moved.upper_bound(old_close);
+    if (!changed && first_moved == last_moved) return true;
     if (F->hasAttr<AlwaysInlineAttr>() || F->hasAttr<GNUInlineAttr>() || F->hasAttr<ConstructorAttr>() || F->hasAttr<DestructorAttr>() ||
         F->hasAttr<AliasAttr>() || F->hasAttr<IFuncAttr>() || F->hasAttr<AsmLabelAttr>() || F->isMultiVersion())
       whole_file("an attribute");
     if (F->isConstexpr() || F->getReturnType()->getContainedDeducedType()) whole_file("a function whose callers depend on its body");
     // The function must have been there before, with the same beginning and end.
-    auto before = part::definition(changes.base, part::old_offset(hunks, end + 1), options);
-    if (!before || before->begin != part::old_offset(hunks, range->begin) || before->close != part::old_offset(hunks, range->close))
-      whole_file("the function ends elsewhere");
+    auto before = part::definition(changes.base, part::old_offset(changes.all, end + 1), options);
+    if (!before || before->begin != old_begin || before->close != old_close) whole_file("the function ends elsewhere");
+    changes.moved.erase(first_moved, last_moved);
     changes.functions.push_back({F, *range});
     return false;
   }
@@ -2487,6 +2528,7 @@ struct ChangesConsumer : MultiplexConsumer {
             !part::tokens(llvm::StringRef(changes.base).slice(h.old_begin, h.old_end), g.ci->getLangOpts()).empty())
           whole_file("a change outside of functions");
       }
+      if (!changes.moved.empty()) whole_file("the number of a line outside of functions");
       if (!changes.added.empty()) { // headers that only this file has can know the name too
         auto &SM = g.ci->getSourceManager();
         for (unsigned n = 0; n < SM.local_sloc_entry_size(); ++n) {
@@ -2739,6 +2781,10 @@ static void use_large_pages_for_code() {
     auto &SM = CI.getSourceManager();
     llvm::StringRef used = SM.getBufferData(g.first);
     ok = ok && write_file(new_text, used.data(), used.size());
+    find_places(SM);
+    const string list = places.write(text_key(used)), numbers = object(g.file, ".lines");
+    // Without this file there are none. One with the key of another text says that they are not known.
+    if (ok && !list.empty()) ok = write_file(numbers + ".new", list.data(), list.size()) && !rename((numbers + ".new").c_str(), numbers.c_str());
     // The list of inlined functions belongs to the object. This compiler can be stopped at any time, and the last object
     // then needs the last list.
     auto put_list = [] {
@@ -2746,18 +2792,23 @@ static void use_large_pages_for_code() {
       if (rename(object(g.file, ".new.in").c_str(), list.c_str())) unlink(list.c_str());
     };
     if (!ok) unlink(object(g.file, ".new.in").c_str());
+    auto put_text = [&] {
+      if (rename(new_text.c_str(), text.c_str())) return false;
+      if (list.empty()) unlink(numbers.c_str());
+      return true;
+    };
     if (ok && changes.on) {
       put_list();
-      ok = !rename(new_text.c_str(), text.c_str()) && !rename(made.c_str(), path.c_str());
+      ok = put_text() && !rename(made.c_str(), path.c_str());
       if (ok) g.shared->state[g.unit] = Kept;
     } else if (ok && read_file(made) == read_file(path)) {
       unlink(made.c_str()), put_list();
-      ok = !rename(new_text.c_str(), text.c_str());
+      ok = put_text();
       if (ok) g.shared->state[g.unit] = Same;
     } else if (ok) {
       g.shared->state[g.unit] = Replacing;
       put_list();
-      ok = !rename(new_text.c_str(), text.c_str()) && !rename(made.c_str(), path.c_str());
+      ok = put_text() && !rename(made.c_str(), path.c_str());
       if (ok) g.shared->state[g.unit] = Done;
     }
   }
@@ -3668,6 +3719,12 @@ static bool put(const string &from, const string &to) {
   return !rename(made.c_str(), to.c_str());
 }
 
+// The same for the places in a file that depend on their line. Most have none.
+static void put_places(const string &from, const string &to, unsigned i) {
+  const string name = "/" + std::to_string(i) + ".lines";
+  if (access((from + name).c_str(), R_OK) || !put(from + name, to + name)) unlink((to + name).c_str());
+}
+
 // From objdir to the backup, or back. The state goes last, as it says that the rest is there.
 static bool copy_build(const string &from, const string &to, const string &program_from, const string &program_to) {
   std::error_code e;
@@ -3676,6 +3733,7 @@ static bool copy_build(const string &from, const string &to, const string &progr
   for (unsigned i = 0; i < g.files.size(); ++i)
     for (const char *kind : {".o", ".text"})
       if (string name = "/" + std::to_string(i) + kind; !put(from + name, to + name)) return false;
+      else if (string(kind) == ".text") put_places(from, to, i);
   return put(program_from, program_to) && put(from + "/state", to + "/state");
 }
 
@@ -4182,6 +4240,9 @@ static vector<unsigned> find_changes() {
   restart_loading(changed);
   if (g.optimised ? std::all_of(g.files.begin(), g.files.end(), [](auto &f) { return f.built == Yes; }) : !any_unconfirmed()) g.reach = {};
   NameIndex::Reach reach;
+  g.names_of.asserts = true;
+  for (auto &f : g.flags)
+    if (f == "-DNDEBUG" || f == "-UNDEBUG") g.names_of.asserts = f[1] == 'U';
   for (auto &c : changed)
     if (g.exact || (g.optimised && llvm::StringRef(c).contains("/include/c++/")) || !g.names_of.change(c, read_file(c), reach)) {
       blunt.insert(c);
@@ -4238,7 +4299,7 @@ static vector<unsigned> find_changes() {
       else if (f.deps.count(c)) f.built = Unconfirmed;
     }
     if (f.built == Yes && g.backed_up && access(object(i).c_str(), F_OK))
-      for (const char *kind : {".o", ".text"}) put(backup_folder() + "/" + std::to_string(i) + kind, object(i, kind));
+      put(backup_folder() + "/" + std::to_string(i) + ".o", object(i)), put(backup_folder() + "/" + std::to_string(i) + ".text", object(i, ".text")), put_places(backup_folder(), g.objdir, i);
     bool there = f.part == File::Shares || !access(object(i).c_str(), F_OK);
     for (unsigned k = 0; k < f.shares && f.part == File::Shares; ++k) there &= !access(object(i, share_ext(k, ".o").c_str()).c_str(), F_OK);
     if (f.built != No && !there) f.built = No, f.part = File::None, f.base = false, g.linked = false; // someone deleted it
@@ -4258,7 +4319,7 @@ static vector<unsigned> find_changes() {
   static const bool may_swap = !getenv("CWK_NO_SWAP");
   g.reading.clear(), g.shared->lines_moved = false;
   const bool sure = std::none_of(g.layers.begin(), g.layers.end(), [&](auto &l) { return std::any_of(changed.begin(), changed.end(), [&](auto &c) { return l.unsure.count(c); }); });
-  if (may_swap && sure && !g.windows && !g.c && blunt.empty() && reach.dirty.empty() && !reach.vague) {
+  if (may_swap && sure && !g.windows && !g.c && blunt.empty() && reach.dirty.empty() && !reach.vague && !reach.moved) {
     string text;
     for (auto &c : changed)
       if (std::any_of(g.layers.begin(), g.layers.end(), [&](auto &l) { return l.headers.count(c); })) g.swapped.insert(c), text += c + "\n";

@@ -3,7 +3,7 @@
 # '##' in the text stands for new functions, '%%' for calls of them, '~~' for a new overload
 # After each edit the program has to print what the same text prints when Clang compiles it
 import concurrent.futures, os, re, shutil, subprocess, sys, time
-os.environ.update(CWK_CACHE='', CWK_KEEP_CODE='1', CWK_VERIFY='1') # keeps the code of small files too
+os.environ.update(CWK_CACHE='', CWK_KEEP_CODE='1'); os.environ.setdefault('CWK_VERIFY', '1') # keeps the code of small files too
 cwk, only, W = sys.argv[1], sys.argv[2:], os.environ.get('DIR', '/root/w/t39')
 CLANG, LEVELS = os.environ.get('CLANG', '/root/llvm-rel/bin/clang++'), os.environ.get('LEVELS', '-O0 -O3').split()
 # Text of the file, and what main adds up. An edit changes 1111 to 2222 and back, and @@ to more and more lines

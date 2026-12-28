@@ -44,6 +44,7 @@ public:
     // The classes that a touched function is in, so that one of another class with the same name stays. None for any.
     std::unordered_map<Id, std::set<Id>> classes;
     bool vague = false; // an operator is touched, which the names cannot tell from other functions of its class
+    bool moved = false; // a function that depends on the number of its line is on another one
     void touch(Id id, Id cls) {
       const bool fresh = touched.insert(id).second;
       if (auto it = classes.find(id); !cls) classes.erase(id);
@@ -123,6 +124,9 @@ public:
     if (it == headers.end()) return false;
     Header now = parse(text);
     Header &old = it->second;
+    const Names numbers = line_words();
+    for (auto *h : {&old, &now})
+      for (auto &d : h->declarations) d.number = depends_on_line(d, numbers) ? d.lines : 0;
     bool clear = now.conditions == old.conditions;
     why = clear ? "" : "its conditions";
     vector<const Declaration *> gone, fresh;
@@ -131,6 +135,7 @@ public:
     for (auto *&a : gone)
       for (auto *&b : fresh)
         if (a && b && a->same_signature(*b)) {
+          if (a->number != b->number && a->text == b->text) r.moved = true;
           if (!touch(*a, r)) clear = false, why = show(*a);
           a = b = nullptr;
         }
@@ -202,6 +207,7 @@ public:
   }
 
   std::string why; // the reason for the last "everyone"
+  bool asserts = true; // whether assert() does something
 
   std::string describe(const Names &names, size_t most = 12) const {
     std::string s = std::to_string(names.size());
@@ -230,6 +236,7 @@ private:
   struct Token {
     Id id;
     Kind kind;
+    unsigned number = 0; // of its line
     bool line = false;  // the first one of a line
     bool space = false; // after a space
   };
@@ -242,6 +249,8 @@ private:
     Id field = 0;          // a member variable
     unsigned signature = 0; // the length of the text without the body
     unsigned place = 0;    // how many #if, #else and so on come before it
+    uint64_t lines = 0;    // which lines it is on
+    uint64_t number = 0;   // the same if its code depends on them, set by change()
     bool everyone = false; // its users need not mention it
     bool function = false;
     bool check = false; // a static_assert, which nothing depends on
@@ -251,7 +260,7 @@ private:
       return function && o.function && signature == o.signature && signature < text.size() && o.signature < o.text.size() &&
              scope == o.scope && place == o.place && std::equal(text.begin(), text.begin() + signature, o.text.begin());
     }
-    bool operator==(const Declaration &o) const { return scope == o.scope && place == o.place && text == o.text; }
+    bool operator==(const Declaration &o) const { return scope == o.scope && place == o.place && number == o.number && text == o.text; }
   };
 
   struct Header {
@@ -303,12 +312,15 @@ private:
     clang::Lexer lexer(clang::SourceLocation(), L, text.data(), text.data(), text.data() + text.size());
     Tokens out;
     clang::Token t;
+    const char *seen = text.data();
+    unsigned number = 1;
     for (;;) {
       lexer.LexFromRawLexer(t);
       if (t.is(clang::tok::eof)) break;
       const char *end = lexer.getBufferLocation();
       bool name = t.is(clang::tok::raw_identifier);
-      out.push_back({intern(llvm::StringRef(end - t.getLength(), t.getLength()), name), t.getKind(), t.isAtStartOfLine(), t.hasLeadingSpace()});
+      number += std::count(seen, end, '\n'), seen = end;
+      out.push_back({intern(llvm::StringRef(end - t.getLength(), t.getLength()), name), t.getKind(), number, t.isAtStartOfLine(), t.hasLeadingSpace()});
     }
     for (size_t i = 0; i + 1 < out.size(); ++i) {
       if (!words[out[i].id] || out[i + 1].kind != clang::tok::l_paren || !capitals(spelling[out[i].id])) continue;
@@ -566,7 +578,7 @@ private:
 
     Declaration make(const Tokens &c, Id cls, Id scope) const {
       Declaration d;
-      for (auto &t : c) d.text.push_back(t.id);
+      for (auto &t : c) d.text.push_back(t.id), d.lines = d.lines * 1099511628211u + t.number;
       d.cls = cls, d.scope = scope, d.place = place, d.signature = d.text.size();
       auto [in, fresh] = templates.try_emplace(scope, false);
       if (fresh) in->second = x.spelling[scope].contains("template");
@@ -699,6 +711,41 @@ private:
 
   // -------------------------------------------------------------------------------------------
   // Changes
+
+  // The words that stand for the number of a line, with the macros that lead to one.
+  Names line_words() const {
+    Names all;
+    auto add = [&](llvm::StringRef word) {
+      auto it = ids.find(word);
+      return it != ids.end() && all.insert(it->second).second;
+    };
+    add("__LINE__");
+    if (asserts) add("assert");
+    const bool calls = add("__builtin_LINE") | add("source_location");
+    auto mentions = [&](Id id) { return all.contains(id); };
+    for (bool more = !all.empty(); more;) {
+      more = false;
+      for (auto &[macro, names] : macros)
+        if (!all.contains(macro) && std::any_of(names.begin(), names.end(), mentions)) more = all.insert(macro).second;
+    }
+    // The functions that take the place of their call, with their classes, and other names for any of these
+    for (bool more = calls; more;) {
+      more = false;
+      for (auto &h : headers)
+        for (auto &d : h.second.declarations)
+          if ((d.function || (!d.declares.empty() && aliases.contains(d.declares[0]))) && std::any_of(d.text.begin(), d.text.begin() + d.signature, [&](Id id) { return mentions(id) && !macros.count(id); })) {
+            for (Id id : d.declares) more |= all.insert(id).second;
+            if (d.cls) more |= all.insert(d.cls).second;
+          }
+    }
+    all.erase(0);
+    return all;
+  }
+  // Only the body of a function counts. What needs everyone waits until after the answer.
+  bool depends_on_line(const Declaration &d, const Names &numbers) const {
+    if (d.check || d.everyone || d.inert || (d.open && !d.function) || (d.function && d.signature == d.text.size())) return false;
+    return std::any_of(d.text.begin() + (d.function ? d.signature : 0), d.text.end(), [&](Id id) { return numbers.contains(id); });
+  }
 
   // Collects the declarations that are not in both lists in the same order.
   static void compare(const vector<Declaration> &a, const vector<Declaration> &b, vector<const Declaration *> &gone,

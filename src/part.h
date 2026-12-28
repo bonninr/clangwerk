@@ -53,9 +53,9 @@ inline vector<std::pair<clang::tok::TokenKind, llvm::StringRef>> tokens(llvm::St
   }
 }
 
-// The differences between two texts, line by line. Those that only touch comments and space are left out. Nothing
-// if a preprocessor line changed.
-inline std::optional<vector<Hunk>> compare(llvm::StringRef was, llvm::StringRef is, const clang::LangOptions &options) {
+// The differences between two texts, line by line. Those that only touch comments and space are left out, and go to `all`
+// with the others. Nothing if a preprocessor line changed, or if the end of a comment did.
+inline std::optional<vector<Hunk>> compare(llvm::StringRef was, llvm::StringRef is, const clang::LangOptions &options, vector<Hunk> *all = nullptr) {
   auto lines = [](llvm::StringRef text) {
     vector<llvm::StringRef> all;
     while (!text.empty()) {
@@ -103,16 +103,23 @@ inline std::optional<vector<Hunk>> compare(llvm::StringRef was, llvm::StringRef 
   for (auto [b0, b1, a0, a1] : parts) {
     Hunk h{offset(is, b, b0), offset(is, b, b1), offset(was, a, a0), offset(was, a, a1)};
     llvm::StringRef before = is.take_front(h.begin).rtrim("\r\n"), now = is.slice(h.begin, h.end), then = was.slice(h.old_begin, h.old_end);
+    if (before.ends_with("\\") || now.rtrim("\r\n").ends_with("\\") || then.rtrim("\r\n").ends_with("\\")) return std::nullopt;
+    auto open = [](llvm::StringRef text) { // a comment that goes on
+      const size_t last = text.rfind("/*");
+      return last != text.npos && text.find("*/", last + 2) == text.npos;
+    };
+    if (open(now) || open(then)) return std::nullopt;
+    Hunk trimmed = h;
+    while (trimmed.begin < trimmed.end && trimmed.old_begin < trimmed.old_end && is[trimmed.begin] == was[trimmed.old_begin]) ++trimmed.begin, ++trimmed.old_begin;
+    while (trimmed.begin < trimmed.end && trimmed.old_begin < trimmed.old_end && is[trimmed.end - 1] == was[trimmed.old_end - 1]) --trimmed.end, --trimmed.old_end;
+    if (all) all->push_back(trimmed);
     auto x = tokens(now, options), y = tokens(then, options);
     if (x == y) continue;
-    for (auto &all : {x, y})
-      for (auto &[kind, text] : all)
+    for (auto &words : {x, y})
+      for (auto &[kind, text] : words)
         if (kind == clang::tok::hash || kind == clang::tok::hashhash) return std::nullopt;
-    if (before.ends_with("\\") || now.rtrim("\r\n").ends_with("\\") || then.rtrim("\r\n").ends_with("\\")) return std::nullopt;
     if (now.contains("R\"") || then.contains("R\"") || now.contains("*/") || then.contains("*/") || now.contains("/*") || then.contains("/*")) return std::nullopt;
-    while (h.begin < h.end && h.old_begin < h.old_end && is[h.begin] == was[h.old_begin]) ++h.begin, ++h.old_begin;
-    while (h.begin < h.end && h.old_begin < h.old_end && is[h.end - 1] == was[h.old_end - 1]) --h.end, --h.old_end;
-    hunks.push_back(h);
+    hunks.push_back(trimmed);
   }
   return hunks;
 }
@@ -121,6 +128,14 @@ inline std::optional<vector<Hunk>> compare(llvm::StringRef was, llvm::StringRef 
 inline unsigned old_offset(const vector<Hunk> &hunks, unsigned at) {
   for (size_t i = hunks.size(); i-- > 0;)
     if (hunks[i].end <= at) return at - hunks[i].end + hunks[i].old_end;
+  return at;
+}
+
+// The other way round. Nothing if it is inside of a difference.
+inline std::optional<unsigned> new_offset(const vector<Hunk> &hunks, unsigned at) {
+  for (size_t i = hunks.size(); i-- > 0;)
+    if (hunks[i].old_end <= at) return at - hunks[i].old_end + hunks[i].end;
+    else if (hunks[i].old_begin <= at) return std::nullopt;
   return at;
 }
 
