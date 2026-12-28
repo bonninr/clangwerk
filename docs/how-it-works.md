@@ -1,62 +1,55 @@
 # How Clangwerk works
 
-`cwk` contains Clang and TPDE as libraries. The first call starts a server that handles all later calls.
+A resident server, `cwk`, links Clang and TPDE as libraries.
 
-| File | Content |
-|---|---|
-| `src/cwk.cpp` | Server and compilers |
-| `src/names.h` | Reach of a header change |
-| `src/part.h` | Function-level compilation |
-| `src/memory.h` | Allocator |
-| `patches/` | Four patches for Clang and LLVM |
+## Layers
 
-## Processes
+A layer is a forked Clang with some shared headers parsed. Each source file compiles in a fork of the last layer that suits it. Conflicting files fall back a layer.
 
-- **Server:** tracks files, dependencies and symbols
-- **Layer:** a live Clang process with parsed headers, forked from the previous layer
-- **Compiler:** a fork of a layer that compiles one file
+Headers load in the order that unlocks the most source text, and files start in the meantime. A header edit rebuilds the layers from that header on.
 
-Processes share memory until one of them writes to it. A file that conflicts with the shared headers falls back to an earlier layer.
+## Sharing functions
 
-Headers load in the order that unlocks the most source text. Files start compiling while later headers load. A header edit replaces only the layers from that header on.
+Compilers claim inline and template functions in a shared table. The first claim generates the code, the rest emit a declaration (patch 0003).
 
-## Functions
-
-**Ownership.** Many files need the same inline or template function. The first compiler to need it claims it in a shared table and generates it. The others only declare it. This is patch 0003.
-
-**Lazy bodies.** Clang keeps header functions as tokens and parses a body when a file needs its code. Name lookup still sees only the declarations before that point. This is patch 0004.
+Header function bodies stay as tokens until needed (patch 0004). Lookup ignores later declarations.
 
 ## Edits
 
-| Edit | Work before linking |
+| Edit | Compiled before linking |
 |---|---|
-| Comment or time stamp | None |
-| Function body | Changed functions |
-| Other source change | One file, split across idle threads |
+| Comment, `touch` | Nothing |
+| Function body | That function |
+| Other source change | The file, split across idle threads |
 | Header | Files that mention a changed name |
 
-**Function patching.** The new code goes into a small second object. The old code starts with a jump to it.
-
-**Background check.** A full recompile of all dependent files follows at low priority and replaces the quick objects. Line numbers after an edit may be out of date until then. `-exact` runs this step first.
+A changed function goes into a second object. The old code jumps to it. A full recompile of all dependents then runs at low priority. Until it finishes, line numbers below the edit can be stale. `-exact` waits for it.
 
 ## Code generation
 
-TPDE generates code in a single pass. The LLVM code generator handles unsupported modules and builds with `-g`. mold links the program.
+TPDE, with LLVM as fallback and for `-g`.
 
 ## Memory
 
-- **Large pages:** 2 MB pages for code and data
-- **Allocator:** a new process avoids the free blocks of its parent, so fewer pages need a copy
-- **Hash tables:** layers leave spare room for their forks, patch 0002
+Code and data sit on 2 MB pages. A fork never reuses free blocks from its parent, and hash tables keep spare room for forks (patch 0002). Both cut page copies.
 
-## Build cache
+## Cache
 
-The last good build stays in `~/.cache/cwk` as hard links. A new server starts from it and compares file contents. `-fresh` skips the cache once. An empty `CWK_CACHE` disables it.
+`~/.cache/cwk` keeps hard links to the last good build. `CWK_CACHE=` disables it.
 
-## Rejected ideas
+## Tried and dropped
 
-| Idea | Finding |
+| Idea | Reason |
 |---|---|
-| AVX2 lexer | Lexing takes 2.4 % of a file |
-| Reachable code only | `main` reaches 76 % of the RocksDB code |
-| Split files in a first build | 3.4 s against 3.0 s |
+| AVX2 lexer | Lexing is 2.4 % of compile time |
+| Compiling reachable code only | 76 % of RocksDB is reachable |
+| Splitting files in full builds | 3.4 s instead of 3.0 s |
+
+## Source
+
+| | |
+|---|---|
+| `src/cwk.cpp` | Server, layers, compilers |
+| `src/names.h` | Header change tracking |
+| `src/part.h` | Function-level compilation |
+| `src/memory.h` | Allocator |

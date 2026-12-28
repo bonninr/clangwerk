@@ -13,15 +13,13 @@
 
 ---
 
-Clangwerk is a C++ compiler for fast debug builds. It keeps Clang in memory, generates each function once per program and recompiles only what changes. In RocksDB, a project of 351 files, a function edit reaches the linked program in **0.14 to 0.34 s**.
+Clang for the edit-build-run loop. In RocksDB (351 files), a function edit rebuilds and links in **0.14 to 0.34 s**.
 
-- **Front end:** Clang 23.1.8 with four small patches
-- **Standard library:** system libstdc++
-- **Platform:** x86-64 Linux
+Debug builds only, x86-64 Linux. Clang 23.1.8 with four small patches, TPDE for code generation, mold for linking.
 
 ## Performance
 
-RocksDB 10.10.1, debug build, Ryzen 9 5950X with 32 threads. Times run from the call to the linked program.
+RocksDB 10.10.1 at `-O0`, Ryzen 9 5950X, 32 threads, linking included.
 
 | | Clang 23 | FTLC 0.4.28 | Clangwerk |
 |---|---:|---:|---:|
@@ -29,11 +27,12 @@ RocksDB 10.10.1, debug build, Ryzen 9 5950X with 32 threads. Times run from the 
 | Other edit, large source file | TODO | 2.09 s | **0.39 to 0.58 s** |
 | New function in a header, 218 dependent files | TODO | 2.09 s | **0.03 s** |
 | Rebuild after `make clean` | TODO | 2.05 s | **0.24 s** |
-| First build | TODO | 2.05 s | 3.0 s |
+| Full build | TODO | 2.05 s | 3.0 s |
+| CPU time, full build | TODO | 4.0 s | TODO |
 
 TODO other projects
 
-Method and further figures are in [RESULTS.md](RESULTS.md).
+More in [RESULTS.md](RESULTS.md).
 
 ## Quick start
 
@@ -43,73 +42,69 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 ./build.sh --pgo --prefix ~/.local
 ```
 
-The script builds from upstream LLVM and TPDE sources. Other systems are in [docs/platforms.md](docs/platforms.md).
+This builds LLVM and TPDE from upstream sources. [Other systems](docs/platforms.md)
 
 ```sh
 cwk -o app -- -std=c++20 -Iinclude src/*.cpp -lpthread && ./app
 ```
 
-Run the same command after each edit.
+Same command for every rebuild.
 
-| Option | Effect |
+| Option | |
 |---|---|
-| `-o FILE` | Program name |
-| `-objdir DIR` | Object folder, default `cwk.o` |
-| `-j N` | Threads, default all |
-| `-exact` | Full recompile of dependent files before linking |
-| `-fresh` | No reuse of earlier builds |
-| `-once` | Single build without a resident server |
-| `-v` | Timing of each step |
-| `-stop` | Server shutdown |
+| `-o FILE` | Output binary |
+| `-objdir DIR` | Object directory, default `cwk.o` |
+| `-j N` | Jobs, default all threads |
+| `-exact` | Recompile all dependents before linking |
+| `-fresh` | Ignore previous builds |
+| `-once` | No resident server |
+| `-v` | Timings |
+| `-stop` | Stop the server |
 
 ## Compatibility
 
-Clangwerk uses the Clang front end and the system standard library.
+Real Clang front end, stock libstdc++.
 
-## Techniques
+## How it works
 
-**Explored by FTLC**
-- **Whole program:** one server for all files
-- **Headers:** one parse per program
-- **Library functions:** compiled on first use
-- **Large files:** split across idle threads
-- **Memory:** custom allocator on 2 MB pages
-- **Object code:** written directly, no assembler
+Ideas also found in FTLC:
 
-**Components**
-- **[Clang](https://github.com/llvm/llvm-project):** C++ front end
-- **[TPDE](https://github.com/tpde2/tpde):** single-pass code generator
-- **[mold](https://github.com/rui314/mold):** linker
+- Whole-program compilation in one job
+- Headers parsed once
+- Library functions compiled on first use
+- Large files split between threads
+- Bump allocation on huge pages
+- Object files without an assembler
 
-**Added after profiling**
-- **Forked compilers:** copy-on-write Clang processes with the headers already parsed
-- **Function ownership:** one file generates each shared function, 66,025 in RocksDB from 218,913 requests
-- **Lazy bodies:** header functions stay unparsed until a file needs them
-- **Function patching:** the old code jumps to the new code
-- **Background check:** a full recompile follows each quick result
-- **Name tracking:** files that mention a header change compile first, the rest in the background
-- **Fork-aware allocator:** a third fewer page faults
-- **Content hashes:** a new time stamp alone triggers no work
+Added after profiling Clang:
 
-[docs/how-it-works.md](docs/how-it-works.md) explains each technique.
+- `fork()` from a live Clang with the headers parsed, no PCH
+- Each inline or template function compiled once: 66,025 in RocksDB, down from 218,913
+- Header function bodies parsed on demand
+- Function-level recompilation, old code patched with a jump to the new
+- Full recompile in the background after each quick one
+- Header edits tracked by name, so most dependents can wait
+- Allocator tuned for copy-on-write, a third fewer page faults
+- Content hashes, so `touch` triggers no rebuild
+
+[Details](docs/how-it-works.md)
+
+Built with [Clang](https://github.com/llvm/llvm-project), [TPDE](https://github.com/tpde2/tpde) and [mold](https://github.com/rui314/mold).
 
 ## Tests
 
-- **First build:** 90,818 functions and variables of RocksDB match a build without sharing
-- **Edits:** random function and header changes, also during background work
-- **C++ cases:** 55 edits with static variables, lambdas, exceptions, threads and virtual functions
-- **Self-build:** a Clangwerk compiled by Clangwerk builds RocksDB
+- All 90,818 functions and variables in RocksDB match a build without sharing
+- Random function and header edits, including edits during background work
+- 55 edits around statics, lambdas, exceptions, threads and virtual functions
+- Self-hosting, including a RocksDB build with the result
 
 ## Limits
 
-- **Optimisation:** `-O0` only
-- **Flags:** one set per program
-- **Sources:** C++ only
-- **CPU time, first build of RocksDB:** TODO s, FTLC 4.0 s
-- **Unused header functions:** errors appear in `layers.log` only
-- **Static variables in shared headers:** some files may initialise an extra copy
-
-arm64 Linux and Windows targets are in development.
+- `-O0` only
+- C++ only, one set of flags per program
+- Errors in unused header functions go to `layers.log`
+- Some files may initialise an extra copy of a header static
+- arm64 Linux and Windows targets in progress
 
 ## Licence
 
