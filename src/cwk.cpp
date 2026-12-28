@@ -5,6 +5,9 @@
 //
 // With -fresh, nothing from earlier builds is used.
 //
+// With --target=x86_64-w64-mingw32 among the flags it builds Windows programs: LLVM makes the objects and lld links
+// them, as TPDE and mold write ELF only, and each file compiles as a whole.
+//
 // The first call starts a server. Calling the same command again compiles only what changed, and
 // links. Three kinds of process do the work:
 //
@@ -79,11 +82,13 @@
 #include "llvm/IR/Module.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
+#include "llvm/TargetParser/Host.h"
 #include "spdlog/spdlog.h"
 #include "tpde-llvm/LLVMCompiler.hpp"
 
@@ -95,6 +100,7 @@ extern bool FoldingSetSparse; // patches/0002
 #ifndef CWK_SYSTEM_MALLOC
 #include "memory.h"
 #endif
+#include "coff.h"
 #include "names.h"
 #include "part.h"
 
@@ -242,6 +248,7 @@ static struct {
   vector<string> libraries;      // what the linker gets after the objects
   bool verbose = false, once = false, exact = false;
   uint64_t key = 0;
+  bool windows = false;          // the program is for Windows, with COFF objects
 
   // All processes
   vector<File> files;
@@ -578,7 +585,7 @@ static bool emit(llvm::Module &M, const string &path) {
   std::unique_ptr<TargetMachine> TM(T->createTargetMachine(M.getTargetTriple(), g.ci->getTargetOpts().CPU,
                                                            join(g.ci->getTargetOpts().Features, ","), llvm::TargetOptions(),
                                                            Reloc::PIC_, std::nullopt, CodeGenOptLevel::None));
-  {
+  if (!g.windows) { // TPDE needs these passes first; emitBackendOutput runs its own
     LoopAnalysisManager LAM;
     FunctionAnalysisManager FAM;
     CGSCCAnalysisManager CGAM;
@@ -593,7 +600,7 @@ static bool emit(llvm::Module &M, const string &path) {
   }
   vector<uint8_t> buf;
   static const bool comparable = getenv("CWK_COMPARABLE"); // the same back end for all, to compare builds
-  if (auto C = tpde_llvm::LLVMCompiler::create(M.getTargetTriple()); !comparable && C && C->compile_to_elf(M, buf))
+  if (auto C = tpde_llvm::LLVMCompiler::create(M.getTargetTriple()); !comparable && !g.windows && C && C->compile_to_elf(M, buf))
     return write_file(path, reinterpret_cast<char *>(buf.data()), buf.size());
   // Clang's own way, so that every code generation option is the one Clang would use.
   auto OS = std::make_unique<raw_fd_ostream>(path, *new std::error_code);
@@ -1601,7 +1608,7 @@ static void choose_headers() {
 static unsigned shares_of(unsigned i, unsigned spare) {
   static const char *each = getenv("CWK_SHARES"); // so many for every file
   static const bool never = [] {
-    if (getenv("CWK_WHOLE") || (getenv("CWK_COMPARABLE") && !each)) return true;
+    if (g.windows || getenv("CWK_WHOLE") || (getenv("CWK_COMPARABLE") && !each)) return true; // part.h edits ELF only
     return std::any_of(g.flags.begin(), g.flags.end(), [](llvm::StringRef f) { return f.starts_with("-fprofile") || f.starts_with("-fcoverage") || f == "--coverage" || f.starts_with("-fsanitize"); });
   }();
   const File &f = g.files[i];
@@ -1783,7 +1790,15 @@ static bool any_part() {
 static bool link_program() {
   // A copy of the program may be running, so the new one replaces the file instead of its content.
   string made = g.out + ".new";
-  vector<string> cmd = {CWK_CLANG, "-fuse-ld=mold", "-pthread", "-o", made};
+  vector<string> cmd = {CWK_CLANG, g.windows ? "-fuse-ld=lld" : "-fuse-ld=mold", "-pthread", "-o", made}; // mold writes ELF only
+  // The flags that say what to link for, and how.
+  for (size_t i = 0; i < g.flags.size(); ++i) {
+    llvm::StringRef f = g.flags[i];
+    if ((f == "-target" || f == "--sysroot" || f == "-B") && i + 1 < g.flags.size()) cmd.push_back(g.flags[i]), cmd.push_back(g.flags[++i]);
+    else if (f.starts_with("--target=") || f.starts_with("--sysroot=") || f.starts_with("--gcc-") || f.starts_with("-B") || f.starts_with("-m") ||
+             f.starts_with("-static") || f.starts_with("-stdlib=") || f.starts_with("-rtlib=") || f.starts_with("-unwindlib="))
+      cmd.push_back(g.flags[i]);
+  }
   for (unsigned i = 0; i < g.files.size(); ++i)
     if (g.files[i].part == File::Made) cmd.push_back(object(i, ".old.o")), cmd.push_back(object(i, ".part.o"));
     else if (g.files[i].part == File::Shares) for (unsigned k = 0; k < g.files[i].shares; ++k) cmd.push_back(object(i, share_ext(k, ".o").c_str()));
@@ -1934,11 +1949,36 @@ static void read_symbols(unsigned i) {
     for (auto &name : before.uses)
       if (auto it = g.symbols.find(name); it != g.symbols.end() && it->second.files.empty() && it->second.users.empty()) g.symbols.erase(it);
   };
-  using namespace llvm::ELF;
   auto buffer = llvm::MemoryBuffer::getFile(object(i), false, false);
-  if (!buffer || (*buffer)->getBufferSize() < sizeof(Elf64_Ehdr)) return finish();
-  const char *data = (*buffer)->getBufferStart();
+  if (!buffer || (*buffer)->getBufferSize() < sizeof(llvm::ELF::Elf64_Ehdr)) return finish();
   g.objects[i].size = (*buffer)->getBufferSize();
+  // `shared`: a function of which the linker keeps one copy.
+  auto add = [&](llvm::StringRef name, bool local, bool defined, bool shared) {
+    if (!name.starts_with("_Z")) return;
+    // A local symbol is no copy of one with the same name elsewhere.
+    string key = local ? std::to_string(i) + " " + name.str() : name.str();
+    auto &symbol = g.symbols[key];
+    if (!defined) {
+      symbol.users.insert(i);
+      g.objects[i].uses.push_back(key);
+      if (symbol.files.empty()) g.orphans.insert(key);
+      return;
+    }
+    if (symbol.names.empty()) g.names_of.names_in(name, symbol.names);
+    symbol.files.insert(i);
+    g.objects[i].defines.push_back(key);
+    if (!shared) return;
+    symbol.key = Claims::key(name);
+    g.objects[i].shared.push_back(symbol.key);
+    g.claims.take(symbol.key, i, false, i);
+  };
+  if (g.windows) {
+    if (auto o = coff::open((*buffer)->getBuffer()))
+      coff::each_symbol(*o, [&](const coff::Symbol &y) { add(y.name, y.local, y.defined, y.shared); });
+    return finish();
+  }
+  using namespace llvm::ELF;
+  const char *data = (*buffer)->getBufferStart();
   auto *head = reinterpret_cast<const Elf64_Ehdr *>(data);
   auto *sections = reinterpret_cast<const Elf64_Shdr *>(data + head->e_shoff);
   for (unsigned n = 0; n < head->e_shnum; ++n) {
@@ -1947,24 +1987,7 @@ static void read_symbols(unsigned i) {
     auto *symbols = reinterpret_cast<const Elf64_Sym *>(data + sections[n].sh_offset);
     for (size_t k = 0; k < sections[n].sh_size / sizeof(Elf64_Sym); ++k) {
       const Elf64_Sym &y = symbols[k];
-      llvm::StringRef name = names + y.st_name;
-      if (!name.starts_with("_Z")) continue;
-      // A local symbol is no copy of one with the same name elsewhere.
-      string key = y.getBinding() == STB_LOCAL ? std::to_string(i) + " " + name.str() : name.str();
-      auto &symbol = g.symbols[key];
-      if (y.st_shndx == SHN_UNDEF) {
-        symbol.users.insert(i);
-        g.objects[i].uses.push_back(key);
-        if (symbol.files.empty()) g.orphans.insert(key);
-        continue;
-      }
-      if (symbol.names.empty()) g.names_of.names_in(name, symbol.names);
-      symbol.files.insert(i);
-      g.objects[i].defines.push_back(key);
-      if (y.getBinding() != STB_WEAK || y.getType() != STT_FUNC) continue;
-      symbol.key = Claims::key(name);
-      g.objects[i].shared.push_back(symbol.key);
-      g.claims.take(symbol.key, i, false, i);
+      add(names + y.st_name, y.getBinding() == STB_LOCAL, y.st_shndx != SHN_UNDEF, y.getBinding() == STB_WEAK && y.getType() == STT_FUNC);
     }
   }
   finish();
@@ -2012,6 +2035,11 @@ static vector<unsigned> replace_missing() {
 static bool remove_from_object(unsigned i, const std::set<string> &names) {
   using namespace llvm::ELF;
   string data = read_file(object(i));
+  auto replace = [&] {
+    string made = object(i, ".new");
+    return write_file(made, data.data(), data.size()) && !rename(made.c_str(), object(i).c_str());
+  };
+  if (g.windows) return coff::remove(data, names) && replace();
   if (data.size() < sizeof(Elf64_Ehdr)) return false;
   auto *head = reinterpret_cast<Elf64_Ehdr *>(data.data());
   auto *sections = reinterpret_cast<Elf64_Shdr *>(data.data() + head->e_shoff);
@@ -2035,8 +2063,7 @@ static bool remove_from_object(unsigned i, const std::set<string> &names) {
       y.setBindingAndType(STB_GLOBAL, STT_NOTYPE);
     }
   }
-  string made = object(i, ".new");
-  return write_file(made, data.data(), data.size()) && !rename(made.c_str(), object(i).c_str());
+  return replace();
 }
 
 // Files that wait until after the answer still have old copies of the functions that changed. Has one file
@@ -2068,8 +2095,12 @@ static void refresh_functions(vector<unsigned> &todo) {
     g.files[best].built = No;
     todo.push_back(best);
   }
-  for (auto &[i, names] : old)
-    if (g.files[i].built == Unconfirmed && remove_from_object(i, names)) read_symbols(i), g.files[i].cut = true, g.linked = false;
+  for (auto &[i, names] : old) {
+    if (g.files[i].built != Unconfirmed) continue;
+    g.linked = false;
+    if (remove_from_object(i, names)) read_symbols(i), g.files[i].cut = true;
+    else g.files[i].built = No, todo.push_back(i); // it cannot keep the old ones
+  }
 }
 
 static uint64_t text_hash(const string &path) { return std::max<uint64_t>(1, llvm::xxh3_64bits(read_file(path))); }
@@ -2252,7 +2283,7 @@ static int build() {
   };
   std::map<unsigned, Paths> avoided; // what each file avoided before this build
   // Files of which nothing but functions changed, perhaps.
-  static const bool parts = !getenv("CWK_WHOLE");
+  static const bool parts = !getenv("CWK_WHOLE") && !g.windows;
   std::set<unsigned> trying;
   if (parts && !any_unconfirmed() && rest.size() <= 8)
     for (unsigned i : rest)
@@ -2612,6 +2643,13 @@ int main(int argc, char **argv) {
     g.files.push_back({real});
     free(real);
   }
+  string target = llvm::sys::getDefaultTargetTriple();
+  for (size_t k = 0; k < g.flags.size(); ++k)
+    if (llvm::StringRef f = g.flags[k]; f.consume_front("--target=")) target = f.str();
+    else if (f == "-target" && k + 1 < g.flags.size()) target = g.flags[k + 1];
+  g.windows = llvm::Triple(llvm::Triple::normalize(target)).isOSBinFormatCOFF();
+  if (g.windows && g.out == "a.out") g.out = "a.exe";
+  else if (g.windows && !llvm::sys::path::has_extension(g.out)) g.out += ".exe";
   // A server fits one command in one directory, and one build of cwk.
   string all = std::to_string(stamp("/proc/self/exe").time);
   if (char *cwd = getcwd(nullptr, 0)) all += cwd, free(cwd);
