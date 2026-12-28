@@ -15,23 +15,23 @@ Shared claim table before codegen (patch 0003). Lazy header parsing (patch 0004)
 | Edit | Compiled before linking |
 |---|---|
 | Comment, `touch` | Nothing |
-| Function body | Function |
-| Other source change | File, split across threads |
-| Header | Files with a changed name |
+| Function body | Changed function |
+| Other source change | Whole file, multithreaded |
+| Header | Affected files, matched by name |
 
-Old code jumps to the new. A background recompile follows. Line numbers can be stale until then. `-exact` waits.
+Jumps from old code to new. Background recompile afterwards, with stale line numbers until it ends. `-exact` waits.
 
 ## Code generation
 
-TPDE. LLVM as fallback and for `-g`.
+TPDE. LLVM for `-g` and as fallback.
 
 ## Memory
 
-2 MB pages. No reuse of inherited blocks. Spare hash table capacity before forks (patch 0002).
+2 MB pages. Fresh blocks after each fork. Spare hash table capacity (patch 0002).
 
 ## Cache
 
-Last good build in `~/.cache/cwk`, as hard links. `CWK_CACHE=` disables it.
+Hard links to the last good build, in `~/.cache/cwk`. `CWK_CACHE=` disables it.
 
 ## Tried and dropped
 

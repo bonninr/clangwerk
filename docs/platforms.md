@@ -1,6 +1,6 @@
 # Building Clangwerk
 
-`cwk` runs on x86-64 Linux. Windows and macOS need a Linux environment.
+x86-64 Linux only. WSL2 or a virtual machine elsewhere.
 
 | System | Method | State |
 |---|---|---|
@@ -31,7 +31,7 @@
 | Option | Effect |
 |---|---|
 | `--prefix DIR` | Install folder, default `~/.local` |
-| `--pgo` | Three Clang builds for a profile-guided `cwk`, about 1.4 times faster |
+| `--pgo` | Profile-guided build, 1.4 times faster |
 | `--work DIR` | Build folder, default `work` |
 | `-j N` | Threads |
 

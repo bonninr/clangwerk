@@ -53,7 +53,7 @@ Same command to rebuild.
 | `-o` | Output |
 | `-objdir` | Objects, default `cwk.o` |
 | `-j` | Jobs |
-| `-exact` | Full recompile before linking |
+| `-exact` | Full recompile first |
 | `-fresh` | No reuse |
 | `-once` | No server |
 | `-v` | Timings |
@@ -70,7 +70,7 @@ Also in FTLC:
 - Whole-program compilation
 - Header reuse
 - Lazy library functions
-- Threads within a file
+- Multithreaded files
 - Huge pages
 - No assembler
 
