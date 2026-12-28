@@ -156,7 +156,6 @@ Clangwerk is for the edit and test cycle. Use Clang for release builds.
 - An edited file of a Windows program compiles as a whole.
 - All files share one set of flags.
 - An error in an unused header function goes to `layers.log` and does not stop the build.
-- Some files may initialise an extra copy of a static variable from a header.
 
 ## Licence
 

@@ -563,8 +563,9 @@ static void finish_templates(Sema &S) {
 // Clang calls these when it generates code (patches/0003): before a function that other files have too, and
 // for a template function that so far nobody needed the body of.
 static bool emitted_elsewhere(llvm::StringRef name) {
+  if (changes.on && changes.old.has(name)) return true;
+  if (!name.starts_with("_Z")) return false; // see read_symbols
   if (!changes.on) return !g.claims.take(Claims::key(name), g.unit, true, g.file);
-  if (changes.old.has(name)) return true;
   auto *o = g.claims.find(Claims::key(name), false);
   unsigned owner = o ? Claims::file(*o) : 0;
   return owner && owner != unsigned(g.file) + 1;
@@ -2086,7 +2087,10 @@ static void read_symbols(unsigned i) {
       else if (y.files.empty()) g.orphans.insert(name);
     }
     for (auto &name : before.uses)
-      if (auto it = g.symbols.find(name); it != g.symbols.end() && it->second.files.empty() && it->second.users.empty()) g.symbols.erase(it);
+      if (auto it = g.symbols.find(name); it != g.symbols.end() && it->second.files.empty()) {
+        if (it->second.users.empty()) g.symbols.erase(it);
+        else g.orphans.insert(name); // this file was perhaps to have it
+      }
   };
   auto buffer = llvm::MemoryBuffer::getFile(object(i), false, false);
   if (!buffer || (*buffer)->getBufferSize() < sizeof(llvm::ELF::Elf64_Ehdr)) return finish();
@@ -2100,7 +2104,7 @@ static void read_symbols(unsigned i) {
     string key = local ? std::to_string(i) + " " + name.str() : name.str();
     auto &symbol = g.symbols[key];
     if (!defined) {
-      symbol.users.insert(i);
+      symbol.users.insert(i), symbol.cannot.erase(i); // other code may have it
       g.objects[i].uses.push_back(key);
       if (symbol.files.empty()) g.orphans.insert(key);
       return;
@@ -2156,7 +2160,10 @@ static vector<unsigned> replace_missing() {
     auto *owner = g.claims.find(Claims::key(name), false);
     if (!owner) continue; // it comes from a library
     auto &y = it->second;
-    if (unsigned o = Claims::file(*owner); o && y.users.count(o - 1)) y.cannot.insert(o - 1); // it had its chance
+    if (unsigned o = Claims::file(*owner); o && y.users.count(o - 1)) {
+      if (g.files[o - 1].built == No) continue; // it compiles soon
+      y.cannot.insert(o - 1); // it had its chance
+    }
     int best = -1;
     auto cost = [&](unsigned i) { return std::find(chosen.begin(), chosen.end(), i) != chosen.end() ? 0 : g.objects[i].size; };
     for (unsigned i : y.users)
@@ -2525,7 +2532,10 @@ static int build() {
     trying.clear();
     add(rest), compile_rest(), g.compiled = todo, g.linked = ok && link_program();
   }
-  if (!g.linked && !g.symbols_known) {
+  bool again = !g.symbols_known;
+  if (!g.linked) // a file that could not have a function may have changed since
+    for (auto &entry : g.symbols) again |= !std::exchange(entry.second.cannot, {}).empty();
+  if (!g.linked && again) {
     // Perhaps a file claimed a function and then failed. With all symbols known, another file can have it.
     for (unsigned i = 0; i < g.files.size(); ++i) read_symbols(i);
     g.symbols_known = g.stale_claims = true;
