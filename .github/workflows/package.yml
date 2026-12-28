@@ -1,0 +1,112 @@
+name: Package
+
+# Builds the packages of a release with a profile, in a container with an old glibc, so that they run on most systems
+on:
+  push:
+    branches: [ci]
+    paths: [.github/package.sh, .github/workflows/package.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cpu: x86_64, runner: ubuntu-24.04, march: x86-64-v3 }
+          - { cpu: aarch64, runner: ubuntu-24.04-arm, march: armv8.1-a }
+    name: ${{ matrix.cpu }}
+    runs-on: ${{ matrix.runner }}
+    container: quay.io/pypa/manylinux_2_28_${{ matrix.cpu }}
+    timeout-minutes: 358
+    concurrency: # a build without a cache takes hours, so a new push waits for it
+      group: package-${{ matrix.cpu }}-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      CCACHE_MAXSIZE: 3000M
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tools
+        run: |
+          dnf install -yq epel-release && dnf install -yq ccache git zstd xz python3.12 gcc-toolset-13-gcc-c++
+          dnf install -yq ninja-build || pipx install ninja
+          export PATH=/opt/rh/gcc-toolset-13/root/usr/bin:$PATH; echo /opt/rh/gcc-toolset-13/root/usr/bin >> "$GITHUB_PATH" # the newest one that Clang 23 looks for
+          curl -fsSL "https://github.com/rui314/mold/releases/download/v3.1.0/mold-3.1.0-${{ matrix.cpu }}-linux.tar.gz" | tar -xz --strip-components=1 -C /usr/local
+          c++ --version | sed -n 1p; cmake --version | sed -n 1p; ninja --version; mold --version; python3 --version; ldd --version | sed -n 1p; nproc; free -g; df -h .
+      - name: Restore the compiler cache
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-package-${{ matrix.cpu }}-${{ hashFiles('build.sh', 'patches/**') }}
+          restore-keys: ccache-package-${{ matrix.cpu }}-
+      - name: Build
+        id: build
+        timeout-minutes: 330
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          MARCH: ${{ matrix.march }}
+        run: |
+          while sleep 600; do tail -qn 1 work/*.log | cut -c1-150; done & # shows how far it is
+          trap "kill $!" EXIT; ./build.sh --pgo --prefix /opt/cwk
+      - name: Cache statistics
+        if: always() && steps.build.outcome != 'skipped'
+        run: ccache -s
+      - name: Save the compiler cache
+        if: always() && steps.build.outcome != 'skipped' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with: # an unfinished build gets a name of its own, and the next run starts from it
+          path: ~/.cache/ccache
+          key: ${{ steps.cache.outputs.cache-primary-key }}${{ steps.build.outcome != 'success' && format('-part-{0}-{1}', github.run_id, github.run_attempt) || '' }}
+      - name: Logs of a failed build
+        if: failure() && steps.build.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-package-${{ matrix.cpu }}
+          path: work/*.log
+          retention-days: 7
+      - name: Pack
+        run: bash .github/package.sh /opt/cwk work packages
+      - uses: actions/upload-artifact@v7
+        with:
+          name: clangwerk-${{ matrix.cpu }}
+          path: packages
+          compression-level: 0
+          retention-days: 30
+
+  try: # a new user on other systems: unpack, compile
+    needs: package
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [x86_64, aarch64]
+        image: ['ubuntu:22.04', 'ubuntu:24.04', 'debian:12', 'fedora:45', 'almalinux:9']
+    name: ${{ matrix.image }} ${{ matrix.cpu }}
+    runs-on: ${{ matrix.cpu == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 30
+    steps:
+      - name: A C++ library, and tools for the tests
+        run: |
+          if command -v apt-get; then apt-get update -q; apt-get install -yq g++ xz-utils python3 curl git unzip
+          else dnf install -yq --allowerasing gcc-c++ xz python3 curl git diffutils findutils tar unzip; fi
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: clangwerk-${{ matrix.cpu }}
+      - name: Unpack
+        run: sha256sum -c ./*.sha256 && mkdir -p "$HOME/apps" && tar -C "$HOME/apps" -xf clangwerk-*.tar.xz && ls "$HOME/apps"/*
+      - name: Tests
+        run: |
+          cd "$HOME/apps"/clangwerk-*; export CWK=$PWD/bin/cwk CLANG=$PWD/lib/cwk/bin/clang CLANGXX=$PWD/lib/cwk/bin/clang++; cd "$GITHUB_WORKSPACE"
+          bash .github/tests.sh bodies order edits headers sqlite
