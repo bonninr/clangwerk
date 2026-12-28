@@ -98,7 +98,6 @@ Clangwerk compiles any C++ version that Clang 23 does, because Clang still reads
 | Standard library | System | System | Own |
 | Prebuilt libraries | Yes | Yes | No |
 | Optimised builds | Yes | No | Yes |
-| Links prebuilt static and shared libraries | Yes | Yes | No |
 | Builds shared libraries | Yes | No | No |
 | Runs on x86-64 Linux | Yes | Yes | Yes |
 | Runs on arm64 Linux | Yes | Experimental | Experimental |
