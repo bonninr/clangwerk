@@ -136,4 +136,4 @@ for name, *changes in E:
     U = T
     for old, new in zip(changes[::2], changes[1::2]): U = U.replace(old, new, 1)
     if U != T: T = U; edit('+ ' + name, T)
-subprocess.run([cwk, '-stop', '-objdir', 'o']); print(f'{bad} wrong, {parts} as parts')
+subprocess.run([cwk, '-stop', '-objdir', 'o']); print(f'{bad} wrong, {parts} as parts'); sys.exit(bad > 0)

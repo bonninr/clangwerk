@@ -32,7 +32,7 @@ same(){ ./"$1" :memory: < test.sql > "$1.txt" 2>&1; if [ -s clang.app.txt ] && c
 C(){ "$cwk" -objdir o -o cwk.app -- $F sqlite3.c shell.c -lm -ldl; }
 rm -rf o *.app
 ms "Clang" "$clang" $F -fuse-ld=mold -o clang.app sqlite3.c shell.c -lm -ldl -lpthread && same clang.app
-ms "FTLC" "$ftlc" $F -o ftlc.app sqlite3.c shell.c && same ftlc.app
+command -v "$ftlc" > /dev/null && ms "FTLC" "$ftlc" $F -o ftlc.app sqlite3.c shell.c && same ftlc.app
 bad=0 # only cwk decides
 ms "cwk, from nothing" C && same cwk.app || bad=1
 ms "cwk, nothing changed" C || bad=1

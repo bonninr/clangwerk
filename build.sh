@@ -20,11 +20,15 @@ while [ $# -gt 0 ]; do
   esac
 done
 say() { printf '\n== %s\n' "$*"; }
-[ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || { echo "cwk runs on x86-64 Linux. See docs/platforms.md for other systems."; exit 1; }
+case "$(uname -s) $(uname -m)" in
+  "Linux x86_64") arch=$(grep -qw avx2 /proc/cpuinfo && echo x86-64-v3 || echo x86-64) ;;
+  "Linux aarch64") arch=armv8.1-a; grep -qw atomics /proc/cpuinfo || { echo "cwk needs an Armv8.1 processor"; exit 1; } ;; # for TPDE's code too
+  *) echo "cwk runs on x86-64 and arm64 Linux. See docs/platforms.md for other systems."; exit 1 ;;
+esac
 for t in git cmake ninja mold python3; do command -v $t > /dev/null || { echo "missing: $t (docs/platforms.md lists the packages)"; exit 1; }; done
 CC=${CC:-cc} CXX=${CXX:-c++}
 echo '#include <format>' | $CXX -std=c++20 -x c++ -fsyntax-only - 2> /dev/null || { echo "$CXX has no <format>: GCC 13 or newer is needed (set CC and CXX)"; exit 1; }
-arch=${MARCH:-$(grep -qw avx2 /proc/cpuinfo && echo x86-64-v3 || echo x86-64)}
+arch=${MARCH:-$arch}
 mkdir -p "$work" "$prefix/bin"; work=$(cd "$work" && pwd) prefix=$(cd "$prefix" && pwd); llvm=$work/llvm-project tpde=$work/tpde
 
 say "Sources"
