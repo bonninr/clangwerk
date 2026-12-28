@@ -59,4 +59,4 @@ The compiler is about 4,000 lines of C++ in four files, plus the patches:
 | `src/names.h` | Which files a header change affects |
 | `src/part.h` | Function-level compilation |
 | `src/memory.h` | Allocator |
-| `patches/` | Four patches for Clang and LLVM |
+| `patches/` | Four patches for Clang and LLVM, one for TPDE |

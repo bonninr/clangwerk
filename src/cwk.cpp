@@ -81,9 +81,12 @@
 #include "clang/Sema/Sema.h"
 #include "clang/Sema/TemplateInstCallback.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Transforms/IPO/GlobalDCE.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/TargetSelect.h"
@@ -103,6 +106,7 @@ extern bool FoldingSetSparse; // patches/0002
 #include "memory.h"
 #endif
 #include "coff.h"
+#include "keep.h"
 #include "names.h"
 #include "part.h"
 
@@ -167,6 +171,7 @@ struct Shared {
   std::atomic<unsigned char> chunks[max_splits][max_chunks];
   std::atomic<unsigned> next[max_layers];
   std::atomic<bool> background, cancel;
+  std::atomic<bool> few; // files compile now, so that each can use several threads
   sem_t slots; // how many more compilers may run, over all layers
   std::atomic<pid_t> running[max_layers][max_jobs]; // the compilers
   std::atomic<char> state[1]; // one for each file and unit
@@ -178,7 +183,10 @@ struct Claims {
   // The file + 1, or 0 for none. With `common` if a compiler had the function to emit, so that others may too.
   std::atomic<unsigned> *owners = nullptr;
   static constexpr unsigned common = 1u << 31;
-  static unsigned file(unsigned owner) { return owner & ~common; }
+  static constexpr unsigned large = 1u << 30; // with optimisation: too large to be inlined, so a declaration will do
+  static constexpr unsigned wanted = 1u << 29; // another file relies on the owner
+  static constexpr unsigned marks = common | large | wanted;
+  static unsigned file(unsigned owner) { return owner & ~marks; }
   size_t slots = 0;
 
   void init(size_t files) {
@@ -200,17 +208,36 @@ struct Claims {
     }
     return nullptr;
   }
-  void give(std::atomic<unsigned> &o, unsigned owner) { o = (o & common) | owner; }
+  void give(std::atomic<unsigned> &o, unsigned owner) { o = (o & marks) | wanted | owner; }
   // Whether this file should emit the function. It claims it if nobody has. For a unit, `whole` is its file, which it
   // can take over from.
   bool take(uint64_t key, unsigned file, bool compiler, unsigned whole) {
     auto *o = find(key, true);
     if (!o) return true;
     unsigned old = *o;
-    while (!Claims::file(old) || (whole != file && Claims::file(old) == whole + 1))
-      if (o->compare_exchange_weak(old, (file + 1) | (compiler ? common : old))) return true;
-    if (compiler && !(old & common)) o->fetch_or(common);
-    return Claims::file(old) == file + 1;
+    for (;;) {
+      bool mine = Claims::file(old) == file + 1;
+      bool free = !Claims::file(old) || (whole != file && Claims::file(old) == whole + 1);
+      unsigned now = (free ? (file + 1) | (old & marks) : mine ? old : old | wanted) | (compiler ? common : 0);
+      if (now == old || o->compare_exchange_weak(old, now)) return free || mine;
+    }
+  }
+  // These files compile again, and each of them may inline other functions than before. So what they had is free, and the
+  // first one that needs it has it.
+  void leave(const vector<unsigned> &files) {
+    llvm::DenseSet<unsigned> all;
+    for (unsigned i : files) all.insert(i + 1);
+    for (size_t k = 0; k < slots; ++k)
+      if (unsigned o = owners[k]; Claims::file(o) && all.count(Claims::file(o))) owners[k] = o & marks;
+  }
+  // Gives a function back that this file does not need, unless others rely on it.
+  bool release(uint64_t key, unsigned file) {
+    auto *o = find(key, false);
+    if (!o) return false;
+    unsigned old = *o;
+    while (Claims::file(old) == file + 1 && !(old & wanted))
+      if (o->compare_exchange_weak(old, old & marks)) return true;
+    return false;
   }
 };
 
@@ -235,7 +262,7 @@ constexpr int restart = 100; // reply: this server does not fit the command
 
 // The Clang side of patches/0003.
 namespace clang {
-extern bool (*EmittedElsewhere)(llvm::StringRef MangledName);
+extern bool (*EmittedElsewhere)(llvm::StringRef MangledName, const FunctionDecl *FD);
 extern void (*InstantiateNow)(FunctionDecl *FD);
 extern void (*ParseNow)(FunctionDecl *FD);
 extern bool DelayInlineBodies;
@@ -248,7 +275,7 @@ static struct {
   string out = "a.out", objdir = "cwk.o";
   vector<string> flags;
   vector<string> libraries;      // what the linker gets after the objects
-  bool verbose = false, once = false, exact = false;
+  bool verbose = false, once = false, exact = false, optimised = false, passes_disabled = false;
   bool c = false;                // the files are C
   bool list_only = false;        // instead of a program, write the list of its objects to `out`
   vector<string> c_part;         // the command for the C files of a C++ program: a server of their own compiles them
@@ -297,6 +324,9 @@ static struct {
   NameIndex::Reach reach;         // of the changes since every file was last up to date
   vector<unsigned> learn;         // files whose names and symbols to read
   std::set<string> orphans;       // functions that may have lost their only definition
+  std::map<string, unsigned> lost; // which file had them
+  std::map<unsigned, vector<string>> kept; // with optimisation: objects with functions that a file no longer has (keep.h)
+  bool blunt = false;             // this build has a changed header that may reach everything
   std::set<unsigned> needed;      // unconfirmed files that have to supply a function that no other file has now
   std::map<string, unsigned> given; // functions that were given to another file, which must still show that it has them
   bool symbols_known = false, stale_claims = false;
@@ -554,7 +584,22 @@ static void finish_templates(Sema &S) {
 
 // Clang calls these when it generates code (patches/0003): before a function that other files have too, and
 // for a template function that so far nobody needed the body of.
-static bool emitted_elsewhere(llvm::StringRef name) {
+// The length of the text of a function, or of the template it comes from.
+static size_t text_size(const FunctionDecl *F) {
+  if (auto *P = F->getTemplateInstantiationPattern()) F = P;
+  if (const FunctionDecl *D; F->isDefined(D)) F = D;
+  if (auto &late = g.ci->getSema().LateParsedTemplateMap; F->isLateTemplateParsed())
+    if (auto i = late.find(F); i != late.end()) return i->second->Toks.size() * 4;
+  auto &SM = g.ci->getSourceManager();
+  auto [file, begin] = SM.getDecomposedExpansionLoc(F->getBeginLoc());
+  auto [end_file, end] = SM.getDecomposedExpansionLoc(F->getEndLoc());
+  return file == end_file && end > begin ? end - begin : 0;
+}
+static bool emitted_elsewhere(llvm::StringRef name, const FunctionDecl *F) {
+  // With optimisation, a file needs the bodies that it may inline.
+  static const size_t body = getenv("CWK_BODY") ? atoi(getenv("CWK_BODY")) : 400;
+  if (g.optimised && text_size(F) <= body)
+    if (auto *o = g.claims.find(Claims::key(name), false); !o || !(*o & Claims::large)) return false;
   if (!changes.on) return !g.claims.take(Claims::key(name), g.unit, true, g.file);
   if (changes.old.has(name)) return true;
   auto *o = g.claims.find(Claims::key(name), false);
@@ -581,16 +626,346 @@ static void parse_now(FunctionDecl *F) {
   S.PerformPendingInstantiations(/*LocalOnly=*/false, /*AtEndOfTU=*/true);
 }
 
+// Visits the functions with a body, from what the module has to define to all that it uses.
+template <class Visit> static void reach(llvm::Module &M, Visit visit) {
+  using namespace llvm;
+  SmallPtrSet<const Value *, 32> seen;
+  SmallVector<const Value *, 32> todo;
+  auto add = [&](const Value *V) {
+    if (isa<Constant>(V) && !isa<ConstantData>(V) && seen.insert(V).second) todo.push_back(V);
+  };
+  for (auto &G : M.global_values())
+    if (!G.isDeclaration() && !G.hasLinkOnceLinkage() && !G.hasAvailableExternallyLinkage()) add(&G);
+  while (!todo.empty()) {
+    const Value *V = todo.pop_back_val();
+    auto *F = const_cast<Function *>(dyn_cast<Function>(V));
+    if (F && !F->isDeclaration()) visit(*F);
+    if (isa<User>(V)) for (const Use &U : cast<User>(V)->operands()) add(U);
+    if (!F) continue;
+    for (const Instruction &I : instructions(*F))
+      for (const Use &U : I.operands()) add(U);
+  }
+}
+
+constexpr const char *light = "cwk-light"; // a function that still has to get the other passes
+constexpr const char *claimed = "cwk-claimed"; // one that this file has claimed
+static bool in_parts = false; // another process has the rest of this file
+// The functions that any file which uses them can define.
+struct Shareable {
+  llvm::SmallPtrSet<const llvm::GlobalObject *, 16> aliased;
+  Shareable(llvm::Module &M) {
+    for (auto &A : M.aliases()) aliased.insert(A.getAliaseeObject());
+  }
+  bool operator()(const llvm::Function &F) const {
+    return F.hasLinkOnceODRLinkage() && !F.isDeclaration() && !aliased.count(&F) && (!F.getComdat() || F.getComdat()->getName() == F.getName());
+  }
+};
+static bool may_share() { return g.optimised && !g.c && !g.windows && !getenv("CWK_DUPLICATES"); }
+static void define_elsewhere(llvm::Function &F) { F.deleteBody(), F.setComdat(nullptr); }
+
+// Clang puts the constructors or destructors of a class into one group. The linker keeps one group of each name, so all of
+// them need the same functions, but here a file has only those that it uses. So each function gets a group of its own. One
+// with an alias gets none, as the alias would have to be in every copy of the group.
+static void separate_groups(llvm::Module &M) {
+  if (!may_share()) return;
+  llvm::SmallPtrSet<const llvm::GlobalObject *, 16> aliased;
+  for (auto &A : M.aliases()) aliased.insert(A.getAliaseeObject());
+  for (auto &F : M)
+    if (auto *C = F.getComdat(); C && !F.hasLocalLinkage() && (aliased.count(&F) || C->getName() != F.getName())) F.setComdat(aliased.count(&F) ? nullptr : M.getOrInsertComdat(F.getName()));
+}
+
+// Functions that nothing here needs any more would still go through the first passes.
+static void drop_unused(llvm::Module &M, const llvm::DenseSet<llvm::Function *> &used) {
+  for (auto &F : M)
+    if (!F.isDeclaration() && (F.hasAvailableExternallyLinkage() || F.hasLinkOnceLinkage()) && !used.count(&F) && !F.hasAddressTaken()) define_elsewhere(F);
+}
+
+// Nobody will inline this function, so it belongs to one file and the others have a declaration.
+static void share_large(llvm::Function &F) {
+  auto key = Claims::key(F.getName());
+  bool mine = g.claims.take(key, g.unit, true, g.file);
+  if (auto *o = g.claims.find(key, false)) o->fetch_or(Claims::large);
+  if (!mine) return define_elsewhere(F);
+  F.setLinkage(llvm::GlobalValue::WeakODRLinkage), F.addFnAttr(claimed), F.removeFnAttr(light);
+}
+static bool known_large(const llvm::Function &F) {
+  auto *o = g.claims.find(Claims::key(F.getName()), false);
+  return o && *o & Claims::large;
+}
+
+// With optimisation, sharing has two steps. Before: a function that is too large to be inlined belongs to one file, and
+// the others have a declaration. Every file that uses a small one has its body.
+static void share_large_functions(llvm::Module &M) {
+  using namespace llvm;
+  if (!may_share()) return;
+  static const unsigned small = getenv("CWK_SMALL") ? atoi(getenv("CWK_SMALL")) : 60;
+  Shareable shared(M);
+  // Other files already rely on what this one has claimed.
+  for (auto &F : M)
+    if (shared(F))
+      if (auto *o = g.claims.find(Claims::key(F.getName()), false); o && (Claims::file(*o) ? Claims::file(*o) == unsigned(g.file) + 1 : *o & Claims::wanted && g.claims.take(Claims::key(F.getName()), g.unit, true, g.file)))
+        F.setLinkage(GlobalValue::WeakODRLinkage), F.addFnAttr(claimed);
+  DenseSet<Function *> used;
+  reach(M, [&](Function &F) {
+    used.insert(&F);
+    if (!shared(F)) return;
+    if (F.hasFnAttribute(Attribute::AlwaysInline) || (F.getInstructionCount() <= small && !known_large(F))) return F.addFnAttr(light);
+    share_large(F);
+  });
+  drop_unused(M, used);
+}
+// The first passes remove most loads and stores, so only now it shows which functions are really small.
+struct ShareCleanFunctions : llvm::PassInfoMixin<ShareCleanFunctions> {
+  llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &) {
+    using namespace llvm;
+    static const unsigned most = getenv("CWK_CLEAN") ? atoi(getenv("CWK_CLEAN")) : 0;
+    if (!most) return PreservedAnalyses::all();
+    Shareable shared(M);
+    DenseSet<Function *> used;
+    reach(M, [&](Function &F) {
+      used.insert(&F);
+      if (!shared(F) || !F.hasFnAttribute(light) || F.hasFnAttribute(Attribute::AlwaysInline)) return;
+      // Each part of a large file has this function, and only one of them should define it.
+      if (in_parts ? known_large(F) : F.getInstructionCount() > most || known_large(F)) share_large(F);
+    });
+    drop_unused(M, used);
+    return PreservedAnalyses::none();
+  }
+  static bool isRequired() { return true; }
+};
+// After inlining: of the small functions, those that something still calls belong to one file too.
+struct ShareSmallFunctions : llvm::PassInfoMixin<ShareSmallFunctions> {
+  llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &) {
+    // Nor does a file have to keep a large function that it has inlined, if no other file has asked for it.
+    for (bool more = !in_parts; more;) {
+      more = false;
+      for (auto &F : M)
+        if (!F.isDeclaration() && F.use_empty() && F.hasWeakODRLinkage() && F.hasFnAttribute(claimed) && g.claims.release(Claims::key(F.getName()), g.unit))
+          define_elsewhere(F), more = true;
+    }
+    Shareable shared(M);
+    static const unsigned inlinable = getenv("CWK_INLINABLE") ? atoi(getenv("CWK_INLINABLE")) : 80;
+    reach(M, [&](llvm::Function &F) {
+      if (!shared(F)) return;
+      auto key = Claims::key(F.getName());
+      // Nobody will inline this one, so the files that come later do not need its body.
+      bool too_large = F.getInstructionCount() > inlinable;
+      if (g.claims.take(key, g.unit, true, g.file)) F.setLinkage(llvm::GlobalValue::WeakODRLinkage);
+      else define_elsewhere(F);
+      if (auto *o = too_large ? g.claims.find(key, false) : nullptr) o->fetch_or(Claims::large);
+    });
+    return llvm::PreservedAnalyses::none();
+  }
+  static bool isRequired() { return true; }
+};
+// Passes that have nothing to do in a function without branches.
+static bool needs_branches(llvm::StringRef pass) {
+  static const std::set<llvm::StringRef> all = {"JumpThreadingPass", "CorrelatedValuePropagationPass", "SCCPPass", "ConstraintEliminationPass", "TailCallElimPass", "SpeculativeExecutionPass",
+                                                "MergedLoadStoreMotionPass", "ADCEPass", "DFAJumpThreadingPass", "LoopLoadEliminationPass", "LoopDistributePass", "LoopVectorizePass", "LoopUnrollPass", "LoopSinkPass"};
+  return all.count(pass);
+}
+// The passes that a small function gets before inlining. Most are gone after it, so the others wait until then.
+static bool cleans_up(llvm::StringRef pass) {
+  static const std::set<llvm::StringRef> all = {"SROAPass", "EarlyCSEPass", "SimplifyCFGPass", "InstCombinePass", "LowerExpectIntrinsicPass", "MemCpyOptPass"};
+  return all.count(pass);
+}
+static bool finishing = false;
+
+static bool should_run(llvm::StringRef pass, const llvm::Function &F) {
+  static llvm::DenseMap<const char *, std::pair<bool, bool>> known; // by the address of the name
+  auto [it, added] = known.try_emplace(pass.data());
+  if (added) it->second = {needs_branches(pass), cleans_up(pass)};
+  auto [branches, cleanup] = it->second;
+  if (branches && F.size() == 1) return false;
+  static const bool all = getenv("CWK_FULL");
+  if (all) return true;
+  if (finishing) return F.hasFnAttribute(light);
+  return cleanup || !F.hasFnAttribute(light);
+}
+struct Finishing : llvm::PassInfoMixin<Finishing> {
+  bool on;
+  Finishing(bool on) : on(on) {}
+  llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &) {
+    finishing = on;
+    if (!on)
+      for (auto &F : M) F.removeFnAttr(light), F.removeFnAttr(claimed);
+    return llvm::PreservedAnalyses::all();
+  }
+  static bool isRequired() { return true; }
+};
+static void add_passes(llvm::PassBuilder &PB) {
+  using namespace llvm;
+  if (!may_share()) return;
+  finishing = false;
+  PB.registerPipelineEarlySimplificationEPCallback([](ModulePassManager &MPM, OptimizationLevel, ThinOrFullLTOPhase) { MPM.addPass(ShareCleanFunctions()); });
+  PB.registerOptimizerEarlyEPCallback([&PB](ModulePassManager &MPM, OptimizationLevel level, ThinOrFullLTOPhase phase) {
+    MPM.addPass(ShareSmallFunctions());
+    MPM.addPass(GlobalDCEPass());
+    MPM.addPass(Finishing(true));
+    MPM.addPass(createModuleToFunctionPassAdaptor(PB.buildFunctionSimplificationPipeline(level, phase)));
+    MPM.addPass(Finishing(false));
+  });
+  if (auto *PIC = PB.getPassInstrumentationCallbacks())
+    PIC->registerShouldRunOptionalPassCallback([](StringRef pass, const auto &unit) {
+      if (auto *F = any_cast<const Function *>(&unit)) return should_run(pass, **F);
+      if (auto *L = any_cast<const Loop *>(&unit)) return should_run(pass, *(*L)->getHeader()->getParent());
+      return true;
+    });
+}
+
+// Cuts a large module into parts that several processes optimise at the same time. Each part defines some of the
+// functions and can inline the others. The first part has the variables. Returns the functions of each part.
+// Joining the parts would sort start-up code by group, so there it has no group. A guard variable still makes sure that
+// a variable of many files is initialized once.
+static void ungroup_initializers(llvm::Module &M) {
+  using namespace llvm;
+  auto *V = M.getNamedGlobal("llvm.global_ctors");
+  auto *all = V && V->hasInitializer() ? dyn_cast<ConstantArray>(V->getInitializer()) : nullptr;
+  if (!all) return;
+  vector<Constant *> entries;
+  for (auto &entry : all->operands()) {
+    auto *E = cast<ConstantStruct>(entry);
+    if (auto *F = dyn_cast<Function>(E->getOperand(1)->stripPointerCasts()); F && F->hasLocalLinkage()) F->setComdat(nullptr);
+    entries.push_back(ConstantStruct::get(E->getType(), {E->getOperand(0), E->getOperand(1), Constant::getNullValue(E->getOperand(2)->getType())}));
+  }
+  V->setInitializer(ConstantArray::get(all->getType(), entries));
+}
+
+static vector<llvm::DenseSet<llvm::Function *>> cut(llvm::Module &M) {
+  using namespace llvm;
+  const unsigned size = getenv("CWK_PART") ? atoi(getenv("CWK_PART")) : g.shared->few ? 4000 : 15000;
+  if (g.c || g.windows || !size || !M.ifunc_empty() || M.getNamedMetadata("llvm.dbg.cu")) return {};
+  vector<Function *> functions;
+  size_t total = 0;
+  for (auto &F : M) {
+    if (F.isDeclaration() || F.hasAvailableExternallyLinkage() || F.hasLinkOnceLinkage()) continue;
+    for (auto &B : F)
+      if (B.hasAddressTaken()) return {};
+    functions.push_back(&F);
+    total += F.getInstructionCount();
+  }
+  // In a full build only the largest files, which would end after all others. Each part has to clean up the small
+  // functions again.
+  size_t n = std::min<size_t>(max_shares, total / size);
+  if (n < 2) return {};
+  for (auto &G : M.global_values()) // assembler code that needs a local name
+    for (auto &A : M.getModuleInlineAsm())
+      if (G.hasLocalLinkage() && G.hasName() && StringRef(A.Asm).contains(G.getName())) return {};
+  if (g.verbose) fprintf(stderr, "cwk: %zu parts, %zu instructions: %s\n", n, total, g.files[g.file].path.c_str());
+  ungroup_initializers(M);
+  // The parts are different objects, so they need one name for what was local to the file.
+  for (auto &G : M.global_values()) {
+    if (!G.hasLocalLinkage() || G.isDeclaration() || G.getName().starts_with("llvm.")) continue;
+    if (auto *V = dyn_cast<GlobalVariable>(&G); V && V->isConstant() && V->hasGlobalUnnamedAddr()) continue; // each has a copy
+    G.setName((G.hasName() ? G.getName() : StringRef("local")) + ".cwk." + Twine(g.file));
+    G.setLinkage(GlobalValue::ExternalLinkage);
+    G.setVisibility(GlobalValue::HiddenVisibility);
+  }
+  vector<DenseSet<Function *>> parts(n);
+  // An alias needs its function in the same object, and the first part has the aliases. It also has the variables, and what
+  // initializes one of them can be in the same group.
+  DenseSet<const GlobalObject *> aliased;
+  for (auto &A : M.aliases()) aliased.insert(A.getAliaseeObject());
+  size_t done = 0;
+  for (auto *F : functions) {
+    if (aliased.count(F) || (F->getComdat() && F->getComdat()->getName() != F->getName())) {
+      parts[0].insert(F);
+      continue;
+    }
+    parts[std::min(n - 1, done * n / (total + 1))].insert(F);
+    done += F->getInstructionCount();
+  }
+  return parts;
+}
+
+static void keep_part(llvm::Module &M, const llvm::DenseSet<llvm::Function *> &mine, bool first) {
+  using namespace llvm;
+  if (!first) {
+    M.setModuleInlineAsm(ArrayRef<llvm::Module::GlobalAsmFragment>());
+    for (const char *name : {"llvm.global_ctors", "llvm.global_dtors", "llvm.used", "llvm.compiler.used"})
+      if (auto *V = M.getNamedGlobal(name)) V->eraseFromParent();
+    for (auto &A : make_early_inc_range(M.aliases())) {
+      if (A.hasLinkOnceLinkage()) continue;
+      GlobalValue *D;
+      if (auto *T = dyn_cast<llvm::FunctionType>(A.getValueType())) D = Function::Create(T, GlobalValue::ExternalLinkage, A.getAddressSpace(), "", &M);
+      else D = new GlobalVariable(M, A.getValueType(), false, GlobalValue::ExternalLinkage, nullptr, "", nullptr, A.getThreadLocalMode(), A.getAddressSpace());
+      D->setVisibility(A.getVisibility());
+      D->setDSOLocal(A.isDSOLocal());
+      D->takeName(&A);
+      A.replaceAllUsesWith(D);
+      A.eraseFromParent();
+    }
+    for (auto &V : M.globals())
+      if (!V.isDeclaration() && !V.hasLocalLinkage() && !V.hasLinkOnceLinkage()) V.setLinkage(GlobalValue::AvailableExternallyLinkage), V.setComdat(nullptr);
+  }
+  for (auto &F : M)
+    if (!F.isDeclaration() && !F.hasLinkOnceLinkage() && !F.hasAvailableExternallyLinkage() && !mine.count(&F)) {
+      // This part can still inline it, unless it is too large for that.
+      if (F.getInstructionCount() > 60 && !F.hasFnAttribute(Attribute::AlwaysInline)) define_elsewhere(F);
+      else F.setLinkage(GlobalValue::AvailableExternallyLinkage), F.setComdat(nullptr);
+    }
+  DenseSet<Function *> used;
+  reach(M, [&](Function &F) { used.insert(&F); });
+  drop_unused(M, used);
+}
+
+static bool emit(llvm::Module &M, const string &path);
+
+// Optimises the parts of a module in processes of their own and joins their objects.
+static bool emit_parts(llvm::Module &M, const string &path, const vector<llvm::DenseSet<llvm::Function *>> &parts) {
+  vector<pid_t> children;
+  vector<string> join = {getenv("CWK_JOIN") ? getenv("CWK_JOIN") : "mold", "-r", "-o", path};
+  bool ok = true;
+  for (size_t k = 0; k < parts.size(); ++k) join.push_back(path + ".p" + std::to_string(k));
+  fflush(nullptr);
+  in_parts = true;
+  for (size_t k = 1; k <= parts.size(); ++k) { // the last turn is that of this process
+    pid_t child = k < parts.size() ? fork() : 0;
+    if (child > 0) { children.push_back(child); continue; }
+    if (child < 0) { ok = false; break; }
+    size_t part = k % parts.size();
+    keep_part(M, parts[part], !part);
+    bool made = emit(M, join[4 + part]);
+    if (k < parts.size()) fflush(nullptr), _exit(made ? 0 : 1);
+    ok &= made;
+  }
+  for (pid_t child : children) {
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    ok &= WIFEXITED(status) && !WEXITSTATUS(status);
+  }
+  if (ok) {
+    vector<char *> args;
+    for (auto &a : join) args.push_back(a.data());
+    args.push_back(nullptr);
+    pid_t child = fork();
+    if (!child) execvp(args[0], args.data()), _exit(127);
+    int status = 1;
+    while (child > 0 && waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    ok = child > 0 && WIFEXITED(status) && !WEXITSTATUS(status);
+  }
+  for (size_t k = 4; k < join.size(); ++k) unlink(join[k].c_str());
+  return ok;
+}
+
 // Machine code for one module: TPDE first, LLVM for what TPDE hands back and for debug information.
 static bool emit(llvm::Module &M, const string &path) {
   using namespace llvm;
+  static bool divided = false;
+  if (g.optimised && !divided) {
+    divided = true;
+    g.ci->getCodeGenOpts().DisableLLVMPasses = g.passes_disabled;
+    separate_groups(M);
+    share_large_functions(M);
+    if (auto parts = cut(M); !parts.empty()) return emit_parts(M, path, parts);
+  }
   std::string err;
   const Target *T = TargetRegistry::lookupTarget(M.getTargetTriple(), err);
   if (!T) return false;
   std::unique_ptr<TargetMachine> TM(T->createTargetMachine(M.getTargetTriple(), g.ci->getTargetOpts().CPU,
                                                            join(g.ci->getTargetOpts().Features, ","), llvm::TargetOptions(),
                                                            Reloc::PIC_, std::nullopt, CodeGenOptLevel::None));
-  if (!g.windows) { // TPDE needs these passes first, and emitBackendOutput runs its own
+  if (!g.windows && !g.optimised) { // TPDE needs these passes first, and emitBackendOutput runs its own
     LoopAnalysisManager LAM;
     FunctionAnalysisManager FAM;
     CGSCCAnalysisManager CGAM;
@@ -606,7 +981,7 @@ static bool emit(llvm::Module &M, const string &path) {
   vector<uint8_t> buf;
   static const bool comparable = getenv("CWK_COMPARABLE"); // the same back end for all, to compare builds
   const bool debug = g.ci->getCodeGenOpts().getDebugInfo() != llvm::codegenoptions::NoDebugInfo; // TPDE writes none
-  if (auto C = tpde_llvm::LLVMCompiler::create(M.getTargetTriple()); !comparable && !debug && !g.windows && C && C->compile_to_elf(M, buf))
+  if (auto C = tpde_llvm::LLVMCompiler::create(M.getTargetTriple()); !comparable && !debug && !g.windows && !g.optimised && C && C->compile_to_elf(M, buf))
     return write_file(path, reinterpret_cast<char *>(buf.data()), buf.size());
   // The way of Clang itself, so that every code generation option is the one Clang would use.
   auto OS = std::make_unique<raw_fd_ostream>(path, *new std::error_code);
@@ -730,11 +1105,10 @@ static void collapse_memory() {
 
 // Forks a compiler for each file. Returns true in the compilers.
 static bool compile(const vector<unsigned> &todo) {
-  if (todo.size() > g.jobs) collapse_memory();
   fflush(nullptr);
   auto one = [&](unsigned i, unsigned worker) {
     g.times[i] = {now(), 0, g.layer};
-    auto &running = g.shared->running[g.layer][worker];
+    auto &running = g.shared->running[g.layer][worker % max_jobs];
     pid_t p = fork();
     if (p == 0) {
       start_process();
@@ -764,11 +1138,15 @@ static bool compile(const vector<unsigned> &todo) {
   // One worker for each thread. A worker forks its compilers one after the other, so that copying the
   // page tables happens in parallel too.
   vector<pid_t> workers;
-  for (unsigned w = 0; w < std::min<size_t>(g.jobs, todo.size()); ++w) {
+  // The first files are the largest, which end last. They do not wait for the large pages.
+  const unsigned ahead = todo.size() > g.jobs && !g.collapsed ? std::min(g.jobs / 4, 8u) : 0;
+  for (unsigned w = 0; w < std::min<size_t>(g.jobs, todo.size()) + ahead; ++w) {
+    if (w == ahead && todo.size() > g.jobs) collapse_memory();
     pid_t p = fork();
     if (p == 0) {
       if (g.shared->background) setpriority(PRIO_PROCESS, 0, 10);
-      for (;;) {
+      for (bool more = true;; more = w >= ahead) {
+        if (!more) _exit(0);
         while (sem_wait(&g.shared->slots)) {}
         unsigned k = g.shared->cancel ? todo.size() : g.shared->next[g.layer].fetch_add(1);
         if (k < todo.size() && one(todo[k], w)) return true;
@@ -1085,6 +1463,8 @@ struct ChangesConsumer : MultiplexConsumer {
         MultiplexConsumer::HandleTopLevelDecl(DeclGroupRef(F));
         add_names(*generator, F, share.names);
       }
+    // Clang would optimise here, with all functions from headers still in the module. emit does it later.
+    if (auto &options = g.ci->getCodeGenOpts(); g.optimised) g.passes_disabled = options.DisableLLVMPasses, options.DisableLLVMPasses = true;
     MultiplexConsumer::HandleTranslationUnit(C);
     if (g.ci->getDiagnostics().hasErrorOccurred() || !generator->GetModule()) return;
     if (changes.on)
@@ -1197,9 +1577,12 @@ static void use_large_pages_for_code() {
   llvm::FoldingSetSparse = true;
   // Clang leaves out an exception guard if it has already generated the called function and saw that it does
   // not throw. The object would then depend on the shared headers and on what other files emit.
-  InferNoThrow = false;
+  InferNoThrow = g.optimised;
   if (g.c) g.store_bodies = false; // C has no functions that several files define
-  if (!g.c && !getenv("CWK_DUPLICATES")) EmittedElsewhere = emitted_elsewhere, InstantiateNow = instantiate_now;
+  if (!g.c && !getenv("CWK_DUPLICATES")) {
+    EmittedElsewhere = emitted_elsewhere; // see also share_large_functions
+    InstantiateNow = instantiate_now;
+  }
   ParseNow = parse_now;
   DelayInlineBodies = g.store_bodies;
   string text;
@@ -1227,6 +1610,7 @@ static void use_large_pages_for_code() {
   inv->getCodeGenOpts().ClearASTBeforeBackend = false;
   CompilerInstance CI(inv);
   g.ci = &CI;
+  if (g.optimised) CI.getCodeGenOpts().PassBuilderCallbacks.push_back(add_passes);
   CI.createVirtualFileSystem();
   CI.createDiagnostics(new Messages(llvm::errs(), CI.getDiagnosticOpts()));
   // Clang maps large files into memory. An edit would change the text under a process that has read it, and with it
@@ -1297,6 +1681,12 @@ static char answer(int i) {
   char c = 0;
   if (p[0].revents & POLLIN) receive(g.pipes[i][0], &c, 1);
   return c;
+}
+
+// Whether an answer of a layer is there, or comes in so many milliseconds.
+static bool answers(int i, int wait) {
+  pollfd p[2] = {{g.pipes[i][0], POLLIN, 0}, {g.layers[i].pidfd, POLLIN, 0}};
+  return poll(p, 2, wait) > 0;
 }
 
 static void drop_layers(int from) {
@@ -1403,13 +1793,6 @@ static void loaded() {
   if (l.bodies) send(g.pipes[i][0], "M", 1); // files start from here that cannot use the layers above
   load_next();
   if (!loading() && !g.layers.back().bodies) send(g.pipes[g.layers.size() - 1][0], "M", 1);
-}
-
-// The files that this one leads to.
-static void closure(const string &path, Paths &all) {
-  if (!all.insert(path).second) return;
-  if (auto it = g.graph.find(path); it != g.graph.end())
-    for (auto &to : it->second) closure(to, all);
 }
 
 // The files that include one of these, directly or not, and these.
@@ -1589,8 +1972,8 @@ static void choose_headers() {
     bool sa = a.first[0] == '<', sb = b.first[0] == '<';
     return sa != sb ? sa : a.second > b.second;
   });
-  const int popular = std::max<int>(1, g.files.size() / 70); // from 5 to 32 of 351 files, the first build takes the same time
-  const int steps = 3; // each costs time, and lets more files start before all headers are there
+  const int popular = getenv("CWK_POPULAR") ? atoi(getenv("CWK_POPULAR")) : std::max<int>(1, g.files.size() / 70); // from 5 to 32 of 351 files, the first build takes the same time
+  const int steps = getenv("CWK_STEPS") ? atoi(getenv("CWK_STEPS")) : 2; // each costs time, and lets more files start before all headers are there
   vector<string> library, others;
   std::set<string> project;
   for (auto &[item, n] : items)
@@ -1619,7 +2002,7 @@ static void choose_headers() {
 static unsigned shares_of(unsigned i, unsigned spare) {
   static const char *each = getenv("CWK_SHARES"); // so many for every file
   static const bool never = [] {
-    if (g.c || g.windows || getenv("CWK_WHOLE") || (getenv("CWK_COMPARABLE") && !each)) return true; // part.h changes ELF objects of C++
+    if (g.c || g.windows || g.optimised || getenv("CWK_WHOLE") || (getenv("CWK_COMPARABLE") && !each)) return true; // part.h changes ELF objects of C++
     return std::any_of(g.flags.begin(), g.flags.end(), [](llvm::StringRef f) { return f.starts_with("-fprofile") || f.starts_with("-fcoverage") || f == "--coverage" || f.starts_with("-fsanitize"); });
   }();
   const File &f = g.files[i];
@@ -1757,7 +2140,11 @@ static std::map<int, vector<unsigned>> compile_while_loading(vector<unsigned> &r
   std::map<int, vector<unsigned>> started;
   int current = -1;
   // The thread that loads headers is what everything waits for, so it should not share its core.
-  const unsigned most = g.jobs / 2; // more slow down the reading of the headers
+  // With optimisation most of the time goes into what follows the headers, so in a full build a file does not wait for the
+  // last few. After an edit, all files would read the same changed headers.
+  const bool early = g.optimised && rest.size() > g.files.size() / 2;
+  const unsigned share = g.optimised ? 100 : 50, may_miss = early ? 3 : 0;
+  const unsigned most = std::max(1u, g.jobs * share / 100); // more slow down the reading of the headers
   const int from = 1;
   for (unsigned k = most; k < g.jobs; ++k) sem_wait(&g.shared->slots);
   load_next();
@@ -1783,7 +2170,7 @@ static std::map<int, vector<unsigned>> compile_while_loading(vector<unsigned> &r
       for (unsigned i : rest) {
         const File &f = g.files[file_of(i)];
         auto comes = [&](auto &x) { return coming.count(x); };
-        bool fits = f.avoid.empty() && std::none_of(f.items.begin(), f.items.end(), comes) && std::none_of(f.waits.begin(), f.waits.end(), comes);
+        bool fits = f.avoid.empty() && unsigned(std::count_if(f.items.begin(), f.items.end(), comes) + std::count_if(f.waits.begin(), f.waits.end(), comes)) <= may_miss;
         int l = last ? layer_for(f) : fits ? layer : -1;
         (l < 0 || started.count(l) ? later : work[l]).push_back(i);
       }
@@ -1796,7 +2183,28 @@ static std::map<int, vector<unsigned>> compile_while_loading(vector<unsigned> &r
     if (last) break;
     loaded();
   }
-  for (auto &w : started) finish_compiling(w.first);
+  if (started.empty()) return started;
+  const int top = started.rbegin()->first;
+  for (auto &w : started)
+    if (w.first != top) finish_compiling(w.first);
+  // A file that cannot use the shared headers of the last layer starts again at once, not after all others.
+  std::map<int, vector<unsigned>> again;
+  std::set<unsigned> seen;
+  for (auto &files = started[top]; g.layers[top].compiling && !answers(top, 5);)
+    for (size_t k = files.size(); k-- > 0;) {
+      unsigned i = files[k];
+      if (i >= g.files.size() || g.shared->state[i] != Unsafe || !seen.insert(i).second) continue;
+      File &f = g.files[i];
+      f.avoid.insert(g.layers[top].items.begin(), g.layers[top].items.end());
+      int l = layer_for(f);
+      if (l == top || g.layers[l].compiling) continue;
+      if (g.verbose) fprintf(stderr, "cwk: again at once, with fewer shared headers: %s\n", f.path.c_str());
+      files.erase(files.begin() + k);
+      again[l].push_back(i);
+      start_compiling({{l, {i}}}, false);
+    }
+  finish_compiling(top);
+  for (auto &[l, files] : again) finish_compiling(l), started[l].insert(started[l].end(), files.begin(), files.end());
   return started;
 }
 
@@ -1850,6 +2258,7 @@ static bool link_program() {
     if (g.files[i].part == File::Made) cmd.push_back(object(i, ".old.o")), cmd.push_back(object(i, ".part.o"));
     else if (g.files[i].part == File::Shares) for (unsigned k = 0; k < g.files[i].shares; ++k) cmd.push_back(object(i, share_ext(k, ".o").c_str()));
     else cmd.push_back(object(i));
+  for (auto &k : g.kept) cmd.insert(cmd.end(), k.second.begin(), k.second.end());
   if (g.list_only) {
     string list;
     for (size_t k = first; k < cmd.size(); ++k) list += cmd[k] + "\n";
@@ -1861,7 +2270,7 @@ static bool link_program() {
   }
   cmd.insert(cmd.end(), g.libraries.begin(), g.libraries.end());
   // If a program with parts of files does not link, whole files follow, and only their messages count.
-  return wait_ok(run(cmd, any_part() ? g.objdir + "/link.log" : "")) && !rename(made.c_str(), g.out.c_str());
+  return wait_ok(run(cmd, any_part() || !g.kept.empty() ? g.objdir + "/link.log" : "")) && !rename(made.c_str(), g.out.c_str());
 }
 
 // The state on disk says what each object was made from, so that a new server compiles only what
@@ -1884,7 +2293,7 @@ static void save_state() {
     files += "\n";
     for (auto &item : f.avoid) files += "A " + item + "\n"; // belongs to the file above
   }
-  string text = std::to_string(g.key) + "\n" + std::to_string(g.linked && !any_part()) + " " + std::to_string(g.program.time) + " " +
+  string text = std::to_string(g.key) + "\n" + std::to_string(g.linked && !any_part() && g.kept.empty()) + " " + std::to_string(g.program.time) + " " +
                 std::to_string(g.program.size) + "\n" + paths + files;
   string temporary = state_file() + ".new";
   if (write_file(temporary, text.data(), text.size())) rename(temporary.c_str(), state_file().c_str());
@@ -1934,7 +2343,7 @@ static bool copy_build(const string &from, const string &to, const string &progr
 
 static void back_up() {
   string to = backup_folder();
-  if (to.empty() || g.once || !g.linked || std::any_of(g.files.begin(), g.files.end(), [](auto &f) { return f.built != Yes; })) return;
+  if (to.empty() || g.once || !g.linked || !g.kept.empty() || std::any_of(g.files.begin(), g.files.end(), [](auto &f) { return f.built != Yes; })) return;
   g.backed_up = copy_build(g.objdir, to, g.out, to + "/program");
   // Ten programs are enough.
   std::error_code e;
@@ -2000,17 +2409,23 @@ static void read_symbols(unsigned i) {
       if (auto *o = y.key ? g.claims.find(y.key, false) : nullptr; o && Claims::file(*o) == i + 1 && !std::binary_search(shared.begin(), shared.end(), y.key))
         g.claims.give(*o, y.files.empty() ? 0 : *y.files.begin() + 1);
       if (y.files.empty() && y.users.empty()) g.symbols.erase(it);
-      else if (y.files.empty()) g.orphans.insert(name);
+      else if (y.files.empty()) g.orphans.insert(name), g.lost[name] = i;
     }
-    for (auto &name : before.uses)
-      if (auto it = g.symbols.find(name); it != g.symbols.end() && it->second.files.empty() && it->second.users.empty()) g.symbols.erase(it);
+    for (auto &name : before.uses) {
+      auto it = g.symbols.find(name);
+      if (it == g.symbols.end() || !it->second.files.empty()) continue;
+      if (it->second.users.empty()) g.symbols.erase(it);
+      else g.orphans.insert(name); // this file was perhaps to have it for the others
+    }
   };
   auto buffer = llvm::MemoryBuffer::getFile(object(i), false, false);
   if (!buffer || (*buffer)->getBufferSize() < sizeof(llvm::ELF::Elf64_Ehdr)) return finish();
   g.objects[i].size = (*buffer)->getBufferSize();
   // `shared`: a function of which the linker keeps one copy.
   auto add = [&](llvm::StringRef name, bool local, bool defined, bool shared) {
-    if (!name.starts_with("_Z")) return;
+    // Nobody claims a function with a C name, so each file has a copy. It counts here if a header can have it.
+    const bool c = !name.starts_with("_Z");
+    if (c && (!defined || name.starts_with("__clang_") || !(shared || g.names_of.known(name)))) return;
     // A local symbol is no copy of one with the same name elsewhere.
     string key = local ? std::to_string(i) + " " + name.str() : name.str();
     auto &symbol = g.symbols[key];
@@ -2023,7 +2438,7 @@ static void read_symbols(unsigned i) {
     if (symbol.names.empty()) g.names_of.names_in(name, symbol.names);
     symbol.files.insert(i);
     g.objects[i].defines.push_back(key);
-    if (!shared) return;
+    if (!shared || c) return;
     symbol.key = Claims::key(name);
     g.objects[i].shared.push_back(symbol.key);
     g.claims.take(symbol.key, i, false, i);
@@ -2034,18 +2449,23 @@ static void read_symbols(unsigned i) {
     return finish();
   }
   using namespace llvm::ELF;
-  const char *data = (*buffer)->getBufferStart();
-  auto *head = reinterpret_cast<const Elf64_Ehdr *>(data);
-  auto *sections = reinterpret_cast<const Elf64_Shdr *>(data + head->e_shoff);
-  for (unsigned n = 0; n < head->e_shnum; ++n) {
-    if (sections[n].sh_type != SHT_SYMTAB) continue;
-    const char *names = data + sections[sections[n].sh_link].sh_offset;
-    auto *symbols = reinterpret_cast<const Elf64_Sym *>(data + sections[n].sh_offset);
-    for (size_t k = 0; k < sections[n].sh_size / sizeof(Elf64_Sym); ++k) {
-      const Elf64_Sym &y = symbols[k];
-      add(names + y.st_name, y.getBinding() == STB_LOCAL, y.st_shndx != SHN_UNDEF, y.getBinding() == STB_WEAK && y.getType() == STT_FUNC);
+  auto read = [&](const char *data) {
+    auto *head = reinterpret_cast<const Elf64_Ehdr *>(data);
+    auto *sections = reinterpret_cast<const Elf64_Shdr *>(data + head->e_shoff);
+    for (unsigned n = 0; n < head->e_shnum; ++n) {
+      if (sections[n].sh_type != SHT_SYMTAB) continue;
+      const char *names = data + sections[sections[n].sh_link].sh_offset;
+      auto *symbols = reinterpret_cast<const Elf64_Sym *>(data + sections[n].sh_offset);
+      for (size_t k = 0; k < sections[n].sh_size / sizeof(Elf64_Sym); ++k) {
+        const Elf64_Sym &y = symbols[k];
+        add(names + y.st_name, y.getBinding() == STB_LOCAL, y.st_shndx != SHN_UNDEF, y.getBinding() == STB_WEAK && y.getType() == STT_FUNC);
+      }
     }
-  }
+  };
+  read((*buffer)->getBufferStart());
+  if (auto k = g.kept.find(i); k != g.kept.end())
+    for (auto &path : k->second)
+      if (auto more = llvm::MemoryBuffer::getFile(path, false, false)) read((*more)->getBufferStart());
   finish();
 }
 
@@ -2058,6 +2478,44 @@ static void drop_stale_claims() {
     if (!owner) continue;
     auto &shared = g.objects[owner - 1].shared;
     if (!std::binary_search(shared.begin(), shared.end(), g.claims.keys[k].load())) g.claims.give(g.claims.owners[k], 0);
+  }
+}
+
+// Functions that a file no longer has, and that others need, can come from its last object (keep.h).
+static void keep_lost() {
+  std::map<unsigned, std::set<string>> all;
+  for (auto &name : g.orphans) {
+    auto was = g.lost.find(name);
+    auto it = g.symbols.find(name);
+    if (was == g.lost.end() || it == g.symbols.end() || !it->second.files.empty()) continue;
+    auto *owner = g.claims.find(Claims::key(name), false);
+    if (!owner || !(*owner & Claims::common)) continue;
+    if (g.blunt || std::any_of(it->second.names.begin(), it->second.names.end(), [](auto id) { return g.reach.contains(id); })) { // it may have changed
+      if (g.verbose) fprintf(stderr, "cwk: %s may have changed, blunt %d\n", name.c_str(), int(g.blunt));
+      continue;
+    }
+    all[was->second].insert(name);
+  }
+  g.lost.clear();
+  static unsigned made = 0;
+  for (auto &[i, names] : all) {
+    string out, path = object(i, (".keep" + std::to_string(made) + ".o").c_str());
+    auto elsewhere = [](llvm::StringRef name) {
+      auto it = g.symbols.find(name);
+      return it != g.symbols.end() && !it->second.files.empty();
+    };
+    bool ok = keep::extract(read_file(object(i, ".was.o")), names, elsewhere, out) && write_file(path, out.data(), out.size());
+    if (g.verbose) fprintf(stderr, "cwk: %zu functions %s from the last object: %s\n", names.size(), ok ? "stay" : "cannot stay", g.files[i].path.c_str());
+    if (!ok) continue;
+    ++made, g.linked = false;
+    g.kept[i].push_back(path);
+    read_symbols(i);
+  }
+}
+static void drop_kept() {
+  for (auto &[i, paths] : std::exchange(g.kept, {})) {
+    for (auto &p : paths) unlink(p.c_str());
+    read_symbols(i), g.linked = false;
   }
 }
 
@@ -2076,7 +2534,10 @@ static vector<unsigned> replace_missing() {
     auto cost = [&](unsigned i) { return std::find(chosen.begin(), chosen.end(), i) != chosen.end() ? 0 : g.objects[i].size; };
     for (unsigned i : y.users)
       if (!y.cannot.count(i) && (best < 0 || cost(i) < cost(best))) best = i;
-    if (best < 0) continue; // the linker reports it
+    if (best < 0) { // the linker reports it
+      if (g.verbose) fprintf(stderr, "cwk: no file can have %s: last owner %u, %zu users, %zu cannot\n", name.c_str(), Claims::file(*owner), y.users.size(), y.cannot.size());
+      continue;
+    }
     if (cost(best)) chosen.push_back(best);
     g.claims.give(*owner, best + 1);
     if (g.verbose) fprintf(stderr, "cwk: %s now comes from %s\n", name.c_str(), g.files[best].path.c_str());
@@ -2173,7 +2634,17 @@ static vector<unsigned> find_changes() {
   NameIndex::Reach reach;
   for (auto &c : changed)
     if (g.exact || !g.names_of.change(c, read_file(c), reach)) blunt.insert(c);
-  if (blunt.size() < changed.size() && !g.names_of.spread(reach)) {
+  // A header that some file uses without any of the changed ones does not depend on them.
+  vector<const File *> without;
+  for (auto &f : g.files)
+    if (!f.deps.empty() && !changed.count(f.path) && std::none_of(changed.begin(), changed.end(), [&](auto &c) { return f.deps.count(c); })) without.push_back(&f);
+  std::unordered_map<string, bool> known;
+  auto apart = [&](const string &header) {
+    auto [it, fresh] = known.try_emplace(header, false);
+    if (fresh) it->second = std::any_of(without.begin(), without.end(), [&](auto *f) { return f->deps.count(header); });
+    return it->second;
+  };
+  if (blunt.size() < changed.size() && !g.names_of.spread(reach, apart)) {
     if (g.verbose) fprintf(stderr, "cwk: everyone: %s\n", g.names_of.why.c_str());
     blunt = changed;
   }
@@ -2209,6 +2680,9 @@ static vector<unsigned> find_changes() {
   for (auto &f : g.files) later += f.built == Unconfirmed;
   if (g.verbose && later) fprintf(stderr, "cwk: %u files wait until after the answer\n", later);
   if (!changed.empty()) replace_layers(changed);
+  auto is_header = [](auto &c) { return std::none_of(g.files.begin(), g.files.end(), [&](auto &f) { return f.path == c; }); };
+  g.blunt = std::any_of(blunt.begin(), blunt.end(), is_header);
+  if (g.blunt || (!reach.dirty.empty() && std::any_of(changed.begin(), changed.end(), is_header))) drop_kept();
   return todo;
 }
 
@@ -2245,34 +2719,66 @@ static void learn_names() {
 
 // Reads what the last build learned about dependencies. This happens after the answer.
 static void learn_dependencies() {
-  std::map<string, Paths> known;
+  // Every path has a number, as there are many files and each depends on hundreds of others.
+  std::unordered_map<string, unsigned> number;
+  vector<const string *> paths;
+  auto number_of = [&](const string &p) {
+    auto [i, added] = number.try_emplace(p, paths.size());
+    if (added) paths.push_back(&i->first);
+    return i->second;
+  };
+  vector<std::pair<unsigned, vector<unsigned>>> files; // and what each depends on
   for (unsigned i : g.compiled) {
     File &f = g.files[i];
     if (f.built != Yes && f.part != File::Shares) continue;
-    f.deps = {f.path};
     string text;
     if (f.part != File::Shares) text = read_file(object(i, ".d"));
     else for (unsigned k = 0; k < f.shares; ++k) text += read_file(object(i, share_ext(k, ".d").c_str()));
+    files.push_back({i, {}});
     std::istringstream in(text);
-    for (string p; std::getline(in, p);) {
-      auto [it, fresh] = known.try_emplace(p);
-      if (fresh) closure(p, it->second);
-      f.deps.insert(it->second.begin(), it->second.end());
-    }
-    for (auto &p : f.deps)
-      if (!g.stamps.count(p)) {
-        Stamp s = stamp(p);
-        g.stamps[p] = s.time < g.began ? s : Stamp{}; // written during this build: look again next time
-      }
+    for (string p; std::getline(in, p);) files.back().second.push_back(number_of(p));
   }
+  vector<vector<unsigned>> leads; // `paths` grows until it has everything that one of them leads to
+  for (size_t k = 0; k < paths.size(); ++k) {
+    vector<unsigned> next;
+    if (auto it = g.graph.find(*paths[k]); it != g.graph.end())
+      for (auto &to : it->second) next.push_back(number_of(to));
+    leads.push_back(std::move(next));
+  }
+  vector<unsigned> order(paths.size()), rank(paths.size()), seen(paths.size());
+  for (unsigned k = 0; k < order.size(); ++k) order[k] = k;
+  std::sort(order.begin(), order.end(), [&](unsigned a, unsigned b) { return *paths[a] < *paths[b]; });
+  for (unsigned k = 0; k < order.size(); ++k) rank[order[k]] = k;
+  unsigned turn = 0;
+  for (auto &[i, all] : files) {
+    ++turn;
+    llvm::erase_if(all, [&](unsigned n) { return std::exchange(seen[n], turn) == turn; });
+    for (size_t k = 0; k < all.size(); ++k)
+      for (unsigned to : leads[all[k]])
+        if (std::exchange(seen[to], turn) != turn) all.push_back(to);
+    for (auto &n : all) n = rank[n];
+    std::sort(all.begin(), all.end());
+    auto &deps = g.files[i].deps;
+    deps.clear();
+    for (unsigned k : all) deps.insert(deps.end(), *paths[order[k]]);
+    deps.insert(g.files[i].path);
+  }
+  auto note_time = [](const string &p) {
+    if (g.stamps.count(p)) return;
+    Stamp s = stamp(p);
+    g.stamps[p] = s.time < g.began ? s : Stamp{}; // written during this build: look again next time
+  };
+  for (auto &f : files) note_time(g.files[f.first].path);
+  for (auto *p : paths) note_time(*p);
   g.learn.insert(g.learn.end(), g.compiled.begin(), g.compiled.end());
   g.compiled.clear();
+  if (g.once) return g.learn.clear(); // the rest does not outlive the server
   learn_names();
   for (unsigned i : g.learn)
     if (g.files[i].built == Yes) read_symbols(i);
   g.learn.clear();
   for (auto &[path, s] : g.stamps)
-    if (!s.text && !g.once && stamp(path) == s) s.text = text_hash(path);
+    if (!s.text && stamp(path) == s) s.text = text_hash(path);
   g.symbols_known = std::none_of(g.files.begin(), g.files.end(), [](auto &f) { return f.built == No || f.part == File::Shares; });
   if (g.symbols_known) drop_stale_claims();
 }
@@ -2325,8 +2831,23 @@ static int build() {
   if (g.symbols_known) // a background compiler that was stopped may have left some out
     for (unsigned i : replace_missing())
       if (std::find(rest.begin(), rest.end(), i) == rest.end()) rest.push_back(i), todo.push_back(i), unread.push_back(i);
+  struct LastObjects { // of the files that compile again
+    std::set<unsigned> files;
+    void save(const vector<unsigned> &more) {
+      if (!g.optimised || g.windows || !g.symbols_known) return;
+      for (unsigned i : more)
+        if (i < g.files.size() && files.insert(i).second) unlink(object(i, ".was.o").c_str()), void(link(object(i).c_str(), object(i, ".was.o").c_str()));
+    }
+    ~LastObjects() {
+      for (unsigned i : files) unlink(object(i, ".was.o").c_str());
+    }
+  } last_objects;
+  g.lost.clear();
+  if (g.optimised && g.symbols_known) g.claims.leave(rest); // else nobody knows what the others need
+  last_objects.save(rest);
   std::map<int, vector<unsigned>> first; // files that are compiled already, by layer
   if (todo.size() > g.jobs) {
+    g.shared->few = false;
     first = compile_while_loading(rest);
     note("headers and files", t);
   }
@@ -2341,7 +2862,7 @@ static int build() {
   };
   std::map<unsigned, Paths> avoided; // what each file avoided before this build
   // Files of which nothing but functions changed, perhaps.
-  static const bool parts = !getenv("CWK_WHOLE") && !g.c && !g.windows; // part.h changes ELF objects of C++
+  static const bool parts = !getenv("CWK_WHOLE") && !g.c && !g.windows && !g.optimised; // part.h changes ELF objects of C++
   std::set<unsigned> trying;
   if (parts && !any_unconfirmed() && rest.size() <= 8)
     for (unsigned i : rest)
@@ -2351,6 +2872,8 @@ static int build() {
       std::map<int, vector<unsigned>> by_layer = std::exchange(first, {});
       double r = by_layer.empty() ? now() : t;
       if (by_layer.empty()) {
+        last_objects.save(rest);
+        g.shared->few = rest.size() * 4 <= g.jobs;
         for (unsigned i : rest) by_layer[layer_for(g.files[file_of(i)])].push_back(i);
         unsigned spare = g.jobs - std::min<size_t>(g.jobs, rest.size());
         rest.clear();
@@ -2407,6 +2930,7 @@ static int build() {
           if (!trying.count(i) && g.files[i].part != File::Shares) read_symbols(i);
         unread.clear();
         refresh_functions(rest);
+        keep_lost();
         for (unsigned i : replace_missing())
           if (std::find(rest.begin(), rest.end(), i) == rest.end()) rest.push_back(i);
         add(rest);
@@ -2429,6 +2953,12 @@ static int build() {
     for (unsigned i = 0; i < g.files.size(); ++i)
       if (std::exchange(g.files[i].part, File::None)) g.files[i].built = No, rest.push_back(i), g.undivided.insert(i);
     trying.clear();
+    add(rest), compile_rest(), g.compiled = todo, g.linked = ok && link_program();
+  }
+  if (!g.linked && !g.kept.empty()) {
+    drop_kept();
+    unread.clear();
+    rest = replace_missing();
     add(rest), compile_rest(), g.compiled = todo, g.linked = ok && link_program();
   }
   if (!g.linked && !g.symbols_known) {
@@ -2460,6 +2990,7 @@ static void start_confirming() {
   g.confirming.assign(by_layer.begin(), by_layer.end());
   for (auto &w : by_layer) g.confirming_layers.insert(w.first);
   g.began = clock_ns(), g.backed_up = false;
+  g.shared->few = false;
   start_compiling(g.confirming, true);
 }
 
@@ -2696,7 +3227,7 @@ int main(int argc, char **argv) {
     }
     bool c_source = !a.starts_with("-") && a.ends_with(".c");
     if (!source && !c_source) {
-      if (a.starts_with("-O") && a != "-O0") g.exact = true; // names.h relies on calls that stay calls
+      if (a.starts_with("-O")) g.optimised = a != "-O0";
       bool standard = a.starts_with("-std="), cxx = a.contains("++"); // there can be one for each language
       if (!standard || cxx) g.flags.push_back(a.str());
       if (!standard || !cxx) c_flags.push_back(a.str());
@@ -2708,6 +3239,7 @@ int main(int argc, char **argv) {
     else g.files.push_back({real});
     free(real);
   }
+  g.names_of.inlines = g.optimised;
   if (g.files.empty() && !c_files.empty()) {
     g.c = g.exact = true; // names.h knows the rules of C++
     g.flags = c_flags;

@@ -31,7 +31,7 @@ We timed debug builds (`-O0`) of RocksDB 10.10.1. The times run from the command
 | After `make clean` | 31.8 s | 2.05 s | **0.24 s** |
 | Full build | 31.8 s | 2.05 s | 3.07 s |
 
-\* For 350 of the 351 files
+\* FTLC 0.4.28 rejects `backup_engine.cc`, so the complete project does not build. Its times are for the other 350 files.
 
 Smaller projects show the same pattern. The function edit is in the largest file. A dash means that the program did not build.
 

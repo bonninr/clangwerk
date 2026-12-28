@@ -7,7 +7,8 @@
 // - In its signature, its type or its value: the names it declares are dirty too.
 // - In the body of a function: only the code of that function changes, not that of its callers, since
 //   without optimization a call stays a call. The function is touched. The linker keeps the first copy of
-//   such a function, so it is enough that the first copy is new.
+//   such a function, so it is enough that the first copy is new. With optimization a caller may have the
+//   body inside its own code, so a body counts as part of the signature.
 //
 // Names have no scope here, so two functions called `size` count as one: that only adds files. When a
 // declaration is of a kind whose users need not mention it, such as a specialization, the answer is
@@ -33,12 +34,18 @@ public:
   using Id = unsigned;
   using Names = llvm::DenseSet<Id>;
 
+  bool inlines = false; // with optimization, callers can have the body of any function inside their code
+
   // The code of constructors and destructors has the name of the class, so it gets a mark.
   static constexpr Id structor = 1u << 31;
+  static constexpr Id unknown = ~0u; // a linker name that does not show the name in the source
 
   struct Reach {
     Names dirty, touched;
-    bool contains(Id id) const { return dirty.contains(id & ~structor) || touched.contains(id); }
+    bool contains(Id id) const {
+      if (id == unknown) return !dirty.empty() || !touched.empty();
+      return dirty.contains(id & ~structor) || touched.contains(id);
+    }
   };
 
   bool knows(const std::string &path) const { return headers.count(path); }
@@ -61,18 +68,32 @@ public:
       if (words[t.id]) library.insert(t.id);
   }
 
-  // The names in the linker name of a function or variable. It writes each one after its length.
+  // Whether a header or a file has this word.
+  bool known(llvm::StringRef word) const { return ids.count(word); }
+
+  // The names in the linker name of a function or variable. C++ writes each one after its length. A name can end in a
+  // digit, so a length can start at any digit. A name too many only adds files.
   void names_in(llvm::StringRef symbol, vector<Id> &out) const {
+    if (!symbol.starts_with("_Z")) {
+      auto it = ids.find(symbol);
+      return out.push_back(it == ids.end() ? unknown : it->second);
+    }
     for (size_t i = 0; i < symbol.size(); ++i) {
-      if (!isdigit(symbol[i]) || (i && isdigit(symbol[i - 1]))) continue;
+      if (!isdigit(symbol[i])) continue;
       llvm::StringRef rest = symbol.drop_front(i);
       unsigned n;
-      if (rest.consumeInteger(10, n) || n > rest.size()) continue;
+      if (rest.consumeInteger(10, n) || !n || n > rest.size()) continue;
       auto it = ids.find(rest.take_front(n));
       if (it == ids.end()) continue;
       out.push_back(it->second);
-      char kind = n < rest.size() ? rest[n] : 0;
-      if ((kind == 'C' || kind == 'D') && n + 1 < rest.size() && isdigit(rest[n + 1])) out.push_back(it->second | structor);
+      auto is_structor = [&](size_t k) {
+        return k + 1 < rest.size() && ((rest[k] == 'C' && (isdigit(rest[k + 1]) || rest[k + 1] == 'I')) || (rest[k] == 'D' && isdigit(rest[k + 1])));
+      };
+      bool found = is_structor(n);
+      // Template arguments (I...E) and tags (B) come between the class and the constructor.
+      if (char kind = n < rest.size() ? rest[n] : 0; kind == 'I' || kind == 'B')
+        for (size_t k = n + 1; !found && k < rest.size(); ++k) found = (kind == 'B' || rest[k - 1] == 'E') && is_structor(k);
+      if (found) out.push_back(it->second | structor);
     }
   }
 
@@ -100,22 +121,24 @@ public:
     return clear;
   }
 
-  // Adds everything that depends on the dirty names. Returns false for "everyone".
-  bool spread(Reach &r) {
+  // Adds everything that depends on the dirty names. Returns false for "everyone". `apart` tells of a header that it
+  // compiles without the changed ones, so the same names in it are other ones.
+  template <class Apart> bool spread(Reach &r, Apart apart) {
     struct Mention {
       Id id;
       unsigned at; // the position in the declaration
       const Declaration *in;
+      const std::string *header; // none for an old version
     };
     vector<Mention> all;
-    auto collect = [&](const Header &h) {
+    auto collect = [&](const Header &h, const std::string *path) {
       for (auto &d : h.declarations)
         if (!d.check && !d.inert)
           for (unsigned k = 0; k < d.text.size(); ++k)
-            if (words[d.text[k]]) all.push_back({d.text[k], k, &d});
+            if (words[d.text[k]]) all.push_back({d.text[k], k, &d, path});
     };
-    for (auto &h : headers) collect(h.second);
-    for (auto &h : replaced) collect(h);
+    for (auto &h : headers) collect(h.second, &h.first);
+    for (auto &h : replaced) collect(h, nullptr);
     vector<unsigned> begin(words.size() + 1);
     for (auto &m : all) ++begin[m.id + 1];
     for (size_t i = 1; i < begin.size(); ++i) begin[i] += begin[i - 1];
@@ -131,6 +154,7 @@ public:
       todo.pop_back();
       for (unsigned k = begin[id]; clear && k < begin[id + 1]; ++k) {
         const Declaration &d = *by[k]->in;
+        if (!d.open && by[k]->header && apart(*by[k]->header)) continue;
         unsigned at = by[k]->at;
         size_t before = todo.size();
         if (at >= d.signature) touch(d, r);
@@ -188,6 +212,7 @@ private:
     bool function = false;
     bool check = false; // a static_assert, which nothing depends on
     bool inert = false; // a friend or a forward declaration, which passes nothing on
+    bool open = false;  // a template or a macro: its names can mean something that only the file with its use knows
     bool same_signature(const Declaration &o) const {
       return function && o.function && signature == o.signature && signature < text.size() && o.signature < o.text.size() &&
              scope == o.scope && place == o.place && std::equal(text.begin(), text.begin() + signature, o.text.begin());
@@ -277,6 +302,7 @@ private:
     Tokens t;
     Header out;
     unsigned place = 0;
+    mutable std::unordered_map<Id, bool> templates; // by scope
 
     bool directive(size_t i) const { return t[i].kind == clang::tok::hash && t[i].line; }
 
@@ -289,6 +315,7 @@ private:
         for (size_t k = i + 1; k < end; ++k) d.text.push_back(t[k].id);
         d.place = place;
         d.declares = {t[i + 2].id};
+        d.open = true;
         d.everyone = !x.word(t[i + 2]);
         d.signature = d.text.size();
         out.declarations.push_back(d);
@@ -467,6 +494,13 @@ private:
       Declaration d;
       for (auto &t : c) d.text.push_back(t.id);
       d.cls = cls, d.scope = scope, d.place = place, d.signature = d.text.size();
+      auto [in, fresh] = templates.try_emplace(scope, false);
+      if (fresh) in->second = x.spelling[scope].contains("template");
+      d.open = in->second;
+      for (size_t k = 0; k < c.size() && !d.open; ++k) {
+        size_t n = k + 1 + (k + 1 < c.size() && x.is(c[k + 1], "const"));
+        d.open = x.is(c[k], "template") || ((c[k].kind == clang::tok::l_paren || c[k].kind == clang::tok::comma) && n < c.size() && x.is(c[n], "auto"));
+      }
       return d;
     }
 
@@ -564,6 +598,7 @@ private:
     // Where the body of a function begins. The callers of some functions depend on the body as well.
     unsigned body(const Tokens &c, size_t h, size_t open) const {
       using namespace clang::tok;
+      if (x.inlines) return c.size();
       for (size_t i = 0; i < open; ++i) {
         llvm::StringRef s = x.spelling[c[i].id];
         if (s == "constexpr" || s == "consteval" || s == "auto" || s.contains("always_inline") ||

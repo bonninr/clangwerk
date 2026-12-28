@@ -1,0 +1,47 @@
+# Full builds and edits of projects that Clang, FTLC and Clangwerk all compile completely
+# Usage: 38-same-files.py PROJECT ROUNDS LEVEL. The compilers take turns. PROJECT is jolt or bullet, in CAND (/root/cand).
+# Environment: CLANG, FTLC, CWK, J (jobs), SKIP=clang (its full builds are slow)
+import glob, os, re, shutil, statistics, subprocess, sys, time
+os.environ['CWK_CACHE'] = ''
+project, rounds, level = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+E = os.environ.get; clang, ftlc, cwk, J = E('CLANG', '/root/llvm-rel/bin/clang++'), E('FTLC', '/root/bin/ftlc'), E('CWK', '/root/bin/cwk'), E('J', '42')
+W = f'/root/w/same-{project}{level}'; shutil.rmtree(W, ignore_errors=True); os.makedirs(W); shutil.copytree(E('CAND', '/root/cand') + '/' + project, W + '/src', ignore=shutil.ignore_patterns('.git', 'data')); os.chdir(W + '/src')
+P = {
+ 'jolt': dict(flags='-std=c++17 -I. -IUnitTests -DJPH_OBJECT_STREAM -mavx2 -mbmi -mpopcnt -mlzcnt -mf16c -mfma', dirs=['Jolt', 'UnitTests'], run=['-tc=*Vec*,*Mat44*,*Shape*,*Physics*'], extra='',
+   edits=[('source file', 'Jolt/Physics/PhysicsSystem.cpp', '\nint cwk_added_{n}() {{ return {n}; }}\n'), ('header of few files', 'Jolt/Physics/Collision/Shape/TaperedCapsuleShape.h', '\n// {n}\ninline int cwk_added_{n}() {{ return {n}; }}\n'), ('header of all files', 'Jolt/Math/Vec3.h', '\ninline int cwk_added_{n}() {{ return {n}; }}\n')]),
+ 'bullet': dict(flags='-std=c++17 -Isrc', dirs=['src/LinearMath', 'src/BulletCollision', 'src/BulletDynamics', 'src/BulletSoftBody'], run=[], extra='examples/HelloWorld/HelloWorld.cpp',
+   edits=[('source file', 'src/BulletDynamics/Dynamics/btDiscreteDynamicsWorld.cpp', '\nint cwk_added_{n}() {{ return {n}; }}\n'), ('header of few files', 'src/BulletCollision/CollisionShapes/btCapsuleShape.h', '\ninline int cwk_added_{n}() {{ return {n}; }}\n'), ('header of all files', 'src/LinearMath/btVector3.h', '\ninline int cwk_added_{n}() {{ return {n}; }}\n')]),
+}[project]
+files = sorted(f for d in P['dirs'] for f in glob.glob(d + '/**/*.cpp', recursive=True) if 'OpenCL' not in f) + P['extra'].split()
+flags = P['flags'].split() + [level, '-w']
+def clang_build(out):
+    os.makedirs('oc', exist_ok=True)
+    r = subprocess.run(['xargs', '-P', J, '-I{}', 'sh', '-c', f'{clang} {" ".join(flags)} -c {{}} -o oc/$(echo {{}} | tr / _).o'], input='\n'.join(files), text=True, capture_output=True)
+    return r if r.returncode else subprocess.run([clang, '-fuse-ld=mold', '-o', out, *glob.glob('oc/*.o'), '-lpthread'], capture_output=True, text=True)
+BUILD = {'Clang': clang_build,
+ 'FTLC': lambda out: subprocess.run([ftlc, *flags, *files, '-o', out], capture_output=True, text=True),
+ 'Clangwerk': lambda out: subprocess.run([cwk, '-v', '-j', J, '-objdir', 'ow', '-o', out, '--', *flags, *files, '-lpthread'], capture_output=True, text=True)}
+def clean(): subprocess.run([cwk, '-stop', '-objdir', 'ow'], capture_output=True); shutil.rmtree('ow', ignore_errors=True); shutil.rmtree('oc', ignore_errors=True)
+def result(app):
+    try: r = subprocess.run(['./' + app, *P['run']], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e: return repr(e)[:80]
+    text = '\n'.join(l for l in r.stdout.splitlines() if 'assertions' in l or 'test cases' in l) if project == 'jolt' else str(hash(r.stdout)) + ' ' + r.stdout[-60:]
+    return f'exit {r.returncode}, {" ".join(text.split())}'
+print(f'{project}: {len(files)} files, {level}', flush=True); T, results, last = {}, {}, {}
+for turn in range(rounds):
+    for name, build in BUILD.items():
+        if name == 'Clang' and (E('SKIP') == 'clang' or turn): continue
+        clean(); out = 'app-' + name; time.sleep(.5); t = time.time(); r = build(out); T.setdefault(name, []).append(time.time() - t)
+        if r.returncode: print(f'{name} fails: exit {r.returncode}, {(r.stderr + r.stdout)[-600:]}', flush=True)
+        elif not turn: results[name] = result(out)
+for name, v in T.items(): print(f'full build   {name:10} median {statistics.median(v):6.2f} s  ({" ".join("%.2f" % x for x in v)})  {results.get(name)}', flush=True)
+clean(); BUILD['Clangwerk']('app-Clangwerk'); time.sleep(4); n = 0; U = {}
+for turn in range(rounds):
+    for what, path, new in P['edits']:
+        n += 1; open(path, 'a', newline='\n').write(new.format(n=n))
+        for name in ('Clangwerk', 'FTLC'):
+            t = time.time(); r = BUILD[name]('app-' + name); U.setdefault((what, name), []).append(time.time() - t)
+            if r.returncode: print(f'{name} fails after an edit: {what}: {(r.stderr + r.stdout)[-300:]}', flush=True)
+        time.sleep(3)
+for (what, name), v in U.items(): print(f'{what:20} {name:10} median {statistics.median(v):6.2f} s  ({" ".join("%.2f" % x for x in v)})')
+again = {name: result('app-' + name) for name in ('Clangwerk', 'FTLC')}; print('after the edits:', again); clean()

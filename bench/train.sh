@@ -15,6 +15,8 @@ echo json.cc >> list
 printf '#include <vector>\n#include <string>\n#include <unordered_map>\n#include <memory>\n#include <functional>\n#include <algorithm>\n#include <chrono>\n#include <format>\n' > pch.h
 export LLVM_PROFILE_FILE=$dir/raw/%4m.profraw
 flags="-w -std=gnu++20 -Iabseil-cpp -Iyaml-cpp/include -Iyaml-cpp/src -Ifmt/include -Ire2 -Ijson/include"
-xargs -P"$jobs" -I{} sh -c "$cxx $flags -O0 -c -o /dev/null {} 2> /dev/null || echo 'does not compile: {}'" < list
+for level in -O0 -O3; do
+  xargs -P"$jobs" -I{} sh -c "$cxx $flags $level -c -o /dev/null {} 2> /dev/null || echo 'does not compile: {}'" < list
+done
 "$cxx" $flags -x c++-header pch.h -o pch.pch
 "$profdata" merge -o all.profdata raw/*.profraw
