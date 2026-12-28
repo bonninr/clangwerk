@@ -3,7 +3,7 @@
 # '##' in the text stands for new functions, '%%' for calls of them, '~~' for a new overload
 # After each edit the program has to print what the same text prints when Clang compiles it
 import concurrent.futures, os, re, shutil, subprocess, sys, time
-os.environ.update(CWK_CACHE='', CWK_KEEP_CODE='1', CWK_VERIFY='1') # keeps the code of small files too
+os.environ.update(CWK_CACHE='', CWK_KEEP_CODE='1'); os.environ.setdefault('CWK_VERIFY', '1') # keeps the code of small files too
 cwk, only, W = sys.argv[1], sys.argv[2:], os.environ.get('DIR', '/root/w/t39')
 CLANG, LEVELS = os.environ.get('CLANG', '/root/llvm-rel/bin/clang++'), os.environ.get('LEVELS', '-O0 -O3').split()
 # Text of the file, and what main adds up. An edit changes 1111 to 2222 and back, and @@ to more and more lines
@@ -57,6 +57,8 @@ K = {
  'lambda in a method of a class': ('struct S { int f(int a) { auto l = [a](int b) { return a * 1111 + b; }; @@ return l(1); } };\nint g() { return S().f(3); }', 'S().f(2) + g()'),
  'lambda of the file': ('static auto l = [](int a) { return a + 1; };\nint f() { @@ return l(1111); }', 'f()'),
  'class inside': ('int f() { struct L { int v = 1111; int get() const { return v; } }; @@ return L().get(); }', 'f()'),
+ 'class inside that an algorithm takes': ('namespace lib { struct Key { int a; }; int f(std::vector<Key> &v, Key *k) { struct Order { int pad[1111 / 1000 * 4] = {}; int sign = 1111 == 2222 ? -1 : 1; bool operator()(const Key &x, const Key &y) const { return sign * x.a < sign * y.a; } }; @@ std::sort(v.begin(), v.end(), Order()); return v[0].a + k->a; } }\nint g() { std::vector<lib::Key> v; for (int i = 0; i < 40; ++i) v.push_back({i * 7 % 41}); lib::Key k{1000}; return lib::f(v, &k); }', 'g()'),
+ 'lambda with types of a namespace': ('namespace lib { struct Key { int a; }; struct Job { int n = 1; int f(std::vector<Key> &v, Key *k); }; int Job::f(std::vector<Key> &v, Key *k) { std::function<int(Key &, Key *)> l = [&](Key &x, Key *y) { return x.a * 1111 + y->a + n; }; @@ return l(v[0], k); } }\nint g() { std::vector<lib::Key> v(3); lib::Key k{7}; v[0].a = 2; return lib::Job().f(v, &k); }', 'g()'),
  'class with virtual methods inside': ('struct B { virtual int f() = 0; virtual ~B() {} };\nint f() { struct L : B { int f() override { return 1111; } }; @@ std::unique_ptr<B> b(new L); return b->f(); }', 'f()'),
  'call of a function that nobody used': ('static int h() { return 8; }\nint f() { @@ if (1111 == 2222) return h(); return 1; }', 'f()'),
  'call of a method that nobody used': ('struct S { int h() { return 8; } };\nint f() { @@ return 1111 == 2222 ? S().h() : 1; }', 'f()'),

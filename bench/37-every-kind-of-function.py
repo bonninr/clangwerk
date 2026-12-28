@@ -2,7 +2,7 @@
 # Usage: 37-every-kind-of-function.py CWK [LEVEL]. LEVEL can be several flags, as in -O3+-g. DIR is the work folder, CLANG the compiler to compare with.
 import os, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
-os.environ.update(CWK_CACHE='', CWK_VERIFY='1'); os.environ.setdefault('CWK_KEEP_CODE', '1') # keeps the code of small files too
+os.environ.update(CWK_CACHE=''); os.environ.setdefault('CWK_VERIFY', '1'); os.environ.setdefault('CWK_KEEP_CODE', '1') # keeps the code of small files too
 cwk, level, W = os.path.abspath(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else '-O0', os.environ.get('DIR', '/root/w/t37')
 clang = os.environ.get('CLANG', '/root/llvm-rel/bin/clang++')
 shutil.rmtree(W, ignore_errors=True); os.makedirs(W)

@@ -71,9 +71,10 @@ The compiler is about 8,000 lines of C++ in ten files, plus the patches:
 | `src/part.h` | Function-level compilation in debug builds |
 | `src/stored.h` | Function-level compilation in optimised builds |
 | `src/changed.h` | Which optimised functions an edit affects |
-| `src/start_up.h` | Header variables that start-up code sets |
+| `src/view.h` | Which shared headers a file includes |
+| `src/lines.h` | Code that depends on its line number |
 | `src/keep.h` | Functions taken from the last object file |
 | `src/join.h` | Joins the parts of a file |
 | `src/coff.h` | Object files of Windows programs |
 | `src/memory.h` | Allocator |
-| `patches/` | Four patches for Clang and LLVM, one for TPDE |
+| `patches/` | Five patches for Clang and LLVM, one for TPDE |

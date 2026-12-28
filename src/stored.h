@@ -320,12 +320,24 @@ inline bool path_of(const string &symbol, vector<string> &path, string &base) {
   return true;
 }
 
-// Whether something is part of a changed function: a static variable, a lambda, or what is generated for a lambda.
+// Whether something is part of a changed function: a static variable, a class, a lambda, or what a template makes of these.
 inline bool belongs(StringRef name, const StringMap<bool> &changed) {
   if (!name.starts_with("_Z")) return false;
+  bool inner = false; // Z is where the name of a function starts inside of another name
+  for (size_t at = name.find('Z', 2); at + 1 < name.size() && !inner; at = name.find('Z', at + 1)) inner = isDigit(name[at + 1]) || StringRef("NLKS").contains(name[at + 1]);
+  if (!inner) return false;
   for (auto &c : changed) {
     StringRef f = c.first();
     if (name != f && name.contains("Z" + (f.consume_front("_Z") ? f.str() : std::to_string(f.size()) + f.str()) + "E")) return true;
+  }
+  // A long name has abbreviations for what it had before, so the function can look different in it.
+  static StringMap<string> plain;
+  const string text = demangle(name.str());
+  for (auto &c : changed) {
+    string &f = plain[c.first()];
+    if (f.empty()) f = demangle(c.first().str()) + "::";
+    for (size_t at = name != c.first() ? text.find(f) : text.npos; at != text.npos; at = text.find(f, at + 1))
+      if (!at || !(isAlnum(text[at - 1]) || text[at - 1] == '_' || text[at - 1] == ':')) return true;
   }
   return false;
 }
