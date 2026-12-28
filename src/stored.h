@@ -324,7 +324,7 @@ inline bool path_of(const string &symbol, vector<string> &path, string &base) {
 inline bool belongs(StringRef name, const StringMap<bool> &changed) {
   if (!name.starts_with("_Z")) return false;
   bool inner = false; // Z is where the name of a function starts inside of another name
-  for (size_t at = name.find('Z', 2); at + 1 < name.size() && !inner; at = name.find('Z', at + 1)) inner = isDigit(name[at + 1]) || StringRef("NLKS").contains(name[at + 1]);
+  for (size_t at = name.find('Z', 2); at != name.npos && at + 1 < name.size() && !inner; at = name.find('Z', at + 1)) inner = isDigit(name[at + 1]) || StringRef("NLKS").contains(name[at + 1]);
   if (!inner) return false;
   for (auto &c : changed) {
     StringRef f = c.first();
