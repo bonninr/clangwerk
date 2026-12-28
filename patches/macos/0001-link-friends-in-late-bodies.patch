@@ -1,0 +1,15 @@
+diff --git a/clang/lib/Sema/SemaTemplateInstantiateDecl.cpp b/clang/lib/Sema/SemaTemplateInstantiateDecl.cpp
+--- a/clang/lib/Sema/SemaTemplateInstantiateDecl.cpp
++++ b/clang/lib/Sema/SemaTemplateInstantiateDecl.cpp
+@@ -1990,7 +1990,11 @@
+   return IndirectField;
+ }
+ 
+ Decl *TemplateDeclInstantiator::VisitFriendDecl(FriendDecl *D) {
++  // A body that is parsed late does not see what stands after it. A friend does,
++  // because it is the same entity as a later declaration with its name.
++  llvm::SaveAndRestore SavedLoc(LateParsedBodyLoc, SourceLocation());
++
+   // Handle friend type expressions by simply substituting template
+   // parameters into the pattern type and checking the result.
+   if (TypeSourceInfo *Ty = D->getFriendType()) {

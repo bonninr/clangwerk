@@ -256,6 +256,7 @@ static struct {
   uint64_t key = 0;
   bool windows = false;          // the program is for Windows, with COFF objects
   bool elf = true;               // the program has ELF objects, which TPDE, mold and part.h need
+  bool macho() const { return !elf && !windows; }
 
   // All processes
   vector<File> files;
@@ -1265,7 +1266,7 @@ static void use_large_pages_for_code() {
   inv->getFrontendOpts().SkipFunctionBodies = true; // ChangesConsumer has the last word
   inv->getCodeGenOpts().DisableFree = true;
   inv->getCodeGenOpts().ClearASTBeforeBackend = false;
-  if (!g.elf && !g.windows) inv->getCodeGenOpts().CXXCtorDtorAliases = true; // patches/0003 counts on it, and for macOS the driver leaves it out
+  if (g.macho()) inv->getCodeGenOpts().CXXCtorDtorAliases = true; // patches/0003 counts on it, and for macOS the driver leaves it out
   CompilerInstance CI(inv);
   g.ci = &CI;
   CI.getCodeGenOpts().PassBuilderCallbacks.push_back([](llvm::PassBuilder &PB) {
@@ -2059,6 +2060,7 @@ static void read_symbols(unsigned i) {
     }
     for (auto &name : before.uses)
       if (auto it = g.symbols.find(name); it != g.symbols.end() && it->second.files.empty() && it->second.users.empty()) g.symbols.erase(it);
+      else if (g.macho() && it != g.symbols.end() && it->second.files.empty()) g.orphans.insert(name); // this file was perhaps to have it
   };
   auto buffer = llvm::MemoryBuffer::getFile(object(i), false, false);
   if (!buffer || (*buffer)->getBufferSize() < sizeof(llvm::ELF::Elf64_Ehdr)) return finish();
@@ -2208,7 +2210,7 @@ static void refresh_functions(vector<unsigned> &todo) {
     if (owner) g.claims.give(*owner, best + 1);
     if (!y.files.count(best)) g.given[entry.first().str()] = best;
     for (unsigned i : y.files) // the linker keeps the first copy
-      if ((int(i) < best || (!g.elf && !g.windows && int(i) != best)) && g.files[i].built == Unconfirmed) old[i].insert(entry.first().str());
+      if ((int(i) < best || (g.macho() && int(i) != best)) && g.files[i].built == Unconfirmed) old[i].insert(entry.first().str());
     if (g.files[best].built == No || (g.files[best].built == Yes && y.files.count(best))) continue;
     g.files[best].built = No;
     todo.push_back(best);

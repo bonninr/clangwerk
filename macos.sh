@@ -32,10 +32,10 @@ if [ "$only" != cwk ]; then
     git clone -q --depth 1 --branch "$llvm_tag" --filter=blob:none --sparse https://github.com/llvm/llvm-project "$llvm"
     git -C "$llvm" sparse-checkout set llvm clang cmake third-party libc
   fi
-  sum=$(cat "$here"/patches/*.patch | shasum -a 256 | cut -d' ' -f1)
+  sum=$(cat "$here"/patches/*.patch "$here"/patches/macos/*.patch | shasum -a 256 | cut -d' ' -f1)
   if [ "$(cat "$work/patched" 2> /dev/null)" != "$sum" ]; then
     git -C "$llvm" checkout -q -- .
-    for p in "$here"/patches/*.patch; do git -C "$llvm" apply "$p"; echo "applied ${p##*/}"; done
+    for p in "$here"/patches/*.patch "$here"/patches/macos/*.patch; do git -C "$llvm" apply "$p"; echo "applied ${p##*/}"; done
     echo "$sum" > "$work/patched"
   fi
 

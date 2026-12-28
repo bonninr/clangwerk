@@ -33,7 +33,7 @@ C(){ "$cwk" -objdir o1 -o app1 -- -Wno-deprecated-non-prototype -std=gnu99 -O0 m
 M(){ "$cwk" -objdir o2 -o app2 -- -Wno-deprecated-non-prototype -std=gnu99 -std=c++20 -O0 main.cc a.c b.c 2>&1 && ./app2; }
 is "C program" "$(C)" "42 12 199901"
 is "C++ program with C files" "$(M)" "42 2 202002"
-is "no C++ library in a C program" "$(readelf -d app1 | grep -c libstdc++)" 0
+is "no C++ library in a C program" "$( (readelf -d app1 || otool -L app1) 2> /dev/null | grep -c -e libstdc++ -e libc++)" 0
 is "nothing to do, C" "$(C)" "42 12 199901"
 is "nothing to do, both" "$(M)" "42 2 202002"
 sed -i 's/seen \* 10/seen * 100/; s/a + b/a + b + 1/' b.c
@@ -52,7 +52,7 @@ sed -i '$d' b.c
 is "corrected, C" "$(C)" "42 106 199901"
 is "corrected, both" "$(M)" "43 6 202002"
 "$cwk" -stop -objdir o1 -- main.c; "$cwk" -stop -objdir o2 -- main.cc a.c; sleep 0.3
-is "servers ended" "$(ls o1/cwk.sock o2/cwk.sock o2/c/cwk.sock 2>/dev/null | wc -l)" 0
+is "servers ended" "$(ls o1/cwk.sock o2/cwk.sock o2/c/cwk.sock 2>/dev/null | wc -l | tr -d ' ')" 0
 sed -i 's/{ .new = 6/{ .new = 5/' main.c; sed -i 's/sum(40, 2)/sum(50, 2)/' main.cc
 is "new server, C" "$(C)" "35 106 199901"
 is "new server, both" "$(M)" "53 6 202002"

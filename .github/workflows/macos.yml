@@ -43,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - id: key
-        run: echo "key=${{ matrix.os }}-clang-1-$(cat patches/*.patch <(grep -E '^llvm_tag=' build.sh) | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        run: echo "key=${{ matrix.os }}-clang-1-$(cat patches/*.patch patches/macos/*.patch <(grep -E '^llvm_tag=' build.sh) | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - run: brew install -q ninja gnu-sed coreutils; clang++ --version; sw_vers; sysctl -n hw.ncpu hw.memsize
       - id: clang
         name: Clang from an earlier run
@@ -87,7 +87,7 @@ jobs:
         run: DIR=$RUNNER_TEMP/kinds J=3 CLANG=clang++ python3 bench/37-every-kind-of-function.py out/bin/cwk
       - name: Random edits
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: for seed in 1 2 3; do CWK=$PWD/out/bin/cwk python3 bench/41-random-program.py $seed 40 || bad=1; done; exit ${bad:-0}
+        run: for seed in 1 2 3 4 5 6; do CWK=$PWD/out/bin/cwk python3 bench/41-random-program.py $seed 40 || bad=1; done; exit ${bad:-0}
       - name: The tests of Ninja
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: brew install -q ninja; CWK=$PWD/out/bin/cwk python3 bench/42-macos-ninja.py "$RUNNER_TEMP/projects"

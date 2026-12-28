@@ -37,6 +37,18 @@ template <class T> struct Count { static int n; static int up() { return ++n; } 
 template <class T> int Count<T>::n = 10;
 template <class T> T twice(T x) { return x + x; }
 template <class T> struct Pair { T a, b; Pair(T a, T b) : a(a), b(b) {} Pair(T a) : Pair(a, a + 1) {} ~Pair() { a = 0; } T sum() const { return a + b; } }; // one constructor calls the other
+// Only a friend can make a Step, as with the iterators of a standard library. The first body here comes before the class Row.
+template <class T> class Step {
+  T *at; explicit Step(T *p) : at(p) {}
+  template <class U> friend class Row;
+  template <class U> friend Step<U> step_to(U *p);
+public:
+  T &operator*() const { return *at; }
+};
+template <class T> Step<T> step_to(T *p) { return Step<T>(p); }
+inline int early(int n) { char c = 'a'; return *step_to(&c) + n; }
+template <class T> class Row { T all[3] = {1, 2, 3}; public: Step<T> begin() { return Step<T>(all + 1); } };
+inline int late(int n) { Row<int> r; return *r.begin() + n; }
 struct Logger { std::string name; Logger(std::string s) : name(std::move(s)) { events().push_back("begin " + name); } ~Logger(); };
 C
 cat > shape.h <<'C'
@@ -130,7 +142,7 @@ cat > numbers.cc <<'C'
 #include "state.h"
 #include <iostream>
 int numbers() { Count<int>::up(); if (Pair<int>(5).sum() != 11) return 1; return next_number() * 100 + next_number(); }
-void more() { for (auto &e : events()) if (e[0] == 'g') std::cout << e << "\n"; }
+void more() { for (auto &e : events()) if (e[0] == 'g') std::cout << e << "\n"; std::cout << early(1) << " " << late(1) << "\n"; }
 C
 
 echo "== First build and edits, with a server"
