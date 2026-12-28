@@ -87,7 +87,7 @@ say "TPDE"
 cmake -S "$tpde" -B "$work/tpde-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" "${flags[@]}" \
   -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=$link" -DLLVM_DIR="$final/lib/cmake/llvm" -DTPDE_CLANG="$final/bin/clang" -DTPDE_ENABLE_ASSERTIONS=OFF \
   -DTPDE_ENABLE_LLVM_PLUGIN=OFF -DTPDE_INCLUDE_TESTS=OFF -DTPDE_LINK_LLVM_STATIC=ON > "$work/tpde-build.log" 2>&1 || { tail -20 "$work/tpde-build.log"; exit 1; }
-build tpde-build tpde_llvm
+build tpde-build tpde_llvm tpde spdlog # the libraries of tpde_llvm are not targets it depends on
 
 say "cwk"
 own=$prefix/lib/cwk
