@@ -5035,6 +5035,28 @@ static bool next_call() {
   _exit(code);
 }
 
+// Almost any code here can use the instructions that the build asks for, so this comes before all else.
+#if defined(__linux__) && (defined(__AVX2__) || defined(__ARM_FEATURE_ATOMICS))
+#ifdef __AVX2__
+__attribute__((target("arch=x86-64")))
+#else
+extern "C" unsigned long getauxval(unsigned long); // <sys/auxv.h> has macros with names of LLVM
+#endif
+static void check_processor(int, char **, char **) {
+#ifdef __AVX2__
+  __builtin_cpu_init();
+  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("fma")) return;
+  static const char text[] = "cwk: this build needs a processor with AVX2. build.sh makes one for this processor.\n";
+#else
+  if (getauxval(16 /*AT_HWCAP*/) & 1 << 8) return; // the atomic instructions of Armv8.1
+  static const char text[] = "cwk: this build needs a processor with Armv8.1. MARCH=armv8-a ./build.sh makes one for this processor.\n";
+#endif
+  if (::write(2, text, sizeof text - 1)) {}
+  _exit(1);
+}
+__attribute__((section(".preinit_array"), used)) static void (*const processor_first)(int, char **, char **) = check_processor;
+#endif
+
 // Asks a running server. Returns its exit code, or `restart` if a new one is needed.
 static int ask(bool stop) {
   int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
