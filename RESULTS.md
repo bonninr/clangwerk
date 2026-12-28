@@ -124,6 +124,25 @@ The same runs with `-O0`. Here the RocksDB edits of Clangwerk are the middle of 
 | Bullet, header that all files use | 1.71 s | 0.56 s | **0.11 s** |
 | Bullet, full build | 2.18 s | **0.74 s** | 1.10 s |
 
+## The Android runtime
+
+`dex2oat` compiles apps on an Android phone. The program contains the runtime of Android 17 with its compilers for five processors, and has 613 C and C++ files. We built it for x86-64 Linux with the options of Android and the C++ library of Clang.
+
+| | Clang 23, `-O3` | Clangwerk, `-O3` | Clang 23, `-O0` | Clangwerk, `-O0` |
+|---|---:|---:|---:|---:|
+| Full build | 78.9 s | **19.6 s** | 68.1 s | **14.8 s** |
+| Edit of a source file | 8.8 s | **0.38 s** | 9.3 s | **0.25 s** |
+| Edit of a header that 87 files use | 30.0 s | **2.5 s** | 25.8 s | **1.2 s** |
+| Edit of a header that most files use | 73.2 s | **21.0 s** | 68.2 s | **10.4 s** |
+| Peak memory, full build | 11.4 GB | **9.8 GB** | 11.7 GB | **4.7 GB** |
+
+- `bench/48-android-runtime` fetches the sources and repeats the measurement on the machine of the optimised builds, with 42 processes.
+- Each edit changes the body of one function. Clang compiles every file that includes the edited one, as Ninja would. Its times leave out the search for these files.
+- Edits show the middle of three runs for Clangwerk. Clang ran once.
+- The memory is that of all processes together without the file cache. A page that several processes share counts once. Between builds, the server keeps 1.8 GB for the next edit, and Clang keeps nothing.
+- With `-O3`, three files with large tables of instructions need about 3 GB each with both compilers. They make up most of the peak.
+- FTLC 0.5.3 compiles 67 of 611 files with the C++ library of Clang, and 164 with libstdc++.
+
 ## Building itself
 
 cwk compiles its own source, one file of 2,100 lines that includes Clang and LLVM, and links it with the static Clang,
