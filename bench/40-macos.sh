@@ -209,6 +209,13 @@ rm -rf o; same "one call without a server" -once
 rm -rf o; CWK_DUPLICATES=1 same "every file with its own copies" -once
 flags="$flags -Wl,-dead_strip"; rm -rf o; same "the linker drops what is not used" -once
 flags="-std=c++20 -O0 -g $*"; rm -rf o; same "with debug information" -once
+cat > frame.cc <<'C'
+#include <CoreFoundation/CoreFoundation.h>
+#include <cstdio>
+static struct Frame { Frame() { CFStringRef s = CFStringCreateWithCString(nullptr, "framework", kCFStringEncodingUTF8); std::printf("%ld letters\n", long(CFStringGetLength(s))); CFRelease(s); } } frame;
+C
+flags="-std=c++20 -O0 $* -framework CoreFoundation"; rm -rf o; same "with a framework of the system" -once
+rm frame.cc
 expect "no server is left" "$(pgrep -f "$cwk" | wc -l | tr -d ' ')" 0
 cd /; [ $bad = 1 ] && echo "files in $d" || rm -rf "$d"
 echo "$steps steps, $([ $bad = 0 ] && echo all right || echo SOME WRONG)"; exit $bad

@@ -73,6 +73,9 @@ jobs:
         run: ./macos.sh --only cwk --prefix "$PWD/out" && otool -L out/bin/cwk
       - name: Programs of several files
         run: CWK=$PWD/out/bin/cwk bash bench/40-macos.sh
+      - name: Optimized programs of several files
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: CWK=$PWD/out/bin/cwk bash bench/40-macos.sh -O2
       - name: Order of initializers
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: CWK=$PWD/out/bin/cwk bash bench/36-initialization-order.sh
@@ -87,7 +90,7 @@ jobs:
         run: DIR=$RUNNER_TEMP/kinds J=3 CLANG=clang++ python3 bench/37-every-kind-of-function.py out/bin/cwk
       - name: Random edits
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: for seed in 1 2 3 4 5 6; do CWK=$PWD/out/bin/cwk python3 bench/41-random-program.py $seed 40 || bad=1; done; exit ${bad:-0}
+        run: for seed in $(seq 12); do CWK=$PWD/out/bin/cwk python3 bench/41-random-program.py $seed 40 || bad=1; done; exit ${bad:-0}
       - name: The tests of Ninja
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: brew install -q ninja; CWK=$PWD/out/bin/cwk python3 bench/42-macos-ninja.py "$RUNNER_TEMP/projects"
