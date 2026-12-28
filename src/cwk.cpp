@@ -65,6 +65,8 @@
 #include "clang/AST/GlobalDecl.h"
 #include "clang/AST/MangleNumberingContext.h"
 #include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/VTableBuilder.h"
+#include "clang/Basic/DiagnosticLex.h"
 #include "clang/Basic/DiagnosticOptions.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Basic/Version.h"
@@ -168,8 +170,9 @@ struct File {
 constexpr int max_layers = 16;
 // Same: compiled, and the object did not change. Replacing: about to put the new object in place. Whole: a part of the
 // file will not do. Asked: the server asks for a part.
-// Kept: done with the kept code of the file (see stored.h).
-enum State : char { Unknown, Done, Same, Replacing, Failed, Unsafe, Whole, Asked, Kept, Stale };
+// Kept: done with the kept code of the file (see stored.h). Unsafe: not with these shared headers. Above it is the layer
+// with the header that is in the way, if that is known.
+enum State : char { Unknown, Done, Same, Replacing, Failed, Whole, Asked, Kept, Stale, Unsafe };
 constexpr int max_jobs = 1024;
 // Several compilers can share a large file. Each of them is a unit, with a number that follows those of the files.
 constexpr unsigned max_units = 4096, max_splits = 1024, max_shares = 8, max_chunks = 8 * max_shares;
@@ -186,8 +189,7 @@ struct Shared {
   std::atomic<bool> background, cancel;
   std::atomic<unsigned> part_size; // from twice as many instructions a file is cut into parts
   std::atomic<bool> spare;         // there are fewer files than threads
-  std::atomic<unsigned> files, costed; // that compile now, and those of them in `costs`
-  std::atomic<uint64_t> costs;         // what an edit reaches in them, see cost_of
+  std::atomic<uint64_t> bytes, known_bytes, costs; // of the files that compile now, of those that know their cost, and that cost, see cost_of
   std::atomic<bool> swapped;       // the layers have old function bodies of the headers in objdir/swapped
   std::atomic<bool> lines_moved;   // and old line numbers of what comes after these
   sem_t slots; // how many more compilers may run, over all layers
@@ -622,16 +624,20 @@ static void save(uint64_t main_address) {
 static string path_of(const FileEntry &F) { return F.tryGetRealPathName().str(); }
 
 // Ends a compiler that cannot use its shared headers. Its file starts again with fewer of them.
-[[noreturn]] static void without_shared(const string &why) {
+[[noreturn]] static void without_shared(const string &why, unsigned header) {
   fprintf(stderr, "cwk: %s\n", why.c_str());
-  g.shared->state[g.unit] = Unsafe;
+  g.shared->state[g.unit] = Unsafe + view::layer_of(header);
   fflush(nullptr);
   _exit(0);
 }
 
 // Whether a header gives its functions the linkage of C by itself, so that it is the same inside of extern "C" { }.
 static bool knows_linkage(SourceManager &SM, FileEntryRef F) {
-  if (path_of(F.getFileEntry()).starts_with("/usr/")) return true;
+  static const string own = [] {
+    llvm::SmallString<256> path;
+    return llvm::sys::fs::real_path(g.ci->getHeaderSearchOpts().ResourceDir, path) ? string("/usr/") : path.str().str() + "/";
+  }();
+  if (string path = path_of(F.getFileEntry()); path.starts_with("/usr/") || path.starts_with(own)) return true;
   auto text = SM.getMemoryBufferForFileOrNone(F);
   return !text || text->getBuffer().contains("extern \"C\"") || text->getBuffer().contains("__cplusplus") || text->getBuffer().contains("BEGIN_DECLS");
 }
@@ -652,25 +658,62 @@ struct SharedHeaderGuard : PPCallbacks {
   void macro(const Token &Name) {
     if (SM.getFileID(Name.getLocation()) == g.first && g.names.contains(Name.getIdentifierInfo())) risky = true;
   }
+  llvm::DenseSet<const MacroInfo *> agreed; // the file defines them in the same way as a header that it does not include
+  // Whether the file gives a macro the meaning that it has here from a header that the file does not include.
+  bool same(const MacroInfo *I, const DefMacroDirective *last) {
+    if (agreed.contains(I)) return true;
+    for (const MacroDirective *D = last; D; D = D->getPrevious()) {
+      if (view::hides(D->getLocation())) continue;
+      auto *def = dyn_cast<DefMacroDirective>(D);
+      if (!def || !I->isIdenticalTo(*def->getInfo(), g.ci->getPreprocessor(), /*Syntactically=*/true)) return false;
+      return agreed.insert(I), true;
+    }
+    return false;
+  }
+  // #ifndef A, #define A 1, #endif: skipped here, as such a header has defined A. Whether that comes to the same.
+  bool defines_same(const Token &Name, const MacroInfo *I) {
+    if (Name.getLocation().isMacroID() || !I->isObjectLike()) return false;
+    auto [F, at] = SM.getDecomposedLoc(Name.getLocation());
+    auto &PP = g.ci->getPreprocessor();
+    Lexer lexer(F, SM.getBufferOrFake(F), SM, PP.getLangOpts());
+    lexer.seek(at + Name.getLength(), /*IsAtStartOfLine=*/false);
+    Token T;
+    auto next = [&] { return lexer.LexFromRawLexer(T), PP.getSpelling(T); };
+    if (next() != "#" || next() != "define" || next() != Name.getIdentifierInfo()->getName()) return false;
+    next();
+    if (T.is(tok::l_paren) && !T.hasLeadingSpace()) return false;
+    for (const Token &wanted : I->tokens()) {
+      if (T.isAtStartOfLine() || T.is(tok::eof) || PP.getSpelling(T) != PP.getSpelling(wanted)) return false;
+      next();
+    }
+    return T.isAtStartOfLine() && T.is(tok::hash) && next() == "endif";
+  }
   // The macros of a header that the file does not include are there too. Clang asks for them in no other way.
   void use(const Token &Name, const MacroDefinition &MD, bool guard = false) {
     const MacroInfo *I = MD.getMacroInfo();
     if (!I) return;
     FileID F = SM.getFileID(I->getDefinitionLoc());
     g.used.insert(F);
-    if (!view::hides(F)) return;
+    if (!view::hides(F) || same(I, MD.getLocalDirective())) return;
     // #ifndef A_H before #include "a.h", and what the headers of the system do for each type that several of them have
     if (guard && (I->isUsedForHeaderGuard() || SM.isInSystemHeader(Name.getLocation()))) view::seen.add(view::shared[F]);
-    else without_shared("it uses the name of a macro of a header that it does not include: " + Name.getIdentifierInfo()->getName().str());
+    else if (guard && defines_same(Name, I)) agreed.insert(I);
+    else without_shared("it uses the name of a macro of a header that it does not include: " + Name.getIdentifierInfo()->getName().str(), view::shared[F]);
   }
   void MacroDefined(const Token &Name, const MacroDirective *D) override {
     macro(Name);
     const MacroDirective *last = D->getPrevious();
-    if (const MacroInfo *I = last ? last->getMacroInfo() : nullptr; I && last->isDefined() && view::hides(I->getDefinitionLoc()))
-      without_shared("it defines a macro of a header that it does not include: " + Name.getIdentifierInfo()->getName().str());
+    if (const MacroInfo *I = last ? last->getMacroInfo() : nullptr; I && last->isDefined() && !agreed.contains(I) &&
+        !I->isIdenticalTo(*D->getMacroInfo(), g.ci->getPreprocessor(), /*Syntactically=*/true))
+      replaced(I);
   }
   void SourceRangeSkipped(SourceRange R, SourceLocation) override { braces.skip(R); }
-  void MacroUndefined(const Token &Name, const MacroDefinition &, const MacroDirective *) override { macro(Name); }
+  void MacroUndefined(const Token &Name, const MacroDefinition &MD, const MacroDirective *) override {
+    macro(Name);
+    if (const MacroInfo *I = MD.getMacroInfo()) replaced(I);
+  }
+  // That is right for the file itself, but not for a shared header that it includes from now on.
+  void replaced(const MacroInfo *I) { risky |= view::hides(I->getDefinitionLoc()); }
   void MacroExpands(const Token &T, const MacroDefinition &MD, SourceRange, const MacroArgs *) override {
     use(T, MD);
     if (const MacroInfo *I = MD.getMacroInfo(); !I || !I->isBuiltinMacro() || T.getIdentifierInfo()->getName() != "__LINE__") return;
@@ -692,8 +735,8 @@ struct SharedHeaderGuard : PPCallbacks {
   }
   // A header without a guard is read again here, so only the others can be different from what the file would have.
   void FileSkipped(const FileEntryRef &F, const Token &, SrcMgr::CharacteristicKind) override {
-    if (fresh.isValid() && risky) without_shared("it defines a macro that they use, before " + path_of(F.getFileEntry()));
-    if (fresh.isValid() && misplaced(braces.place(fresh), SM, F)) without_shared("it includes one of them inside of braces: " + path_of(F.getFileEntry()));
+    if (fresh.isValid() && risky) without_shared("it defines a macro that they use, before " + path_of(F.getFileEntry()), view::number(&F.getFileEntry()));
+    if (fresh.isValid() && misplaced(braces.place(fresh), SM, F)) without_shared("it includes one of them inside of braces: " + path_of(F.getFileEntry()), view::number(&F.getFileEntry()));
   }
 };
 
@@ -739,10 +782,21 @@ static size_t text_size(const FunctionDecl *F) {
   auto [end_file, end] = SM.getDecomposedExpansionLoc(F->getEndLoc());
   return file == end_file && end > begin ? end - begin : 0;
 }
+// With several base classes, the table of virtual functions can need another way into this one. Clang adds that when it
+// generates the function, and an optimised build drops it if nothing in the same file uses it.
+static bool has_thunks(const FunctionDecl *F) {
+  auto *M = dyn_cast<CXXMethodDecl>(F);
+  if (!M || !M->isVirtual() || M->getParent()->isDependentContext()) return false;
+  auto *D = dyn_cast<CXXDestructorDecl>(M);
+  return g.ci->getASTContext().getVTableContext()->getThunkInfo(D ? GlobalDecl(D, Dtor_Deleting) : GlobalDecl(M));
+}
 static bool emitted_elsewhere(llvm::StringRef name, const FunctionDecl *F) {
   if (changes.on && changes.has(name)) return true;
   if (!name.starts_with("_Z")) return false; // see read_symbols
+  // The template has its body in another file, so this one cannot promise the function to others.
+  if (auto *P = F->getTemplateInstantiationPattern(); P && !P->isDefined() && !F->isDefined()) return true;
   // With optimisation, a file needs the bodies that it may inline.
+  if (g.optimised && has_thunks(F)) return false;
   static const size_t body = getenv("CWK_BODY") ? atoi(getenv("CWK_BODY")) : 400;
   if (g.optimised && text_size(F) <= body)
     if (auto *o = g.claims.find(Claims::key(name), false); !o || !(*o & Claims::large)) return false;
@@ -1208,7 +1262,11 @@ static vector<llvm::DenseSet<llvm::Function *>> cut(llvm::Module &M) {
     static const size_t least = getenv("CWK_PART_COST") ? atoi(getenv("CWK_PART_COST")) : 6000;
     size_t all = 0, largest = 0;
     for (auto *F : functions) all += weight(F), largest = std::max(largest, weight(F));
-    const size_t seen = g.shared->costs += all, share = seen / ++g.shared->costed * g.shared->files / g.jobs;
+    // The large files come first, so what the others will cost goes by the size of their text.
+    uint64_t own = 0;
+    llvm::sys::fs::file_size(g.files[g.file].path, own);
+    const uint64_t bytes = g.shared->bytes, known = g.shared->known_bytes.fetch_add(own), seen = g.shared->costs.fetch_add(all);
+    const size_t share = (all + (known ? double(seen) / known * (bytes - std::min(bytes, own)) : 0)) / g.jobs;
     // The largest function starts first and has a part of its own. The other parts start later, so they get less.
     const size_t each = std::max({largest * 2 / 3, share, least}), rest = all - std::min(all, std::max(largest, each));
     n = std::min<size_t>(2 * max_shares, 1 + (rest + each / 2) / each);
@@ -1685,7 +1743,7 @@ struct IncludeRecorder : PPCallbacks {
     if (g.file >= 0 || (Reason != EnterFile && Reason != ExitFile)) return;
     FileID F = SM.getFileID(SM.getExpansionLoc(Loc));
     auto E = SM.getFileEntryRefForID(F);
-    if (Reason == EnterFile) view::read(SM, F);
+    if (Reason == EnterFile) view::read(SM, F, g.layer + 1); // it counts as a layer when all is read
     if (timed) charge(E ? path_of(E->getFileEntry()) : "-");
   }
   void FileSkipped(const FileEntryRef &F, const Token &, SrcMgr::CharacteristicKind) override {
@@ -1734,6 +1792,7 @@ static IncludeRecorder *include_recorder = nullptr;
 // function bodies has no items, and its messages go to objdir/layers.log.
 struct Messages : TextDiagnosticPrinter {
   using TextDiagnosticPrinter::TextDiagnosticPrinter;
+  bool unknown = false;
   void HandleDiagnostic(DiagnosticsEngine::Level Level, const Diagnostic &Info) override {
     if (changes.on && Level >= DiagnosticsEngine::Error) {
       bool inside = false;
@@ -1742,6 +1801,10 @@ struct Messages : TextDiagnosticPrinter {
           for (auto &f : changes.functions) inside |= at >= f.range.begin && at <= f.range.close;
       changes.other_errors |= !inside;
     }
+    // Clang alone would not know the macro of a header that the file does not include.
+    if (g.file >= 0 && std::exchange(unknown, false) && Level == DiagnosticsEngine::Note) return;
+    if (g.file >= 0 && Level == DiagnosticsEngine::Warning && Info.getID() == diag::ext_pp_macro_redef)
+      if (auto *I = g.ci->getPreprocessor().getMacroInfo(Info.getArgIdentifier(0)); I && view::hides(I->getDefinitionLoc())) return void(unknown = true);
     if (g.file >= 0 || g.in_bodies) return TextDiagnosticPrinter::HandleDiagnostic(Level, Info);
     DiagnosticConsumer::HandleDiagnostic(Level, Info);
     if (Level < DiagnosticsEngine::Error || g.bad_item >= 0 || !Info.hasSourceManager()) return;
@@ -2039,6 +2102,17 @@ struct NewBodies {
       S.PendingInstantiations.push_back({C, C->getPointOfInstantiation()});
     }
   }
+  // Headers can include each other. The guard then leaves nothing of the second text of a header.
+  static bool empty_again(FileID file) {
+    SourceManager &SM = g.ci->getSourceManager();
+    auto &PP = g.ci->getPreprocessor();
+    auto F = SM.getFileEntryRefForID(file);
+    if (!F || SM.translateFile(*F) == file || !PP.getHeaderSearchInfo().isFileMultipleIncludeGuarded(*F)) return false;
+    auto *guard = PP.getHeaderSearchInfo().getFileInfo(*F).getControllingMacro(nullptr);
+    if (!guard) return true; // #pragma once
+    auto *D = PP.getLocalMacroDirectiveHistory(guard);
+    return D && !D->getPrevious() && isa<DefMacroDirective>(D);
+  }
   // Finds the functions in these headers that have a body.
   void find(DeclContext *DC, vector<FunctionDecl *> &found) {
     SourceManager &SM = g.ci->getSourceManager();
@@ -2066,6 +2140,7 @@ struct NewBodies {
       string path = path_of(E.getFile().getContentCache().OrigEntry->getFileEntry());
       if (!paths.count(path)) continue;
       FileID file = SM.getFileID(SourceLocation::getFromRawEncoding(E.getOffset()));
+      if (empty_again(file)) continue;
       Header H{SM.getBufferData(file), read_file(path), path, {}, {}};
       auto hunks = part::compare(H.now, H.old, g.ci->getLangOpts());
       if (!hunks) stale_layer("a preprocessor line in a header");
@@ -2087,7 +2162,8 @@ struct NewBodies {
       if (auto *H = changed(F, was, is)) unparse(F, *H, was, is);
     // The server only asks for this if nothing else changed since it read the header. A layer can have an older text.
     for (auto &[file, H] : headers)
-      if (llvm::is_contained(H.done, false)) stale_layer("a change that is in no function");
+      if (auto it = std::find(H.done.begin(), H.done.end(), false); it != H.done.end())
+        stale_layer(("a change that is in no function: " + H.path + ":" + std::to_string(1 + H.old.take_front(H.hunks[it - H.done.begin()].begin).count('\n'))).c_str());
   }
   // Everything that the new code defines has to have its new body.
   void check(const FunctionDecl *F) {
@@ -2472,6 +2548,8 @@ struct ChangesConsumer : MultiplexConsumer {
   void release(SourceLocation place) {
     if (g.file >= 0)
       view::release(g.ci->getSourceManager(), place, [&](Decl *d) {
+        // One copy of such a function is enough: that of the first share, or of the object that a new part goes with.
+        if (view::explicit_instance(d) && (changes.on || (share.on && share.unit.number))) return true;
         // What has no name that the linker could compare is up to the first share.
         if (share.on && share.unit.number && (isa<FileScopeAsmDecl>(d) || d->hasAttr<ConstructorAttr>() || d->hasAttr<DestructorAttr>())) return true;
         return MultiplexConsumer::HandleTopLevelDecl(DeclGroupRef(d));
@@ -2820,7 +2898,7 @@ static void use_large_pages_for_code() {
 // ---------------------------------------------------------------------------------------------
 // The server: layers
 
-static int open_pidfd(pid_t p) { return syscall(SYS_pidfd_open, p, 0); }
+static int open_pidfd(pid_t p) { return syscall(434 /*SYS_pidfd_open, which older headers do not have*/, p, 0); }
 
 // Waits for an answer of a layer. Returns 0 if the layer ended instead.
 static char answer(int i) {
@@ -3329,8 +3407,12 @@ static void divide(vector<unsigned> &todo, unsigned &spare, const std::set<unsig
   std::stable_sort(all.begin(), all.end(), heavier);
   todo = all;
 }
-// Takes the units out of what was compiled, and adds the files of which every share is there. What a unit has claimed
-// belongs to its file from now on. Returns those files.
+// What a unit has claimed belongs to its file from now on.
+static void unite_claims() {
+  for (size_t k = 0; k < g.claims.slots; ++k)
+    if (unsigned o = Claims::file(g.claims.owners[k]); o > g.files.size()) g.claims.give(g.claims.owners[k], file_of(o - 1) + 1);
+}
+// Takes the units out of what was compiled, and adds the files of which every share is there. Returns those files.
 static std::set<unsigned> unite(std::map<int, vector<unsigned>> &by_layer) {
   std::map<unsigned, int> files;
   for (auto &[layer, some] : by_layer)
@@ -3343,19 +3425,19 @@ static std::set<unsigned> unite(std::map<int, vector<unsigned>> &by_layer) {
   std::set<unsigned> done;
   for (auto [i, layer] : files) {
     bool all = true, bad = false, whole = false;
+    char unsafe = 0;
     for (unsigned k = 0; k < g.files[i].shares; ++k) {
       char s = g.shared->state[g.files[i].first_unit + k];
       all &= s != Unknown, bad |= s != Done, whole |= s == Whole;
+      if (s >= Unsafe) unsafe = unsafe ? std::min(unsafe, s) : s;
     }
     if (!all) continue; // others follow
     if (whole) g.files[i].divisible = false;
     if (bad) g.undivided.insert(i);
-    g.shared->state[i] = bad ? Whole : Done;
+    g.shared->state[i] = whole ? Whole : unsafe ? unsafe : bad ? Whole : Done;
     by_layer[layer].push_back(i), done.insert(i);
   }
-  if (!files.empty())
-    for (size_t k = 0; k < g.claims.slots; ++k)
-      if (unsigned o = Claims::file(g.claims.owners[k]); o > g.files.size()) g.claims.give(g.claims.owners[k], file_of(o - 1) + 1);
+  if (!files.empty()) unite_claims();
   return done;
 }
 // What a compiler reported, without the line that says that the file was included from the main file of cwk.
@@ -3512,18 +3594,30 @@ static std::map<int, vector<unsigned>> compile_while_loading(vector<unsigned> &r
       if (l < 0 || g.layers[l].compiling) return false;
       return work[l].push_back(i), true;
     });
-    for (auto &[layer, files] : started)
+    for (auto &[layer, files] : started) {
+      std::set<unsigned> whole; // files of which no share can use them
       for (size_t k = layer ? files.size() : 0; k-- > 0;) {
-        unsigned i = files[k];
-        if (i >= g.files.size() || g.shared->state[i] != Unsafe) continue;
+        unsigned i = file_of(files[k]);
+        const bool share = files[k] >= g.files.size();
+        const char s = g.shared->state[files[k]];
+        if (s < Unsafe || whole.count(i)) continue;
         File &f = g.files[i];
-        f.avoid.insert(g.layers[layer].items.begin(), g.layers[layer].items.end());
+        if (share && !std::all_of(&g.shared->state[f.first_unit], &g.shared->state[f.first_unit + f.shares], [](auto &s) { return s >= Unsafe; })) continue;
+        for (int l = s > Unsafe ? std::min(s - Unsafe, layer) : layer; l <= layer; ++l) f.avoid.insert(g.layers[l].items.begin(), g.layers[l].items.end());
         int l = layer_for(f);
         if (l >= layer || g.layers[l].compiling) continue;
-        if (g.verbose) fprintf(stderr, "cwk: again at once, with fewer shared headers: %s\n", f.path.c_str());
-        files.erase(files.begin() + k);
+        if (g.verbose) {
+          string why = log_of(output(files[k], ".log"));
+          fprintf(stderr, "cwk: again at once, with fewer shared headers: %s: %s\n", f.path.c_str(), why.substr(0, why.find('\n')).c_str());
+        }
+        if (share) whole.insert(i);
+        else files.erase(files.begin() + k);
         work[l].push_back(i);
       }
+      if (whole.empty()) continue;
+      std::erase_if(files, [&](unsigned u) { return u >= g.files.size() && whole.count(file_of(u)); });
+      g.undivided.insert(whole.begin(), whole.end()), unite_claims();
+    }
     for (auto &[l, files] : work) again[l].insert(again[l].end(), files.begin(), files.end()), busy = l;
     if (!work.empty()) start_compiling({work.begin(), work.end()}, false, parts);
     if (busy >= 0) answers(busy, 5);
@@ -4463,9 +4557,11 @@ static void show_times(vector<unsigned> done, double since) {
 // With few files for each thread, the largest file decides when the build ends.
 constexpr unsigned largest_part = 15000;
 // These files compile next.
-static void new_round(size_t files, bool spare) {
+static void new_round(const vector<unsigned> &units, bool spare) {
+  const size_t files = units.size();
   g.shared->part_size = std::clamp<size_t>(files * largest_part / (g.jobs * 8), 4000, largest_part), g.shared->spare = spare;
-  g.shared->files = files, g.shared->costed = 0, g.shared->costs = 0;
+  g.shared->known_bytes = 0, g.shared->costs = 0, g.shared->bytes = 0;
+  for (unsigned i : units) g.shared->bytes += g.stamps[g.files[file_of(i)].path].size;
 }
 
 static void finish_updating() {
@@ -4527,7 +4623,7 @@ static int build() {
     if (!alone(i)) trying.erase(i);
   std::map<int, vector<unsigned>> first; // files that are compiled already, by layer
   if (todo.size() > g.jobs) {
-    new_round(rest.size(), false);
+    new_round(rest, false);
     first = compile_while_loading(rest, trying);
     note("headers and files", t);
   }
@@ -4547,7 +4643,7 @@ static int build() {
       double r = by_layer.empty() ? now() : t;
       if (by_layer.empty()) {
         save_last_objects(rest);
-        new_round(rest.size(), rest.size() * 2 <= g.jobs);
+        new_round(rest, rest.size() * 2 <= g.jobs);
         for (unsigned i : rest) by_layer[layer_for(g.files[file_of(i)])].push_back(i);
         unsigned spare = g.jobs - std::min<size_t>(g.jobs, rest.size());
         rest.clear();
@@ -4588,12 +4684,12 @@ static int build() {
             f.built = old_lines ? Unconfirmed : Yes, f.fresh = old_lines, f.proven = g.generation, f.proven_layer = layer, f.base = true;
             if (s == Done || f.part) g.linked = false;
             f.part = File::None;
-          } else if (layer > 0 && (s == Unsafe || f.proven != g.generation || layer > f.proven_layer)) {
+          } else if (layer > 0 && (s >= Unsafe || f.proven != g.generation || layer > f.proven_layer)) {
             // Perhaps the shared headers are to blame. A file that did compile with them has an error of
             // its own, and the answer should be quick.
             // Step back to the layer that it did compile with, else one layer, else to none.
             avoided.try_emplace(i, f.avoid);
-            int back = f.proven == g.generation && f.proven_layer < layer ? f.proven_layer + 1 : round ? 1 : layer;
+            int back = s > Unsafe ? std::min(s - Unsafe, layer) : f.proven == g.generation && f.proven_layer < layer ? f.proven_layer + 1 : round ? 1 : layer;
             for (int l = back; l <= layer; ++l) f.avoid.insert(g.layers[l].items.begin(), g.layers[l].items.end());
             again.push_back(i);
             if (g.verbose) {
@@ -4611,7 +4707,7 @@ static int build() {
       rest = again;
       if (!g.swapped.empty() && rest.size() > 2) { // the new headers after all
         read_swapped();
-        new_round(rest.size(), false);
+        new_round(rest, false);
         first = compile_while_loading(rest, trying);
         continue;
       }
@@ -4728,7 +4824,9 @@ static void start_confirming() {
   g.confirming.assign(by_layer.begin(), by_layer.end());
   for (auto &w : by_layer) g.confirming_layers.insert(w.first);
   g.began = clock_ns(), g.backed_up = false;
-  new_round(g.files.size(), false), g.shared->part_size = largest_part;
+  vector<unsigned> all;
+  for (auto &w : by_layer) all.insert(all.end(), w.second.begin(), w.second.end());
+  new_round(all, false), g.shared->part_size = largest_part;
   g.lost.clear();
   for (auto &w : by_layer) save_last_objects(w.second);
   start_compiling(g.confirming, true);
@@ -4936,6 +5034,28 @@ static bool next_call() {
   profile::save(reinterpret_cast<uint64_t>(&run_clang));
   _exit(code);
 }
+
+// Almost any code here can use the instructions that the build asks for, so this comes before all else.
+#if defined(__linux__) && (defined(__AVX2__) || defined(__ARM_FEATURE_ATOMICS))
+#ifdef __AVX2__
+__attribute__((target("arch=x86-64")))
+#else
+extern "C" unsigned long getauxval(unsigned long); // <sys/auxv.h> has macros with names of LLVM
+#endif
+static void check_processor(int, char **, char **) {
+#ifdef __AVX2__
+  __builtin_cpu_init();
+  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("fma")) return;
+  static const char text[] = "cwk: this build needs a processor with AVX2. build.sh makes one for this processor.\n";
+#else
+  if (getauxval(16 /*AT_HWCAP*/) & 1 << 8) return; // the atomic instructions of Armv8.1
+  static const char text[] = "cwk: this build needs a processor with Armv8.1. MARCH=armv8-a ./build.sh makes one for this processor.\n";
+#endif
+  if (::write(2, text, sizeof text - 1)) {}
+  _exit(1);
+}
+__attribute__((section(".preinit_array"), used)) static void (*const processor_first)(int, char **, char **) = check_processor;
+#endif
 
 // Asks a running server. Returns its exit code, or `restart` if a new one is needed.
 static int ask(bool stop) {
