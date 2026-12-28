@@ -11,28 +11,49 @@
 [![C++](https://img.shields.io/badge/C%2B%2B-98%20to%2026-00599C?logo=cplusplus&logoColor=white)](https://clang.llvm.org/cxx_status.html)
 [![platform](https://img.shields.io/badge/Linux-x86--64-555?logo=linux&logoColor=white)](docs/platforms.md)
 
-Clangwerk is an optimized fork of Clang. It adds techniques seen in [FTLC](https://github.com/rysana-os/ftlc) and several improvements of its own, and compiles up to **TODO times faster** than standard Clang in debug builds. After you edit a function in RocksDB, a project of 351 files, the new program is ready in **0.14 to 0.34 s**.
+Clangwerk is an optimized fork of Clang. It adds techniques seen in [FTLC](https://github.com/rysana-os/ftlc) and several improvements of its own, and builds RocksDB, a project of 351 files, **10 times faster** than standard Clang in debug mode. After you edit a function the new program is ready in **0.14 to 0.34 s**, up to **17 times faster**.
 
 It consists of four patches to Clang 23, a server that keeps parsed headers in memory between builds, the [TPDE](https://github.com/tpde2/tpde) code generator and the [mold](https://github.com/rui314/mold) linker. You call it like a compiler, with your flags and all your source files.
 
-Clangwerk keeps the Clang front end, which thousands of contributors have worked on since 2007, and the standard library already on your system. The patches add about 250 lines.
+Clangwerk keeps the Clang front end, which thousands of contributors have worked on since 2007, and the standard library already on your system. Code that compiles with Clang needs no changes. The patches add about 250 lines.
+
+Clangwerk is self-hosted. It compiles its own source code into a compiler that builds RocksDB correctly. We develop it this way. An edited function gives a new compiler in **0.3 s**.
 
 ## Performance
 
-We timed debug builds (`-O0`) of RocksDB 10.10.1 on a Ryzen 9 5950X with 32 threads. The times run from the command to the linked program.
+We timed debug builds (`-O0`) of RocksDB 10.10.1. The times run from the command to the linked program.
 
-| | Clang 23 | FTLC 0.4.28 | Clangwerk |
+| | Clang 23 | FTLC 0.4.28\* | Clangwerk |
 |---|---:|---:|---:|
-| Function edit | TODO | 2.09 s | **0.14 to 0.34 s** |
-| Large-file edit | TODO | 2.09 s | **0.39 to 0.58 s** |
-| Header edit | TODO | 2.09 s | 0.03 to 4.5 s |
-| After `make clean` | TODO | 2.05 s | **0.24 s** |
-| Full build | TODO | 2.05 s | 3.0 s |
-| Full build CPU time | TODO | 4.0 s | TODO |
+| Function edit | 0.67 to 3.85 s | 2.09 s | **0.14 to 0.34 s** |
+| Large-file edit | 3.83 s | 2.09 s | **0.39 to 0.58 s** |
+| Header edit | 4.2 to 31.8 s | 2.09 s | 0.02 to 4.5 s |
+| After `make clean` | 31.8 s | 2.05 s | **0.24 s** |
+| Full build | 31.8 s | 2.05 s | 3.07 s |
 
-TODO other projects
+\* For 350 of the 351 files
+
+Smaller projects show the same pattern. The function edit is in the largest file. A dash means that the program did not build.
+
+| | Files | Full build: Clang 23 | FTLC 0.4.28 | Clangwerk | Function edit: Clang 23 | FTLC 0.4.28 | Clangwerk |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ninja | 33 | 0.69 s | **0.10 s** | 0.45 s | 0.51 s | 0.10 s | **0.04 s** |
+| flatbuffers | 37 | 1.98 s | – | **0.97 s** | 0.99 s | – | **0.06 s** |
+| leveldb | 42 | 0.39 s | **0.06 s** | 0.27 s | 0.29 s | 0.06 s | **0.03 s** |
+| cppcheck | 87 | 2.93 s | – | **2.80 s** | 1.92 s | – | **0.12 s** |
 
 Header edits take longer when more files use what changed. [RESULTS.md](RESULTS.md) lists every measurement.
+
+All tests ran on one machine:
+
+| | |
+|---|---|
+| Processor | AMD Ryzen 9 5950X, 16 cores, 32 threads |
+| Memory | 128 GB |
+| System | Ubuntu 24.04.5 in a container, Linux 7.0 |
+| Libraries | libstdc++ 14.2, glibc 2.39 |
+| Compilers | Clang 23.1.8 (official release), FTLC 0.4.28, Clangwerk built with `--pgo` |
+| Linker | mold 2.30 |
 
 ## Quick start
 
@@ -68,43 +89,23 @@ Options for `cwk` come before the `--`. Everything after it goes to Clang and th
 
 ## Compatibility
 
-Clangwerk compiles any C++ version that Clang 23 does, because Clang still reads every line. The patches change when Clang does its work and leave the language rules alone. FTLC has its own front end, runtime and standard library.
+Clangwerk compiles any C++ version that Clang 23 does, because Clang still reads every line. The patches change when Clang does its work and leave the language rules alone.
 
 | | Clang 23 | Clangwerk | FTLC 0.4.28 |
 |---|---|---|---|
 | C++ versions | C++98 to C++26 | C++98 to C++26 | C++23, parts of C++26 |
-| C | Yes | No | Yes |
+| C | Yes | Yes | Yes |
 | Standard library | System | System | Own |
 | Prebuilt libraries | Yes | Yes | No |
 | Optimised builds | Yes | No | Yes |
 | Target systems | All LLVM targets | x86-64 Linux | Linux, macOS, Windows, WebAssembly |
+| Files compiled in 15 projects\* | 1,733 of 1,733 | **1,733 of 1,733** | 1,619 of 1,733 |
 
-### Popular projects
+C files can be in the same command as C++ files, with one `-std=` for each language. SQLite builds and runs correctly.
 
-We compiled 15 projects with the same flags in all three compilers. RocksDB, z3, cppcheck and flatbuffers are larger examples. The others are the most-starred C++ projects on GitHub under 20 MB that configure on a plain Ubuntu system. Clang compiles every file.
+Older code builds as it is, including code with features that later versions removed, such as `std::auto_ptr`.
 
-| Project | Files | Clangwerk compiles | FTLC compiles |
-|---|---:|---:|---:|
-| googletest | 1 | 1 | 1 |
-| MyTinySTL | 1 | 1 | 1 |
-| jsoncpp | 4 | 4 | 4 |
-| EASTL | 10 | 10 | 10 |
-| CPlusPlusThings | 15 | 15 | 15 |
-| fmt | 21 | 21 | 16 |
-| meshoptimizer | 21 | 21 | 21 |
-| flatbuffers | 37 | 37 | 3 |
-| leveldb | 38 | 38 | 38 |
-| ninja | 38 | 38 | 37 |
-| gperftools | 39 | 39 | 36 |
-| cppcheck | 87 | 87 | 84 |
-| BitNet | 165 | 165 | 164 |
-| RocksDB | 351 | 351 | 350 |
-| z3 | 905 | 905 | 839 |
-| **Total** | **1,733** | **1,733** | **1,619** |
-
-RocksDB, leveldb, flatbuffers, cppcheck and z3 also link with Clangwerk, and the programs print the same as with Clang.
-
-For the counts, we compiled each file on its own. `bench/29-popular.py` repeats the test for the small projects.
+\* googletest, leveldb, jsoncpp, EASTL, meshoptimizer, MyTinySTL, CPlusPlusThings, fmt, ninja, gperftools, BitNet, flatbuffers, cppcheck, RocksDB and z3. [RESULTS.md](RESULTS.md#popular-projects) has the details.
 
 ## How it works
 
@@ -112,7 +113,7 @@ In a debug build, Clang spends most of its time parsing the same headers and com
 
 ### Techniques seen in FTLC
 
-FTLC is a separate C++ compiler built for speed. These ideas work in Clang too:
+These ideas come from a compiler built for speed, and they work in Clang too:
 
 - The whole program is one job, so files can share results.
 - Each header needs parsing only once.
@@ -136,13 +137,14 @@ Profiling Clang on RocksDB showed where the rest of the time went, which led to 
 
 ## Tests
 
-The scripts in `bench/` make random edits to RocksDB and compare the result with a full build. Another set edits code with statics, lambdas, exceptions, threads and virtual functions. Clangwerk also compiles itself.
+The scripts in `bench/` make random edits to RocksDB and compare the result with a full build. Another set edits code with statics, lambdas, exceptions, threads and virtual functions. C programs and SQLite have tests of their own.
 
 ## Limits
 
 Clangwerk is for the edit and test cycle. Use Clang for release builds.
 
-- It compiles C++ at `-O0` only.
+- It compiles at `-O0` only.
+- An edited C file compiles as a whole, on one thread.
 - It runs on x86-64 Linux. Targets for arm64 Linux and Windows are in progress.
 - All files share one set of flags.
 - An error in an unused header function goes to `layers.log` and does not stop the build.

@@ -1,6 +1,7 @@
 # Measurements
 
-Date: 27-28 December 2026. Machine: Ryzen 9 5950X, 32 threads, 128 GB, Ubuntu 24.04 container (rented).
+Date: 27-28 December 2026. Machine: AMD Ryzen 9 5950X, 16 cores, 32 threads, 128 GB, rented.
+System: Ubuntu 24.04.5 in a container, Linux 7.0, glibc 2.39, libstdc++ 14.2, mold 2.30.
 Project: RocksDB 10.10.1, 351 files, `-O0` unless stated. Compilers: Clang 23.1.8, FTLC 0.4.28, TPDE 0f48fc6.
 All builds of the same program gave the same output. Scripts: `bench/`.
 
@@ -105,6 +106,33 @@ The objects of two builds are compared function by function, taking the copy tha
 - 55 edits of a file with static variables, lambdas, exceptions, threads and virtual functions (`bench/26-part-cases.py`): the same output as a whole compile each time.
 - A file also initialises its own copy of `static` variables from shared headers that it does not include. This start-up
   code is the one known difference to plain Clang, and it is left out of the second row.
+
+## Popular projects
+
+We compiled 15 projects with the same flags in all three compilers. RocksDB, z3, cppcheck and flatbuffers are larger examples. The others are the most-starred C++ projects on GitHub under 20 MB that configure on a plain Ubuntu system. Clang compiles every file.
+
+| Project | Files | Clangwerk compiles | FTLC compiles |
+|---|---:|---:|---:|
+| googletest | 1 | 1 | 1 |
+| MyTinySTL | 1 | 1 | 1 |
+| jsoncpp | 4 | 4 | 4 |
+| EASTL | 10 | 10 | 10 |
+| CPlusPlusThings | 15 | 15 | 15 |
+| fmt | 21 | 21 | 16 |
+| meshoptimizer | 21 | 21 | 21 |
+| flatbuffers | 37 | 37 | 3 |
+| leveldb | 38 | 38 | 38 |
+| ninja | 38 | 38 | 37 |
+| gperftools | 39 | 39 | 36 |
+| cppcheck | 87 | 87 | 84 |
+| BitNet | 165 | 165 | 164 |
+| RocksDB | 351 | 351 | 350 |
+| z3 | 905 | 905 | 839 |
+| **Total** | **1,733** | **1,733** | **1,619** |
+
+leveldb, flatbuffers, cppcheck, z3 and RocksDB also link with Clangwerk, and the programs print the same as with Clang.
+
+For the counts, we compiled each file on its own. `bench/29-popular.py` repeats the test for the small projects.
 
 ## Program
 

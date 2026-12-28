@@ -1,13 +1,13 @@
 # Acceptance of popular C++ projects by Clang, FTLC and cwk
 # Usage: 29-popular.py fetch|test DIR NAMES.txt [OUT.json]
-# NAMES.txt has one GitHub owner/name per line, most stars first
-# Selection: configures with CMake on plain Ubuntu, and Clang compiles 95 % of the files of its largest target
+# NAMES.txt has one GitHub owner/name per line. It was written before the first run, and every result counts
+# A project is skipped if it does not configure with CMake, or if Clang fails on 5 % of the files of its largest target
 # Environment: CLANG, FTLC, CWK, JOBS
 import collections, concurrent.futures, json, os, re, shlex, shutil, subprocess, sys, time
 
 stage, base, names = sys.argv[1], os.path.abspath(sys.argv[2]), open(sys.argv[3]).read().split()
 CLANG, FTLC, CWK = os.environ.get('CLANG', '/root/llvm-rel/bin/clang++'), os.environ.get('FTLC', 'ftlc'), os.environ.get('CWK', 'cwk')
-JOBS, LIMIT = int(os.environ.get('JOBS', os.cpu_count())), 200
+JOBS, LIMIT = int(os.environ.get('JOBS', os.cpu_count())), 1000
 os.makedirs(base, exist_ok=True)
 where = lambda name: f'{base}/{name.replace("/", "__")}'
 
@@ -25,10 +25,10 @@ def fetch(name):
     def end(state): os.makedirs(d, exist_ok=True); open(d + '/state', 'w').write(state); return name, state
     code, _ = run(['curl', '-sfIL', '--max-time', '15', f'https://raw.githubusercontent.com/{name}/HEAD/CMakeLists.txt'], 20)
     if code: return end('no CMakeLists.txt')
-    code, text = run(['git', 'clone', '-q', '--depth', '1', '--recurse-submodules', '--shallow-submodules', f'https://github.com/{name}', src], 90, env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
+    code, text = run(['git', 'clone', '-q', '--depth', '1', '--recurse-submodules', '--shallow-submodules', f'https://github.com/{name}', src], 240, env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
     if code: shutil.rmtree(src, ignore_errors=True); return end('clone: ' + text[-200:].strip())
     code, text = run(['cmake', '-S', src, '-B', b, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Debug', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON', '-DCMAKE_CXX_SCAN_FOR_MODULES=OFF',
-                      '-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON', '-DCMAKE_C_COMPILER=' + CLANG[:-2], '-DCMAKE_CXX_COMPILER=' + CLANG], 90)
+                      '-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON', '-DCMAKE_C_COMPILER=' + CLANG[:-2], '-DCMAKE_CXX_COMPILER=' + CLANG], 240)
     if code or not os.path.exists(b + '/compile_commands.json'):
         reason = next((l for l in text.splitlines() if 'Could' in l or 'Error' in l), text[-200:]); return end('configure: ' + reason.strip()[:200])
     return end('ok')
