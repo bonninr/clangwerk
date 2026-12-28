@@ -344,9 +344,32 @@ static struct {
     std::set<unsigned> cannot; // those that turned out not to have the body
   };
   llvm::StringMap<Symbol> symbols;
+  // Names, each with a number that also stands for its kind.
+  struct Names {
+    vector<string> all;
+    vector<uint64_t> marks;
+    using Now = vector<std::pair<uint64_t, llvm::StringRef>>;
+    // `now` is what the object has now. Leaves only the new ones there and returns those that have gone.
+    vector<string> update(Now &now) {
+      llvm::DenseMap<uint64_t, bool> known(marks.size() * 2);
+      for (uint64_t m : marks) known[m] = false;
+      std::erase_if(now, [&](auto &n) {
+        auto [it, fresh] = known.try_emplace(n.first, true);
+        return it->second = true, !fresh;
+      });
+      vector<string> gone;
+      size_t k = 0;
+      for (size_t j = 0; j < all.size(); ++j)
+        if (!known.lookup(marks[j])) gone.push_back(std::move(all[j]));
+        else if (j != k++) all[k - 1] = std::move(all[j]), marks[k - 1] = marks[j];
+      return all.resize(k), marks.resize(k), gone;
+    }
+    void add(uint64_t mark, string name) { marks.push_back(mark), all.push_back(std::move(name)); }
+  };
   struct Object {
-    vector<string> defines, uses; // its symbols
-    vector<string> inlined;       // functions that are part of its code even without optimization
+    Names defines, uses;          // its symbols
+    Names inlined;                // functions that are part of its code even without optimization
+    vector<string> asked, cannot; // functions that it was to have for the others, and those that it turned out not to have the body of
     vector<uint64_t> shared;      // the functions it has for all files, sorted
     size_t size = 0;
   };
@@ -368,6 +391,7 @@ static struct {
   unsigned units = 0, splits = 0; // used by this build
   std::set<unsigned> undivided;   // files that this build compiles whole
   bool linked = false, unsaved = false;
+  bool few_threads = false; // for the linker
   bool backed_up = false; // the backup has the same objects as objdir
   vector<unsigned> compiled; // by the last build
   int64_t began = 0;         // when it began
@@ -3352,6 +3376,24 @@ static void learn_linker() {
   if (objects == 1 && std::count(found.begin(), found.end(), "") == 1 && found.size() > 4 && llvm::StringRef(found[0]).ends_with("mold")) g.linker = found;
 }
 
+// mold takes about 0.2 ms to look at each argument, which is most of the time that a small program needs to link. So it gets
+// the names of the objects in a linker script. The program is the same.
+static void in_one_file(vector<string> &cmd, size_t first) {
+  if (g.windows || cmd.size() < first + 8) return;
+  const string path = g.objdir + "/objects.ld";
+  string text = "INPUT(\n";
+  size_t size = 0;
+  for (size_t k = first; k < cmd.size(); ++k) {
+    if (cmd[k].find_first_of("\"\n") != string::npos) return;
+    text += '"' + cmd[k] + "\"\n";
+    if (struct stat st; !stat(cmd[k].c_str(), &st)) size += st.st_size;
+  }
+  text += ")\n";
+  if (!write_file(path, text.data(), text.size())) return;
+  cmd.resize(first), cmd.push_back(path);
+  g.few_threads = size < (32 << 20); // starting more takes longer than what they have to do
+}
+
 static bool link_program() {
   const string made = new_program();
   vector<string> cmd = driver();
@@ -3370,10 +3412,13 @@ static bool link_program() {
     std::ifstream list(c_objects());
     for (string l; std::getline(list, l);) cmd.push_back(l);
   }
+  g.few_threads = false;
+  in_one_file(cmd, first);
   if (!g.linker.empty()) {
     vector<string> direct = g.linker;
     auto at = direct.erase(std::find(direct.begin(), direct.end(), ""));
     direct.insert(at, cmd.begin() + first, cmd.end());
+    if (g.few_threads && g.jobs > 8) direct.insert(direct.begin() + 1, "--thread-count=8"); // the last one counts, so a flag of the user does
     if (wait_ok(run(direct, g.objdir + "/link.log"))) {
       if (const string warnings = any_part() || !g.kept.empty() ? "" : read_file(g.objdir + "/link.log"); !warnings.empty()) fputs(warnings.c_str(), stderr);
       return !rename(made.c_str(), g.out.c_str());
@@ -3516,89 +3561,151 @@ static void load_state() {
 
 // Reads which functions and variables an object defines and uses, and brings the claims in line with it.
 static void read_symbols(unsigned i) {
+  using Now = decltype(g)::Names::Now;
   if (g.objects.size() < g.files.size()) g.objects.resize(g.files.size());
-  auto before = std::move(g.objects[i]);
-  g.objects[i] = {};
-  for (auto &name : before.defines) g.symbols[name].files.erase(i);
-  for (auto &name : before.uses) g.symbols[name].users.erase(i);
-  for (auto &name : before.inlined) g.inlined[name].files.erase(i);
+  auto &object_of_i = g.objects[i];
   string inlined = read_file(object(i, ".in"));
   for (unsigned k = 0; k < g.files[i].shares && g.files[i].part == File::Shares; ++k) inlined += read_file(object(i, share_ext(k, ".in").c_str()));
+  Now inside, defines, uses;
   for (llvm::StringRef rest = inlined, name; !rest.empty();) {
     std::tie(name, rest) = rest.split('\n');
-    if (name.empty() || (!name.starts_with("_Z") && !g.names_of.known(name))) continue;
+    if (!name.empty() && (name.starts_with("_Z") || g.names_of.known(name))) inside.push_back({Claims::key(name), name});
+  }
+  for (auto &name : object_of_i.inlined.update(inside)) g.inlined[name].files.erase(i);
+  for (auto &[mark, name] : inside) {
     auto &x = g.inlined[name.str()];
     if (x.names.empty()) g.names_of.names_in(name, x.names);
-    if (x.files.insert(i).second) g.objects[i].inlined.push_back(name.str());
+    x.files.insert(i), object_of_i.inlined.add(mark, name.str());
   }
-  auto finish = [&] {
-    auto &shared = g.objects[i].shared;
-    std::sort(shared.begin(), shared.end());
-    for (auto &name : before.defines) {
-      auto it = g.symbols.find(name);
-      if (it == g.symbols.end()) continue;
-      auto &y = it->second;
-      if (auto *o = y.key ? g.claims.find(y.key, false) : nullptr; o && Claims::file(*o) == i + 1 && !std::binary_search(shared.begin(), shared.end(), y.key))
-        g.claims.give(*o, y.files.empty() ? 0 : *y.files.begin() + 1);
-      if (y.files.empty() && y.users.empty()) g.symbols.erase(it);
-      else if (y.files.empty()) g.orphans.insert(name), g.lost[name] = i;
+  for (auto &name : std::exchange(object_of_i.cannot, {})) // other code may have them
+    if (auto it = g.symbols.find(name); it != g.symbols.end()) {
+      it->second.cannot.erase(i);
+      if (it->second.files.empty()) g.orphans.insert(name);
     }
-    for (auto &name : before.uses) {
-      auto it = g.symbols.find(name);
-      if (it == g.symbols.end() || !it->second.files.empty()) continue;
-      if (it->second.users.empty()) g.symbols.erase(it);
-      else g.orphans.insert(name); // this file was perhaps to have it for the others
-    }
-  };
-  auto buffer = llvm::MemoryBuffer::getFile(object(i), false, false);
-  if (!buffer || (*buffer)->getBufferSize() < sizeof(llvm::ELF::Elf64_Ehdr)) return finish();
-  g.objects[i].size = (*buffer)->getBufferSize();
-  // `shared`: a function of which the linker keeps one copy.
-  auto add = [&](llvm::StringRef name, bool local, bool defined, bool shared) {
+
+  enum : uint64_t { Local = 1, Shared = 2 }; // of a mark. Shared: a function of which the linker keeps one copy
+  auto &shared = object_of_i.shared;
+  shared.clear(), object_of_i.size = 0;
+  auto add = [&](llvm::StringRef name, bool local, bool defined, bool one) {
     // Nobody claims a function with a C name, so each file has a copy. It counts here if a header can have it.
     const bool c = !name.starts_with("_Z");
-    if (c && (!defined || name.starts_with("__clang_") || !(shared || g.names_of.known(name)))) return;
-    // A local symbol is no copy of one with the same name elsewhere.
-    string key = local ? std::to_string(i) + " " + name.str() : name.str();
-    auto &symbol = g.symbols[key];
-    if (!defined) {
-      symbol.users.insert(i), symbol.cannot.erase(i); // other code may have it
-      g.objects[i].uses.push_back(key);
-      if (symbol.files.empty()) g.orphans.insert(key);
-      return;
-    }
-    if (symbol.names.empty()) g.names_of.names_in(name, symbol.names);
-    symbol.files.insert(i);
-    g.objects[i].defines.push_back(key);
-    if (!shared || c) return;
-    symbol.key = Claims::key(name);
-    g.objects[i].shared.push_back(symbol.key);
-    g.claims.take(symbol.key, i, false, i);
+    if (c && (!defined || name.starts_with("__clang_") || !(one || g.names_of.known(name)))) return;
+    const uint64_t key = Claims::key(name);
+    one &= !c;
+    (defined ? defines : uses).push_back({(key & ~uint64_t(Local | Shared)) | (local ? Local : 0) | (one ? Shared : 0), name});
+    if (defined && one) shared.push_back(key);
   };
-  if (g.windows) {
-    if (auto o = coff::open((*buffer)->getBuffer()))
-      coff::each_symbol(*o, [&](const coff::Symbol &y) { add(y.name, y.local, y.defined, y.shared); });
-    return finish();
-  }
-  using namespace llvm::ELF;
-  auto read = [&](const char *data) {
-    auto *head = reinterpret_cast<const Elf64_Ehdr *>(data);
-    auto *sections = reinterpret_cast<const Elf64_Shdr *>(data + head->e_shoff);
+  vector<std::unique_ptr<llvm::MemoryBuffer>> buffers;
+  auto open = [&](const string &path) {
+    auto buffer = llvm::MemoryBuffer::getFile(path, false, false);
+    if (!buffer || (*buffer)->getBufferSize() < sizeof(llvm::ELF::Elf64_Ehdr)) return false;
+    return buffers.push_back(std::move(*buffer)), true;
+  };
+  auto read = [&](llvm::StringRef data) {
+    using namespace llvm::ELF;
+    auto *head = reinterpret_cast<const Elf64_Ehdr *>(data.data());
+    auto *sections = reinterpret_cast<const Elf64_Shdr *>(data.data() + head->e_shoff);
     for (unsigned n = 0; n < head->e_shnum; ++n) {
       if (sections[n].sh_type != SHT_SYMTAB) continue;
-      const char *names = data + sections[sections[n].sh_link].sh_offset;
-      auto *symbols = reinterpret_cast<const Elf64_Sym *>(data + sections[n].sh_offset);
+      const char *names = data.data() + sections[sections[n].sh_link].sh_offset;
+      auto *symbols = reinterpret_cast<const Elf64_Sym *>(data.data() + sections[n].sh_offset);
       for (size_t k = 0; k < sections[n].sh_size / sizeof(Elf64_Sym); ++k) {
         const Elf64_Sym &y = symbols[k];
         add(names + y.st_name, y.getBinding() == STB_LOCAL, y.st_shndx != SHN_UNDEF, y.getBinding() == STB_WEAK && y.getType() == STT_FUNC);
       }
     }
   };
-  read((*buffer)->getBufferStart());
-  if (auto k = g.kept.find(i); k != g.kept.end())
-    for (auto &path : k->second)
-      if (auto more = llvm::MemoryBuffer::getFile(path, false, false)) read((*more)->getBufferStart());
-  finish();
+  if (open(object(i))) {
+    object_of_i.size = buffers[0]->getBufferSize();
+    if (g.windows) {
+      if (auto o = coff::open(buffers[0]->getBuffer())) coff::each_symbol(*o, [&](const coff::Symbol &y) { add(y.name, y.local, y.defined, y.shared); });
+    } else {
+      read(buffers[0]->getBuffer());
+      if (auto k = g.kept.find(i); k != g.kept.end())
+        for (auto &path : k->second)
+          if (open(path)) read(buffers.back()->getBuffer());
+    }
+  }
+  std::sort(shared.begin(), shared.end());
+
+  // Most of them are the same as before.
+  const auto no_longer_defined = object_of_i.defines.update(defines), no_longer_used = object_of_i.uses.update(uses);
+  for (auto &name : no_longer_defined) g.symbols[name].files.erase(i);
+  for (auto &name : no_longer_used) g.symbols[name].users.erase(i);
+  // A local symbol is no copy of one with the same name elsewhere.
+  auto full_name = [&](uint64_t mark, llvm::StringRef name) { return mark & Local ? std::to_string(i) + " " + name.str() : name.str(); };
+  for (auto &[mark, name] : uses) {
+    const string key = full_name(mark, name);
+    auto &symbol = g.symbols[key];
+    symbol.users.insert(i), object_of_i.uses.add(mark, key);
+    if (symbol.files.empty()) g.orphans.insert(key);
+  }
+  for (auto &[mark, name] : defines) {
+    const string key = full_name(mark, name);
+    auto &symbol = g.symbols[key];
+    if (symbol.names.empty()) g.names_of.names_in(name, symbol.names);
+    symbol.files.insert(i), object_of_i.defines.add(mark, key);
+    if (mark & Shared) symbol.key = Claims::key(name);
+  }
+  for (uint64_t key : shared) g.claims.take(key, i, false, i);
+  for (auto &name : no_longer_defined) {
+    auto it = g.symbols.find(name);
+    if (it == g.symbols.end()) continue;
+    auto &y = it->second;
+    if (auto *o = y.key ? g.claims.find(y.key, false) : nullptr; o && Claims::file(*o) == i + 1 && !std::binary_search(shared.begin(), shared.end(), y.key))
+      g.claims.give(*o, y.files.empty() ? 0 : *y.files.begin() + 1);
+    if (y.files.empty() && y.users.empty()) g.symbols.erase(it);
+    else if (y.files.empty()) g.orphans.insert(name), g.lost[name] = i;
+  }
+  for (auto &name : no_longer_used) {
+    auto it = g.symbols.find(name);
+    if (it == g.symbols.end() || !it->second.files.empty()) continue;
+    if (it->second.users.empty()) g.symbols.erase(it);
+    else g.orphans.insert(name); // this file was perhaps to have it for the others
+  }
+  for (auto &name : std::exchange(object_of_i.asked, {}))
+    if (auto it = g.symbols.find(name); it != g.symbols.end() && it->second.files.empty()) g.orphans.insert(name);
+}
+
+// The functions that no object has.
+static void find_orphans() {
+  for (auto &entry : g.symbols)
+    if (entry.second.files.empty() && !entry.second.users.empty()) g.orphans.insert(entry.first().str());
+}
+
+// CWK_VERIFY=FILE: whether reading only the differences gave the same as reading everything. Adds the answer to FILE.
+static void verify_symbols(const char *file) {
+  if (!g.optimised || std::any_of(g.files.begin(), g.files.end(), [](auto &f) { return f.part == File::Shares; })) return;
+  auto text = [] {
+    std::map<string, string> all;
+    auto numbers = [](const std::set<unsigned> &s) {
+      string t;
+      for (unsigned i : s) t += " " + std::to_string(i);
+      return t;
+    };
+    for (auto &e : g.symbols)
+      if (auto &y = e.second; !y.files.empty() || !y.users.empty()) all[e.first().str()] = "files" + numbers(y.files) + " users" + numbers(y.users);
+    for (auto &[name, x] : g.inlined)
+      if (!x.files.empty()) all["inlined " + name] = numbers(x.files);
+    return all;
+  };
+  const auto now = text();
+  auto symbols = std::exchange(g.symbols, {});
+  auto inlined = std::exchange(g.inlined, {});
+  auto objects = std::exchange(g.objects, {});
+  auto orphans = g.orphans;
+  auto lost = g.lost;
+  for (unsigned i = 0; i < g.files.size(); ++i) read_symbols(i);
+  size_t wrong = 0;
+  const auto right = text();
+  FILE *out = fopen(file, "a");
+  if (!out) return;
+  for (auto &[name, t] : right)
+    if (auto it = now.find(name); (it == now.end() || it->second != t) && ++wrong < 9) fprintf(out, "WRONG symbol %s: %s, but had %s\n", name.c_str(), t.c_str(), it == now.end() ? "nothing" : it->second.c_str());
+  for (auto &[name, t] : now)
+    if (!right.count(name) && ++wrong < 9) fprintf(out, "WRONG symbol %s: nothing, but had %s\n", name.c_str(), t.c_str());
+  fprintf(out, "%zu symbols, %zu wrong: %s\n", right.size(), wrong, g.objdir.c_str()), fclose(out);
+  g.symbols = std::move(symbols), g.inlined = std::move(inlined), g.objects = std::move(objects), g.orphans = orphans, g.lost = lost;
 }
 
 // A compiler that was stopped may have claimed functions that its object does not have.
@@ -3772,8 +3879,11 @@ static vector<unsigned> replace_missing() {
     if (!owner) continue; // it comes from a library
     auto &y = it->second;
     if (unsigned o = Claims::file(*owner); o && y.users.count(o - 1)) {
-      if (g.files[o - 1].built == No) continue; // it compiles soon
-      y.cannot.insert(o - 1); // it had its chance
+      if (g.files[o - 1].built == No) { // it compiles soon
+        g.objects[o - 1].asked.push_back(name);
+        continue;
+      }
+      y.cannot.insert(o - 1), g.objects[o - 1].cannot.push_back(name); // it had its chance
     }
     int best = -1;
     auto cost = [&](unsigned i) { return std::find(chosen.begin(), chosen.end(), i) != chosen.end() ? 0 : g.objects[i].size; };
@@ -3785,7 +3895,7 @@ static vector<unsigned> replace_missing() {
     }
     if (cost(best)) chosen.push_back(best);
     g.claims.give(*owner, best + 1);
-    asked_to_have[best].insert(name);
+    asked_to_have[best].insert(name), g.objects[best].asked.push_back(name);
     if (g.verbose) {
       auto was = g.lost.find(name);
       fprintf(stderr, "cwk: %s now comes from %s%s%s\n", name.c_str(), g.files[best].path.c_str(), was == g.lost.end() ? "" : ", was in ", was == g.lost.end() ? "" : g.files[was->second].path.c_str());
@@ -3848,7 +3958,7 @@ static void refresh_functions(vector<unsigned> &todo) {
   auto current = [](unsigned i) { return g.files[i].built == Yes || (g.files[i].built == Unconfirmed && g.files[i].fresh); };
   for (auto &[name, i] : std::exchange(g.given, {})) {
     if (g.files[i].built == No) g.given[name] = i; // not compiled yet
-    else if (auto it = g.symbols.find(name); it != g.symbols.end() && !it->second.files.count(i)) it->second.cannot.insert(i);
+    else if (auto it = g.symbols.find(name); it != g.symbols.end() && !it->second.files.count(i)) it->second.cannot.insert(i), g.objects[i].cannot.push_back(name);
   }
   if (!any_unconfirmed()) return;
   std::map<unsigned, std::set<string>> old;
@@ -4139,6 +4249,7 @@ static int build() {
   if (g.optimised && !g.windows && first_build && !todo.empty() && todo.size() < g.files.size()) {
     // The first build of this process. The files that stay may need functions that the others no longer have afterwards.
     for (unsigned i = 0; i < g.files.size(); ++i) read_symbols(i);
+    find_orphans();
     g.symbols_known = g.stale_claims = true;
     note("read the objects", t);
   }
@@ -4259,10 +4370,12 @@ static int build() {
       }
       for (unsigned i : stale) trying.erase(i), g.reading.insert(i);
       if (rest.empty() && ok && g.symbols_known) {
+        const double began_reading = now();
         // A new object may no longer have a function that others need.
         for (unsigned i : unread)
           if ((!trying.count(i) || g.optimised) && g.files[i].part != File::Shares) read_symbols(i);
         unread.clear();
+        if (static const char *verify = getenv("CWK_VERIFY"); verify && *verify == '/') verify_symbols(verify);
         refresh_functions(rest);
         keep_lost();
         for (unsigned i : replace_missing()) {
@@ -4270,6 +4383,7 @@ static int build() {
           else trying.erase(i);
           if (std::find(rest.begin(), rest.end(), i) == rest.end()) rest.push_back(i);
         }
+        note("symbols", began_reading);
         g.undivided.insert(rest.begin(), rest.end()); // only a whole object shows what it has
         add(rest);
         round = -1;
@@ -4296,6 +4410,7 @@ static int build() {
   if (!g.linked && !g.kept.empty()) {
     drop_kept();
     unread.clear();
+    find_orphans();
     rest = replace_missing();
     for (unsigned i : rest) trying.erase(i);
     add(rest), compile_rest(), g.compiled = todo, g.linked = ok && link_program();
@@ -4309,6 +4424,7 @@ static int build() {
   if (!g.linked && again) {
     // Perhaps a file claimed a function and then failed. With all symbols known, another file can have it.
     for (unsigned i = 0; i < g.files.size(); ++i) read_symbols(i);
+    find_orphans();
     g.symbols_known = g.stale_claims = true;
     drop_stale_claims();
     unread.clear();
