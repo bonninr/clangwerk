@@ -1231,7 +1231,7 @@ static void use_large_pages_for_code() {
   inv->getFrontendOpts().SkipFunctionBodies = true; // ChangesConsumer has the last word
   inv->getCodeGenOpts().DisableFree = true;
   inv->getCodeGenOpts().ClearASTBeforeBackend = false;
-  if (!g.elf) inv->getCodeGenOpts().CXXCtorDtorAliases = true; // patches/0003 counts on it, and for macOS the driver leaves it out
+  if (!g.elf && !g.windows) inv->getCodeGenOpts().CXXCtorDtorAliases = true; // patches/0003 counts on it, and for macOS the driver leaves it out
   CompilerInstance CI(inv);
   g.ci = &CI;
   CI.createVirtualFileSystem();
