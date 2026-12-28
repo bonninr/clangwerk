@@ -117,7 +117,7 @@ cwk -o app.exe -- --target=x86_64-w64-mingw32 -static -std=c++20 src/*.cpp && ./
 
 Programs that use `std::async` or `std::call_once` also need `-femulated-tls`, since the MinGW libraries store thread-local variables the way GCC does.
 
-Use `-static` with C++20 or older. In C++23, the headers and the static library of MinGW GCC 13 both define a function of `std::type_info`, and the linker reports a duplicate symbol.
+Use `-static` with C++20 or older. In C++23, the linker reports a duplicate `std::type_info` symbol, since MinGW GCC 13 has it in its headers as well as in its static library.
 
 ## arm64 Linux
 
