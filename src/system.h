@@ -32,7 +32,6 @@ static bool in_sdk(const std::string &) { return false; }
 
 #include <dirent.h>
 #include <fcntl.h>
-#include <mach-o/dyld.h>
 #include <sys/event.h>
 #include <sys/socket.h>
 
@@ -41,6 +40,7 @@ static bool in_sdk(const std::string &) { return false; }
 #define st_atim st_atimespec
 
 constexpr const char *own_files = "/dev/fd";
+extern "C" int _NSGetExecutablePath(char *, uint32_t *); // its header has macros with names that LLVM uses too
 static const std::string own_program = [] {
   char path[PATH_MAX];
   uint32_t size = sizeof path;

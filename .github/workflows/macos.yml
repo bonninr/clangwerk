@@ -6,19 +6,48 @@ on:
 permissions:
   contents: read
 jobs:
-  syntax:
-    name: The sources compile on macOS
+  quick:
+    name: cwk with the Clang libraries of Homebrew
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - run: |
-          brew install -q llvm
-          p=$(brew --prefix llvm); "$p/bin/llvm-config" --version
-          ls "$p"/lib/libclangSema.a "$p"/lib/libLLVMSupport.a || true
-          file "$p"/lib/libclangSema.a; mkdir x; cd x; ar x "$p"/lib/libclangSema.a; file * | head -3; cd ..
-          clang++ --version; ld -version_details | head -5 || true; sysctl -n hw.ncpu hw.memsize
-          clang++ $("$p/bin/llvm-config" --cxxflags) -std=c++20 -fno-rtti -w -DCWK_CLANG='"clang++"' -ferror-limit=0 -fsyntax-only src/cwk.cpp
+      - name: Libraries
+        run: |
+          brew update -q; brew install -q llvm gnu-sed coreutils
+          p=$(brew --prefix llvm); tag=$(sed -n 's/^llvm_tag=//p' build.sh)
+          [ "llvmorg-$("$p/bin/llvm-config" --version)" = "$tag" ] || { echo "another version of LLVM"; exit 1; }
+          clang++ --version; sw_vers; sysctl -n hw.ncpu hw.memsize
+          git clone -q --depth 1 --branch "$tag" --filter=blob:none --sparse https://github.com/llvm/llvm-project work
+          git -C work sparse-checkout set clang llvm/lib/Support llvm/include
+          for f in patches/*.patch; do git -C work apply "../$f"; done
+      - name: The files that the patches change
+        run: |
+          p=$(brew --prefix llvm); mkdir o
+          compile() { clang++ -Iwork/clang/include $($p/bin/llvm-config --cxxflags) -O2 -w -c "$1" -o "o/$(basename "$1" .cpp).o" || echo "failed: $1" >> failed; }
+          git -C work diff --name-only | grep 'cpp$' | sed 's,^,work/,' > files; cat files
+          export -f compile; export p; xargs -P 3 -I {} bash -c 'compile {}' < files; [ ! -f failed ]
+      - name: cwk
+        run: |
+          p=$(brew --prefix llvm); own=$PWD/out/lib/cwk; mkdir -p "$own/bin" "$own/lib" out/bin
+          cp -L "$p/bin/clang" "$own/bin/clang"; ln -s clang "$own/bin/clang++"; ln -s "$p"/lib/* "$own/lib/"
+          clang++ -Iwork/clang/include $("$p/bin/llvm-config" --cxxflags) -std=c++20 -O2 -fno-rtti -w -DCWK_CLANG="\"$own/bin/clang++\"" -ferror-limit=0 -c src/cwk.cpp -o cwk.o
+          clang++ -o out/bin/cwk cwk.o o/*.o "$p"/lib/libclang*.a $(ls "$p"/lib/libLLVM*.a) $("$p/bin/llvm-config" --link-static --system-libs) -L$(brew --prefix)/lib -lxcselect
+          otool -L out/bin/cwk
+      - name: Programs of several files
+        run: CWK=$PWD/out/bin/cwk bash bench/40-macos.sh
+      - name: Order of initializers
+        if: always()
+        run: CWK=$PWD/out/bin/cwk bash bench/36-initialization-order.sh
+      - name: C files
+        if: always()
+        run: PATH=$(brew --prefix)/opt/gnu-sed/libexec/gnubin:$PATH CWK=$PWD/out/bin/cwk bash bench/31-c.sh
+      - name: Function bodies in headers
+        if: always()
+        run: PATH=$(brew --prefix)/opt/coreutils/libexec/gnubin:$PATH CWK=$PWD/out/bin/cwk bash bench/33-late-bodies.sh
+      - name: Random edits
+        if: always()
+        run: for seed in 1 2 3; do CWK=$PWD/out/bin/cwk python3 bench/41-random-program.py $seed 40 || bad=1; done; exit ${bad:-0}
   linux:
     name: The sources stay the same for Linux
     runs-on: ubuntu-24.04
