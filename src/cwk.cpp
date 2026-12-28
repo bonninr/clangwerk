@@ -665,7 +665,6 @@ struct SharedHeaderGuard : PPCallbacks {
     const unsigned header = view::number(&F->getFileEntry());
     fresh = view::seen.contains(header) || !g.headers.count(to) ? SourceLocation() : Loc;
     view::arrivals.push_back({Loc, header}), view::seen.add(header);
-    if (risky && g.headers.count(to) && SM.getFileID(Loc) == g.first) without_shared("it defines a macro that they use");
   }
   void FileSkipped(const FileEntryRef &F, const Token &, SrcMgr::CharacteristicKind) override {
     if (fresh.isValid() && misplaced(braces.place(fresh), SM, F)) without_shared("it includes one of them inside of braces: " + path_of(F.getFileEntry()));
@@ -691,7 +690,9 @@ struct UsedHeaders : RecursiveASTVisitor<UsedHeaders> {
     if (TagDecl *D = T->getAsTagDecl()) use(D), use(D->getDefinition());
     return true;
   }
+  // A header without a guard is read again here, so only the others can be different from what the file would have.
 };
+    if (fresh.isValid() && risky) without_shared("it defines a macro that they use, before " + path_of(F.getFileEntry()));
 
 // The steps that Clang takes at the end of a file. Done once for the shared headers.
 static void finish_templates(Sema &S) {
