@@ -68,17 +68,43 @@ Options for `cwk` come before the `--`. Everything after it goes to Clang and th
 
 ## Compatibility
 
-Clangwerk supports the same C++ as Clang 23, because Clang still reads every line. The patches change when Clang does its work and leave the language rules alone. The standard library is the libstdc++ installed on your system.
+Clangwerk compiles any C++ version that Clang 23 does, because Clang still reads every line. The patches change when Clang does its work and leave the language rules alone. FTLC has its own front end, runtime and standard library.
 
-We built five projects with both compilers and compared the output of the programs:
+| | Clang 23 | Clangwerk | FTLC 0.4.28 |
+|---|---|---|---|
+| C++ versions | C++98 to C++26 | C++98 to C++26 | C++23, parts of C++26 |
+| C | Yes | No | Yes |
+| Standard library | System | System | Own |
+| Prebuilt libraries | Yes | Yes | No |
+| Optimised builds | Yes | No | Yes |
+| Target systems | All LLVM targets | x86-64 Linux | Linux, macOS, Windows, WebAssembly |
 
-| Project | Files | Clang 23 | Clangwerk |
-|---|---:|---|---|
-| RocksDB 10.10.1 | 351 | Builds | Builds |
-| leveldb 1.20 | 42 | Builds | Builds |
-| flatbuffers 26.12.11 | 37 | Builds | Builds |
-| cppcheck 2.23.1 | 87 | Builds | Builds |
-| z3 5.5.0 | 905 | Builds | Builds |
+### Popular projects
+
+We compiled 15 projects with the same flags in all three compilers. RocksDB, z3, cppcheck and flatbuffers are larger examples. The others are the most-starred C++ projects on GitHub under 20 MB that configure on a plain Ubuntu system. Clang compiles every file.
+
+| Project | Files | Clangwerk compiles | FTLC compiles |
+|---|---:|---:|---:|
+| googletest | 1 | 1 | 1 |
+| MyTinySTL | 1 | 1 | 1 |
+| jsoncpp | 4 | 4 | 4 |
+| EASTL | 10 | 10 | 10 |
+| CPlusPlusThings | 15 | 15 | 15 |
+| fmt | 21 | 21 | 16 |
+| meshoptimizer | 21 | 21 | 21 |
+| flatbuffers | 37 | 37 | 3 |
+| leveldb | 38 | 38 | 38 |
+| ninja | 38 | 38 | 37 |
+| gperftools | 39 | 39 | 36 |
+| cppcheck | 87 | 87 | 84 |
+| BitNet | 165 | 165 | 164 |
+| RocksDB | 351 | 351 | 350 |
+| z3 | 905 | 905 | 839 |
+| **Total** | **1,733** | **1,733** | **1,619** |
+
+RocksDB, leveldb, flatbuffers, cppcheck and z3 also link with Clangwerk, and the programs print the same as with Clang.
+
+For the counts, we compiled each file on its own. `bench/29-popular.py` repeats the test for the small projects.
 
 ## How it works
 
