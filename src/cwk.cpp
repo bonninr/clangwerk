@@ -1498,6 +1498,20 @@ static void replace_layers(const Paths &changed) {
   ++g.generation;
 }
 
+// A layer that is still loading can have read a header before it changed. Nothing is known about its headers yet.
+static void restart_loading(const Paths &changed) {
+  if (!loading() || g.layers.back().bodies) return;
+  auto elsewhere = [](const string &c) { // a source file that nobody includes, or a header of a layer below
+    return std::any_of(g.layers.begin(), g.layers.end(), [&](auto &l) { return l.headers.count(c); }) ||
+           (std::any_of(g.files.begin(), g.files.end(), [&](auto &f) { return f.path == c; }) && std::none_of(g.files.begin(), g.files.end(), [&](auto &f) { return f.path != c && f.deps.count(c); }));
+  };
+  if (std::all_of(changed.begin(), changed.end(), elsewhere)) return;
+  const vector<string> items = g.layers.back().items;
+  const bool popular = g.layers.back().popular;
+  drop_layers(g.layers.size() - 1);
+  g.groups.insert(g.groups.begin(), {items, popular});
+}
+
 // What a file includes outside of any #if, as #include arguments, in order.
 static vector<string> includes_of(const string &path) {
   vector<string> all;
@@ -2221,6 +2235,7 @@ static vector<unsigned> find_changes() {
       if (!s.text || s.text != old.text) changed.insert(path); // else it was only written again
       old = s;
     }
+  restart_loading(changed);
   if (!any_unconfirmed()) g.reach = {};
   NameIndex::Reach reach;
   for (auto &c : changed)
