@@ -1213,7 +1213,7 @@ static uint64_t text_key(llvm::StringRef text) { return llvm::xxh3_64bits(text) 
 // Writes the code of a file for the next edit (see stored.h). With a free thread, another process does it.
 static pid_t keeper = 0;
 static void keep_code(const llvm::Module &M) {
-  static const size_t least = getenv("CWK_KEEP_CODE") ? atoi(getenv("CWK_KEEP_CODE")) : 1; // instructions
+  static const size_t least = getenv("CWK_KEEP_CODE") ? atoi(getenv("CWK_KEEP_CODE")) : 500; // instructions
   unlink(object(g.file, ".bc").c_str()); // whatever happens now, it is not the code of the next object
   if (!may_share() || share.on || M.debug_compile_units_begin() != M.debug_compile_units_end()) return;
   size_t size = 0;
@@ -3452,7 +3452,7 @@ static vector<unsigned> find_changes() {
   // If only function bodies changed, the layers can wait until after the answer. A file without kept code has to read the
   // changed headers itself, so there should be few.
   const auto without_code = std::count_if(todo.begin(), todo.end(), [](unsigned i) { return access(object(i, ".bc").c_str(), R_OK) != 0; });
-  static const bool may_swap = !getenv("CWK_NO_SWAP");
+  static const bool may_swap = getenv("CWK_SWAP"); // not yet faster: the layer that parses all bodies has none to replace
   if (may_swap && g.optimised && !g.windows && !g.c && blunt.empty() && reach.dirty.empty() && !reach.vague && without_code <= 4) {
     string text;
     for (auto &c : changed)
