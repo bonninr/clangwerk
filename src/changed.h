@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "join.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
@@ -27,11 +28,9 @@ using namespace llvm;
 using std::string;
 using std::vector;
 
-// The name in the source file. The parts of a file share what is local to it under a longer name (".cwk."), and new code
-// has copies of local functions (".again.").
-constexpr const char *shared_mark = ".cwk.", *copy_mark = ".again.";
-inline StringRef base(StringRef name) { return name.substr(0, std::min(name.find(shared_mark), name.find(copy_mark))); }
-inline bool is_copy(StringRef name) { return name.contains(copy_mark); }
+using joining::base;
+using joining::copy_mark;
+using joining::is_copy;
 
 // ---------------------------------------------------------------------------------------------
 // Notes about an object
@@ -45,8 +44,8 @@ struct Notes {
   };
   struct Entry {
     unsigned flags = 0;
-    vector<unsigned> unused;          // arguments
-    SetVector<unsigned> inside_of;    // functions, by number
+    vector<unsigned> unused;       // arguments
+    SetVector<unsigned> inside_of; // functions, by number. For a variable: those that only read it
   };
   StringMap<unsigned> numbers;
   vector<StringRef> names;
@@ -122,13 +121,38 @@ struct Recorder {
   bool inlining = false, on = false;
 
   static bool exact(const Function &F) { return !F.isDeclaration() && (F.hasLocalLinkage() || F.hasExternalLinkage()); }
+  // The functions that use a variable, and whether each one only reads it.
+  static MapVector<const Function *, bool> users(const GlobalVariable &V) {
+    MapVector<const Function *, bool> all;
+    SmallPtrSet<const Value *, 16> done;
+    SmallVector<const Value *, 16> values{&V};
+    while (!values.empty()) {
+      const Value *A = values.pop_back_val();
+      for (const User *U : A->users()) {
+        if (!done.insert(U).second) continue;
+        if (auto *I = dyn_cast<Instruction>(U)) {
+          auto [it, added] = all.insert({I->getFunction(), true});
+          if (isa<GetElementPtrInst>(I)) values.push_back(I);
+          else if (!isa<LoadInst>(I)) it->second = false;
+        } else if (!isa<GlobalVariable>(U) || !U->getName().starts_with("llvm.")) values.push_back(U);
+      }
+    }
+    return all;
+  }
 
   void begin(const Module &M) {
     on = true;
     for (auto &F : M)
       if (exact(F)) start[F.getName()] = {F.getFunctionType(), F.getCallingConv(), F.getAttributes()};
-    for (auto &V : M.globals())
-      if (V.hasLocalLinkage() && !V.isConstant()) variables.insert(V.getName());
+    for (auto &V : M.globals()) {
+      if (V.isConstant() || !(V.hasLocalLinkage() || V.getName().contains(joining::shared_mark))) continue;
+      if (V.hasLocalLinkage()) variables.insert(V.getName());
+      for (auto &[F, reads] : users(V))
+        if (reads) {
+          const unsigned f = notes.number(base(F->getName()));
+          notes[base(V.getName())].inside_of.insert(f);
+        }
+    }
   }
   // Before a pass that looks at the uses of everything local
   void look(const Module &M) {
@@ -181,7 +205,6 @@ struct Recorder {
 struct Watch : DiagnosticHandler {
   Recorder &recorder;
   Watch(Recorder &r) : recorder(r) {}
-  bool isAnyRemarkEnabled(StringRef) const override { return recorder.inlining; }
   bool isAnyRemarkEnabled() const override { return recorder.inlining; }
   bool isPassedOptRemarkEnabled(StringRef) const override { return recorder.inlining; }
   bool handleDiagnostics(const DiagnosticInfo &DI) override {
@@ -239,10 +262,13 @@ struct Plan {
   Module &M;
   const Notes &notes;
   const Object &old;
-  const string suffix; // for what is local to the file
+  const string suffix;   // for what is local to the file
+  const string unique;   // for copies
+  const unsigned most;   // instructions of a function that others can inline
   const char *why = nullptr;
+  StringMap<string> *because = nullptr; // for each function, what leads to it
 
-  StringSet<> reached; // functions, by name, whose machine code can differ
+  StringSet<> reached, edited; // functions, by name, whose machine code can differ
   vector<string> todo;
   SetVector<Function *> again; // those of them that this file defines
   SmallPtrSet<const GlobalValue *, 32> copies; // local things that the new code has for itself
@@ -254,8 +280,10 @@ struct Plan {
   static bool mine(const GlobalValue &G) { return !G.isDeclaration() && !G.hasLinkOnceLinkage() && !G.hasAvailableExternallyLinkage(); }
   static bool plain_constant(const GlobalVariable &V) { return V.isConstant() && V.hasGlobalUnnamedAddr(); }
 
-  void reach(StringRef name) {
-    if (reached.insert(name).second) todo.push_back(name.str());
+  void reach(StringRef name, StringRef from = "") {
+    if (!reached.insert(name).second) return;
+    todo.push_back(name.str());
+    if (because) (*because)[name] = from.str();
   }
   // Every function that refers to something, also through constants and other variables.
   void reach_users(const Value &G) {
@@ -264,8 +292,8 @@ struct Plan {
     while (!values.empty())
       for (const User *U : values.pop_back_val()->users()) {
         if (!done.insert(U).second) continue;
-        if (auto *I = dyn_cast<Instruction>(U)) reach(I->getFunction()->getName());
-        else if (auto *F = dyn_cast<Function>(U)) reach(F->getName());
+        if (auto *I = dyn_cast<Instruction>(U)) reach(I->getFunction()->getName(), (G.getName() + ", which it uses").str());
+        else if (auto *F = dyn_cast<Function>(U)) reach(F->getName(), G.getName());
         else if (auto *V = dyn_cast<GlobalValue>(U); !V || !V->getName().starts_with("llvm.")) values.push_back(U);
       }
   }
@@ -284,7 +312,7 @@ struct Plan {
       todo.pop_back();
       auto *e = notes.find(name);
       if (e)
-        for (unsigned f : e->inside_of) reach(notes.names[f]);
+        for (unsigned f : e->inside_of) reach(notes.names[f], name + ", which is inside");
       auto *G = M.getNamedValue(name);
       if (auto *A = dyn_cast_or_null<GlobalAlias>(G)) G = dyn_cast<GlobalValue>(A->getAliaseeObject());
       auto *F = dyn_cast_or_null<Function>(G);
@@ -330,7 +358,8 @@ struct Plan {
       if (!mine(F)) continue;
       const bool there = old.find(F.getName());
       if (!(reached.contains(F.getName()) || (!there && !F.hasLocalLinkage()))) continue;
-      if (startup.count(&F)) return fail("code that runs at the start");
+      if (startup.count(&F) && !there) return fail("code that ran while compiling");
+      if (startup.count(&F) && F.hasComdat()) return fail("a variable of several files that code initializes"); // they are one group
       if (F.hasLocalLinkage() && !there) continue; // only if something uses it
       again.insert(&F), seen.insert(&F), open.push_back(&F);
     }
@@ -346,16 +375,16 @@ struct Plan {
       if (auto *F = dyn_cast<Function>(G)) {
         auto *e = notes.find(F->getName());
         if (F->hasLocalLinkage() && (!there || old.copies.contains(F->getName()) || (e && e->flags & Notes::Fitted))) {
-          if (startup.count(F)) return fail("code that runs at the start");
+          if (startup.count(F)) return fail("code that runs at the start and has two uses");
           return copies.insert(F), open.push_back(F), true;
         }
-        if (uses_local(*F)) bare.insert(F);
+        if (uses_local(*F) || F->isInterposable() || (F->getInstructionCount() > most && !F->hasFnAttribute(Attribute::AlwaysInline))) bare.insert(F);
         else open.push_back(F);
         return true;
       }
       auto *V = cast<GlobalVariable>(G);
       if (!V->hasLocalLinkage()) {
-        if (uses_local(*V)) bare.insert(V);
+        if (uses_local(*V) || V->isInterposable()) bare.insert(V);
         return true;
       }
       if (plain_constant(*V) || (V->isConstant() && !there)) return copies.insert(V), open.push_back(V), true;
@@ -364,12 +393,19 @@ struct Plan {
         return true;
       }
       auto *e = notes.find(V->getName());
-      if (!there || (e && e->flags & Notes::Known)) {
+      const auto users = Recorder::users(*V);
+      // What the optimizer knew is still true if the new functions only read it, as before.
+      const bool known = !there || (e && e->flags & Notes::Known && any_of(users, [&](auto &u) {
+        if (!edited.contains(u.first->getName())) return false;
+        return !u.second || none_of(e->inside_of, [&](unsigned f) { return notes.names[f] == u.first->getName(); });
+      }));
+      if (known) {
         reach_users(*V);
         if (!todo.empty()) more = true;
       }
       if (!there) return copies.insert(V), open.push_back(V), true;
-      if (!there->writable || there->size != M.getDataLayout().getTypeAllocSize(V->getValueType())) return fail("a variable that has changed");
+      if (there->size != M.getDataLayout().getTypeAllocSize(V->getValueType())) return fail("a variable that has changed");
+      if (!there->writable && any_of(users, [&](auto &u) { return !u.second && again.contains(const_cast<Function *>(u.first)); })) return fail("a variable that became constant");
       return bare.insert(V), true;
     };
     SmallPtrSet<const Constant *, 32> constants;
@@ -397,8 +433,9 @@ struct Plan {
   }
 
   // `edited` has the functions with new code.
-  bool run(const vector<string> &edited) {
-    if (!M.getModuleInlineAsm().empty()) return fail("assembler code");
+  bool run(const vector<string> &with_new_code) {
+    for (auto &A : M.getModuleInlineAsm()) // the old object has it, and it must not make anything that is only known there
+      if (StringRef text = StringRef(A.Asm).trim(); !text.empty() && (!text.starts_with(".globl") || text.contains('\n') || text.contains(';'))) return fail("assembler code");
     if (!M.ifunc_empty()) return fail("an indirect function");
     for (const char *name : {"llvm.global_ctors", "llvm.global_dtors"})
       if (auto *V = M.getNamedGlobal(name); V && V->hasInitializer())
@@ -409,7 +446,10 @@ struct Plan {
       if (F.isPresplitCoroutine()) return fail("a coroutine");
       if (F.getName().starts_with("\1")) return fail("a function with a name for the assembler");
     }
-    for (auto &name : edited) reach(name);
+    // What the last object has of the functions that every file can have, the rest of it still uses.
+    for (auto &F : M)
+      if (!F.isDeclaration() && F.hasLinkOnceLinkage() && old.find(F.getName())) F.setLinkage(F.hasLinkOnceODRLinkage() ? GlobalValue::WeakODRLinkage : GlobalValue::WeakAnyLinkage);
+    for (auto &name : with_new_code) edited.insert(name), reach(name, "the edit");
     for (bool more = true; more;) {
       more = false;
       if (!spread() || !settle(more)) return false;
@@ -418,8 +458,8 @@ struct Plan {
   }
 
   // Leaves only these functions in the module.
-  void reduce(size_t most) {
-    static unsigned number = 0;
+  void reduce() {
+    M.setModuleInlineAsm(ArrayRef<Module::GlobalAsmFragment>());
     for (const char *name : {"llvm.global_ctors", "llvm.global_dtors", "llvm.used", "llvm.compiler.used"})
       if (auto *V = M.getNamedGlobal(name)) V->eraseFromParent();
     for (auto &A : make_early_inc_range(M.aliases())) {
@@ -438,21 +478,19 @@ struct Plan {
       if (!mine(F)) continue;
       const bool local = F.hasLocalLinkage(), compiled = again.contains(&F);
       if (copies.count(&F)) {
-        F.setName(F.getName() + copy_mark + Twine(++number)), F.setComdat(nullptr);
+        F.setName(F.getName() + copy_mark + unique), F.setComdat(nullptr);
         continue;
       }
       if (local) open_up(F);
       if (compiled) continue;
-      if (!seen.count(&F) || bare.count(&F) || (F.getInstructionCount() > most && !F.hasFnAttribute(Attribute::AlwaysInline))) F.deleteBody();
+      if (!seen.count(&F) || bare.count(&F)) F.deleteBody();
       else F.setLinkage(GlobalValue::AvailableExternallyLinkage);
       F.setComdat(nullptr);
     }
     for (auto &V : M.globals()) {
       if (!mine(V) || V.getName().starts_with("llvm.") || copies.count(&V)) continue;
       if (V.hasLocalLinkage()) {
-        if (!seen.count(&V)) {
-          if (plain_constant(V)) continue; // the optimizer drops it
-        }
+        if (!seen.count(&V) && plain_constant(V)) continue; // the optimizer drops it
         open_up(V);
       }
       if (!seen.count(&V) || bare.count(&V)) V.setInitializer(nullptr), V.setLinkage(GlobalValue::ExternalLinkage);

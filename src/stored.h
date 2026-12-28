@@ -19,6 +19,7 @@
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
@@ -141,6 +142,122 @@ inline bool belongs(StringRef name, const StringMap<bool> &changed) {
 }
 
 // Puts the new code of the changed functions into the kept code.
+// Compares two functions of a module. A later edit often brings the code of a function that the last build already had. The
+// new one comes with its own copy of each named type, so types count by their layout, and the old function takes the new ones.
+struct Same {
+  const SmallPtrSetImpl<const Value *> &changed; // variables with another initial value
+  DenseMap<const Value *, unsigned> number{};    // arguments, blocks and instructions of both functions
+  const Instruction *last[2] = {};               // compared last
+
+  static bool type(const Type *a, const Type *b) {
+    if (a == b) return true;
+    if (auto *x = dyn_cast<ArrayType>(a)) {
+      auto *y = dyn_cast<ArrayType>(b);
+      return y && x->getNumElements() == y->getNumElements() && type(x->getElementType(), y->getElementType());
+    }
+    auto *x = dyn_cast<StructType>(a), *y = dyn_cast<StructType>(b);
+    if (!x || !y || x->isOpaque() || y->isOpaque() || x->isPacked() != y->isPacked() || x->getNumElements() != y->getNumElements()) return false;
+    return all_of(zip(x->elements(), y->elements()), [](auto both) { return type(std::get<0>(both), std::get<1>(both)); });
+  }
+  static AttributeList with_types(AttributeList a, const AttributeList &b, LLVMContext &C) {
+    for (unsigned k = 0; a != b && k < std::min(a.getNumAttrSets(), b.getNumAttrSets()); ++k)
+      for (int kind = Attribute::FirstTypeAttr; kind <= Attribute::LastTypeAttr; ++kind)
+        if (const auto K = Attribute::AttrKind(kind); a.hasAttributeAtIndex(k, K) && b.hasAttributeAtIndex(k, K)) {
+          Type *x = a.getAttributeAtIndex(k, K).getValueAsType(), *y = b.getAttributeAtIndex(k, K).getValueAsType();
+          if (x && y && x != y && type(x, y)) a = a.replaceAttributeTypeAtIndex(C, k, K, y);
+        }
+    return a;
+  }
+  static void take_types(Instruction &I, const Instruction &J) {
+    if (I.getOpcode() != J.getOpcode()) return;
+    if (I.getType() != J.getType() && type(I.getType(), J.getType())) I.mutateType(J.getType());
+    if (auto *A = dyn_cast<AllocaInst>(&I)) {
+      if (auto *T = cast<AllocaInst>(J).getAllocatedType(); type(A->getAllocatedType(), T)) A->setAllocatedType(T);
+    } else if (auto *G = dyn_cast<GetElementPtrInst>(&I)) {
+      if (auto *T = cast<GetElementPtrInst>(J).getSourceElementType(); type(G->getSourceElementType(), T)) G->setSourceElementType(T);
+    } else if (auto *C = dyn_cast<CallBase>(&I)) C->setAttributes(with_types(C->getAttributes(), cast<CallBase>(J).getAttributes(), I.getContext()));
+  }
+
+  bool constant(const Constant *a, const Constant *b, unsigned depth = 0) const {
+    if (depth > 8 || !type(a->getType(), b->getType())) return false;
+    if (a == b && isa<ConstantData>(a)) return true;
+    if (a == b && isa<GlobalValue>(a)) return !changed.contains(a);
+    if (auto *V = dyn_cast<GlobalVariable>(a)) { // such as a string, which has no name that lasts
+      auto *W = dyn_cast<GlobalVariable>(b);
+      auto plain = [](const GlobalVariable &X) { return X.isConstant() && X.hasPrivateLinkage() && X.hasGlobalUnnamedAddr() && X.hasInitializer() && !X.hasSection() && !X.hasComdat(); };
+      return W && plain(*V) && plain(*W) && type(V->getValueType(), W->getValueType()) && V->getAlign() == W->getAlign() && constant(V->getInitializer(), W->getInitializer(), depth + 1);
+    }
+    if (a->getValueID() != b->getValueID() || a->getNumOperands() != b->getNumOperands() || !(isa<ConstantExpr>(a) || isa<ConstantAggregate>(a))) return false;
+    if (auto *X = dyn_cast<ConstantExpr>(a)) {
+      if (X->getOpcode() != cast<ConstantExpr>(b)->getOpcode() || X->getRawSubclassOptionalData() != b->getRawSubclassOptionalData()) return false;
+      if (auto *G = dyn_cast<GEPOperator>(a); a != b && G && (!type(G->getSourceElementType(), cast<GEPOperator>(b)->getSourceElementType()) || G->getInRange() || cast<GEPOperator>(b)->getInRange())) return false;
+    }
+    for (unsigned k = 0; k < a->getNumOperands(); ++k) {
+      auto *x = dyn_cast<Constant>(a->getOperand(k)), *y = dyn_cast<Constant>(b->getOperand(k));
+      if (!x || !y || !constant(x, y, depth + 1)) return false;
+    }
+    return true;
+  }
+  bool value(const Value *a, const Value *b) const {
+    if (auto x = number.find(a); x != number.end()) {
+      auto y = number.find(b);
+      return y != number.end() && x->second == y->second;
+    }
+    auto *x = dyn_cast<Constant>(a), *y = dyn_cast<Constant>(b);
+    return x && y ? constant(x, y) : a == b;
+  }
+  // Each loop has its own note, which begins with itself.
+  static bool note(const MDNode *a, const MDNode *b) {
+    if (a == b) return true;
+    if (!a->isDistinct() || !b->isDistinct() || a->getNumOperands() != b->getNumOperands()) return false;
+    for (unsigned k = 0; k < a->getNumOperands(); ++k)
+      if (a->getOperand(k) != b->getOperand(k) && !(a->getOperand(k) == a && b->getOperand(k) == b)) return false;
+    return true;
+  }
+  template <class T> static bool notes(const T &a, const T &b) {
+    SmallVector<std::pair<unsigned, MDNode *>, 4> x, y;
+    a.getAllMetadata(x), b.getAllMetadata(y);
+    return x.size() == y.size() && all_of(zip(x, y), [](auto both) { return std::get<0>(both).first == std::get<1>(both).first && note(std::get<0>(both).second, std::get<1>(both).second); });
+  }
+  bool functions(Function &a, const Function &b) {
+    a.setAttributes(with_types(a.getAttributes(), b.getAttributes(), a.getContext()));
+    if (a.getFunctionType() != b.getFunctionType() || a.getAttributes() != b.getAttributes() || a.getCallingConv() != b.getCallingConv() || a.getLinkage() != b.getLinkage() ||
+        a.getVisibility() != b.getVisibility() || a.isDSOLocal() != b.isDSOLocal() || a.getUnnamedAddr() != b.getUnnamedAddr() || a.getAlign() != b.getAlign() ||
+        a.getSection() != b.getSection() || a.getComdat() != b.getComdat() || a.hasGC() || b.hasGC() || a.hasPrefixData() || b.hasPrefixData() || a.hasPrologueData() || b.hasPrologueData() ||
+        a.hasPersonalityFn() != b.hasPersonalityFn() || (a.hasPersonalityFn() && a.getPersonalityFn() != b.getPersonalityFn()) || a.size() != b.size() || !notes(a, b)) return false;
+    auto count = [&](const Function &F) {
+      unsigned n = 0;
+      for (auto &A : F.args()) number[&A] = n++;
+      for (auto &B : F) {
+        number[&B] = n++;
+        for (auto &I : B) number[&I] = n++;
+      }
+      return n;
+    };
+    if (count(a) != count(b)) return false;
+    for (auto [A, B] : zip(a, b)) {
+      if (A.size() != B.size()) return false;
+      for (auto [I, J] : zip(A, B)) {
+        last[0] = &I, last[1] = &J;
+        take_types(I, J);
+        if (!I.isSameOperationAs(&J) || I.getRawSubclassOptionalData() != J.getRawSubclassOptionalData() || I.hasDbgRecords() || J.hasDbgRecords() || !notes(I, J)) return false;
+        for (unsigned k = 0; k < I.getNumOperands(); ++k)
+          if (!value(I.getOperand(k), J.getOperand(k))) return false;
+        if (auto *P = dyn_cast<PHINode>(&I))
+          for (unsigned k = 0; k < P->getNumIncomingValues(); ++k)
+            if (!value(P->getIncomingBlock(k), cast<PHINode>(J).getIncomingBlock(k))) return false;
+        if (I.isTerminator())
+          for (unsigned k = 0; k < I.getNumSuccessors(); ++k)
+            if (I.getNumSuccessors() != J.getNumSuccessors() || !value(I.getSuccessor(k), J.getSuccessor(k))) return false;
+        if (auto *C = dyn_cast<CallBase>(&I); C && C->getFunctionType() != cast<CallBase>(J).getFunctionType()) return false;
+        if (auto *C = dyn_cast<CallInst>(&I); C && C->getTailCallKind() != cast<CallInst>(J).getTailCallKind()) return false;
+        if (auto *L = dyn_cast<LandingPadInst>(&I); L && L->isCleanup() != cast<LandingPadInst>(J).isCleanup()) return false;
+      }
+    }
+    return true;
+  }
+};
+
 struct Merge {
   Code &old;
   const StringMap<bool> &changed;  // the linker names of the changed functions
@@ -152,6 +269,10 @@ struct Merge {
   ValueToValueMapTy map{};
   vector<GlobalValue *> todo; // definitions to take over
   vector<Function *> moved;
+  vector<string> edited; // the names of those with other code than before
+  DenseMap<Function *, Function *> before{};
+  DenseMap<Value *, Constant *> values{}; // the last ones of variables
+  SmallPtrSet<const Value *, 8> altered{};
 
   bool fail(const char *reason) { return why = reason, false; }
 
@@ -189,6 +310,7 @@ struct Merge {
       auto *D = new GlobalVariable(*S, V->getValueType(), V->isConstant(), V->isDeclaration() ? V->getLinkage() : GlobalValue::ExternalLinkage, nullptr, "", nullptr, V->getThreadLocalMode(), V->getAddressSpace());
       D->copyAttributesFrom(V);
       if (T) {
+        if (auto *X = dyn_cast<GlobalVariable>(T); X && X->hasInitializer() && isa<ConstantData>(X->getInitializer()) && X->getAlign() == D->getAlign() && X->isConstant() == D->isConstant()) values[D] = X->getInitializer();
         D->takeName(T), T->replaceAllUsesWith(D);
         if (auto *X = dyn_cast<GlobalVariable>(T)) X->eraseFromParent();
         else return fail("a variable that was a function");
@@ -235,6 +357,7 @@ struct Merge {
       if (!place_all(V)) return false;
       auto *T = cast<GlobalVariable>(static_cast<Value *>(map[V]));
       T->setInitializer(MapValue(V->getInitializer(), map));
+      if (values.lookup(T) != T->getInitializer()) altered.insert(T);
       same_group(T, V);
       return true;
     }
@@ -245,7 +368,16 @@ struct Merge {
     if (!place_all(F)) return false;
     for (auto &I : instructions(*F))
       if (!place_all(&I)) return false;
-    if (!T->isDeclaration()) T->deleteBody();
+    if (!T->isDeclaration()) {
+      auto *W = Function::Create(T->getFunctionType(), T->getLinkage(), T->getAddressSpace(), "", S);
+      W->copyAttributesFrom(T), W->setComdat(T->getComdat());
+      SmallVector<std::pair<unsigned, MDNode *>, 4> all;
+      T->getAllMetadata(all);
+      for (auto &[kind, note] : all) W->setMetadata(kind, note);
+      for (unsigned k = 0; k < T->arg_size(); ++k) T->getArg(k)->replaceAllUsesWith(W->getArg(k));
+      W->splice(W->begin(), T);
+      T->deleteBody(), before[T] = W;
+    }
     T->clearMetadata();
     SmallVector<std::pair<unsigned, MDNode *>, 4> notes;
     F->getAllMetadata(notes);
@@ -300,6 +432,15 @@ struct Merge {
       if (!take(G)) return false;
     }
     for (auto *F : moved) RemapFunction(*F, map, RF_IgnoreMissingLocals);
+    for (auto *F : moved)
+      if (Same same{altered}; !before.count(F) || !same.functions(*before[F], *F)) {
+        edited.push_back(F->getName().str());
+        if (!getenv("CWK_WHY")) continue;
+        errs() << "cwk: other code: " << F->getName() << (before.count(F) ? "\n" : ", which is new\n");
+        for (auto *I : same.last)
+          if (I) errs() << *I << "\n";
+      }
+    for (auto &[F, W] : before) W->eraseFromParent();
     map.clear();
     hold.reset();
     clean();

@@ -107,6 +107,7 @@ extern bool FoldingSetSparse; // patches/0002
 #ifndef CWK_SYSTEM_MALLOC
 #include "memory.h"
 #endif
+#include "changed.h"
 #include "coff.h"
 #include "join.h"
 #include "keep.h"
@@ -181,6 +182,7 @@ struct Shared {
   std::atomic<unsigned> part_size; // from twice as many instructions a file is cut into parts
   std::atomic<bool> spare;         // there are fewer files than threads
   std::atomic<bool> swapped;       // the layers have old function bodies of the headers in objdir/swapped
+  std::atomic<bool> lines_moved;   // and old line numbers of what comes after these
   sem_t slots; // how many more compilers may run, over all layers
   std::atomic<pid_t> running[max_layers][max_jobs]; // the compilers
   std::atomic<char> state[1]; // one for each file and unit
@@ -265,6 +267,7 @@ struct Layer {
   int64_t began = 0;
   vector<string> items; // what it includes, one #include argument each
   Paths headers;        // the files it was the first to read
+  Paths unsure;         // those of them that changed in the meantime, so that it can have either text
 };
 
 constexpr int restart = 100; // reply: this server does not fit the command
@@ -284,6 +287,7 @@ static struct {
   string out = "a.out", objdir = "cwk.o";
   vector<string> flags;
   vector<string> libraries;      // what the linker gets after the objects
+  vector<string> linker;         // how the driver of Clang runs the linker. An empty argument stands for the objects
   bool verbose = false, once = false, exact = false, optimised = false, passes_disabled = false;
   bool c = false;                // the files are C
   bool list_only = false;        // instead of a program, write the list of its objects to `out`
@@ -321,6 +325,7 @@ static struct {
   std::map<unsigned, LastObject> last_objects;         // files with a .was.o
   std::unordered_map<string, string> inlined_in_kept;  // the same for the objects in `kept`
   Paths swapped;          // headers with new function bodies that the layers do not have yet
+  std::set<unsigned> reading; // files that read these headers themselves
   std::set<unsigned> trying; // files of which nothing but functions changed, perhaps
   bool keep_order = false; // some items need others before them
   int generation = 0, listener = -1, client = -1;
@@ -412,6 +417,7 @@ static struct {
   llvm::StringMap<string> twins; // constructors and destructors that are the same as another one
   part::Object old;
   stored::Code code; // with optimization, instead of the old object
+  uint64_t code_id = 0;
   vector<string> touched; // functions in it that come from a changed header
   llvm::StringMap<bool> needed; // functions and variables that only this file can define
   bool other_errors = false; // errors outside of these functions
@@ -851,11 +857,13 @@ struct FindInlined : llvm::PassInfoMixin<FindInlined> {
   static bool isRequired() { return true; }
 };
 // With optimization that can be any function of which the module has the body.
+static std::set<string> local_names;
 static void find_inlined(const llvm::Module &M) {
   for (auto &F : M) {
     llvm::StringRef name = F.getName();
     if (F.isDeclaration() || F.hasExternalLinkage() || name.starts_with("_ZSt") || name.starts_with("_ZNSt") || name.starts_with("_ZNKSt") || name.starts_with("_ZN9__gnu_cxx") || name.starts_with("_mm")) continue;
     inlined_names.insert(name.str());
+    if (F.hasLocalLinkage()) local_names.insert(name.str());
   }
 }
 static void write_inlined(const string &path, bool add = false) {
@@ -921,9 +929,30 @@ static void time_passes(llvm::PassBuilder &PB) {
   PIC->registerBeforeAnalysisCallback([](llvm::StringRef name, llvm::Any) { pass_times->begin(("analysis " + name).str()); });
   PIC->registerAfterAnalysisCallback([](llvm::StringRef, llvm::Any) { pass_times->end(); });
 }
+static uint64_t code_id = 0; // of the code that this process keeps, 0 for none. The notes about the object have the same number.
+static changed::Recorder recorder;
+struct EndNotes : llvm::PassInfoMixin<EndNotes> {
+  llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &) { return recorder.end(M), llvm::PreservedAnalyses::all(); }
+  static bool isRequired() { return true; }
+};
+static void add_notes(llvm::PassBuilder &PB) {
+  using namespace llvm;
+  auto *PIC = PB.getPassInstrumentationCallbacks();
+  if (!PIC || !recorder.on) return;
+  PB.registerOptimizerLastEPCallback([](ModulePassManager &MPM, OptimizationLevel, ThinOrFullLTOPhase) { MPM.addPass(EndNotes()); });
+  auto inliner = [](StringRef pass) { return pass == "InlinerPass" || pass == "AlwaysInlinerPass"; };
+  PIC->registerBeforeNonSkippedPassCallback([inliner](StringRef pass, Any unit) {
+    if (inliner(pass)) recorder.inlining = true;
+    else if (pass == "IPSCCPPass" || pass == "GlobalOptPass")
+      if (auto *M = any_cast<const llvm::Module *>(&unit)) recorder.look(**M);
+  });
+  PIC->registerAfterPassCallback([inliner](StringRef pass, Any, const PreservedAnalyses &) { recorder.inlining &= !inliner(pass); });
+  PIC->registerAfterPassInvalidatedCallback([inliner](StringRef pass, const PreservedAnalyses &) { recorder.inlining &= !inliner(pass); });
+}
 static void add_passes(llvm::PassBuilder &PB) {
   using namespace llvm;
   if (!may_share()) return;
+  add_notes(PB);
   finishing = false;
   PB.registerPipelineEarlySimplificationEPCallback([](ModulePassManager &MPM, OptimizationLevel, ThinOrFullLTOPhase) { MPM.addPass(ShareCleanFunctions()); });
   PB.registerOptimizerEarlyEPCallback([&PB](ModulePassManager &MPM, OptimizationLevel level, ThinOrFullLTOPhase phase) {
@@ -981,7 +1010,7 @@ struct Parts {
     }
   }
   void save(unsigned file) {
-    for (size_t k = most; k < objects.size(); ++k) unlink(objects[k].c_str());
+    for (size_t k = most; k < objects.size(); ++k) unlink(objects[k].c_str()), unlink((objects[k] + ".why").c_str());
     if (objects.size() > most) objects.resize(most);
     string text;
     for (auto &o : objects) text += "O " + o + "\n";
@@ -990,12 +1019,24 @@ struct Parts {
     write_file(list(file), text.data(), text.size());
   }
   static void forget(unsigned file) {
-    for (auto &o : Parts(file).objects) unlink(o.c_str());
+    for (auto &o : Parts(file).objects) unlink(o.c_str()), unlink((o + ".why").c_str());
     unlink(list(file).c_str());
   }
 };
 static uint64_t *part_hashes = nullptr; // shared with the processes of the parts
 
+static bool only_changed = false; // the module has only the functions that an edit reaches
+// About how many instructions the optimiser has to deal with for this function, with those that it inlines.
+static size_t cost_of(const llvm::Function &F, std::unordered_map<const llvm::Function *, size_t> &known) {
+  if (auto it = known.find(&F); it != known.end()) return it->second;
+  size_t cost = known[&F] = F.getInstructionCount(); // also what a recursive call counts
+  for (auto &B : F)
+    for (auto &I : B)
+      if (auto *C = llvm::dyn_cast<llvm::CallBase>(&I))
+        if (auto *D = C->getCalledFunction(); D && !D->isDeclaration())
+          if (size_t more = cost_of(*D, known); more <= 400 || D->hasFnAttribute(llvm::Attribute::AlwaysInline)) cost += more;
+  return known[&F] = cost;
+}
 static vector<llvm::DenseSet<llvm::Function *>> cut(llvm::Module &M) {
   using namespace llvm;
   const unsigned size = getenv("CWK_PART") ? atoi(getenv("CWK_PART")) : g.shared->part_size.load();
@@ -1031,6 +1072,21 @@ static vector<llvm::DenseSet<llvm::Function *>> cut(llvm::Module &M) {
   DenseSet<const GlobalObject *> aliased;
   for (auto &A : M.aliases()) aliased.insert(A.getAliaseeObject());
   auto fixed = [&](Function *F) { return aliased.count(F) || (F->getComdat() && F->getComdat()->getName() != F->getName()); };
+  if (only_changed) { // nothing keeps these parts, so they can be even
+    std::unordered_map<const Function *, size_t> costs;
+    vector<size_t> load(n);
+    vector<std::pair<size_t, Function *>> order;
+    for (auto *F : functions)
+      if (fixed(F)) parts[0].insert(F), load[0] += cost_of(*F, costs);
+      else order.push_back({cost_of(*F, costs), F});
+    std::stable_sort(order.begin(), order.end(), [](auto &a, auto &b) { return a.first > b.first; });
+    for (auto &[cost, F] : order) {
+      const size_t least = std::min_element(load.begin(), load.end()) - load.begin();
+      parts[least].insert(F), load[least] += cost;
+    }
+    erase_if(parts, [](auto &p) { return p.empty(); });
+    return parts;
+  }
   // As in the last build, unless a part has become much larger than the others.
   Parts known(g.file);
   vector<string> &begins = known.begins[n];
@@ -1116,6 +1172,7 @@ static void keep_part(llvm::Module &M, const llvm::DenseSet<llvm::Function *> &m
 }
 
 static bool emit(llvm::Module &M, const string &path);
+static bool emit_changed(llvm::Module &M, const string &path);
 
 // Whether the object of an earlier build still fits. Which file has a small function is settled during the passes, so an
 // object can lack one that belongs to this file now.
@@ -1151,7 +1208,7 @@ static bool emit_parts(llvm::Module &M, const string &path, const vector<llvm::D
   for (size_t k = 0; k < parts.size(); ++k) command.push_back(path + ".p" + std::to_string(k));
   fflush(nullptr);
   in_parts = true;
-  static const bool reuse = !getenv("CWK_NO_REUSE");
+  static const bool reuse = !only_changed && !getenv("CWK_NO_REUSE");
   Parts known(g.file);
   part_hashes = static_cast<uint64_t *>(mmap(nullptr, sizeof(uint64_t) * max_shares, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
   const double began = now();
@@ -1169,9 +1226,12 @@ static bool emit_parts(llvm::Module &M, const string &path, const vector<llvm::D
     if (reuse && part_hashes != MAP_FAILED) {
       kept = Parts::name(g.file, part_hashes[part] = hash_part(M));
       made = std::find(known.objects.begin(), known.objects.end(), kept) != known.objects.end() && still_fits(M, kept) && !link(kept.c_str(), command[4 + part].c_str());
+      if (unlink((command[4 + part] + ".why").c_str()), made && code_id) made = !link((kept + ".why").c_str(), (command[4 + part] + ".why").c_str());
+      if (!made) unlink(command[4 + part].c_str());
     }
     const bool old = made;
-    if (!made && (made = emit(M, command[4 + part])) && !kept.empty()) unlink(kept.c_str()), void(link(command[4 + part].c_str(), kept.c_str()));
+    if (!made && (made = emit(M, command[4 + part])) && !kept.empty())
+      for (const char *kind : {"", ".why"}) unlink((kept + kind).c_str()), void(link((command[4 + part] + kind).c_str(), (kept + kind).c_str()));
     if (g.verbose) fprintf(stderr, "cwk: part %zu %s, %.3f s after the front end\n", part, old ? "is the same" : "is new", now() - began);
     if (k < parts.size()) {
       if (pass_times) pass_times->write();
@@ -1203,7 +1263,14 @@ static bool emit_parts(llvm::Module &M, const string &path, const vector<llvm::D
     while (child > 0 && waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     ok = child > 0 && WIFEXITED(status) && !WEXITSTATUS(status);
   }
-  for (size_t k = 4; k < command.size(); ++k) unlink(command[k].c_str());
+  if (code_id && ok) {
+    changed::Notes all;
+    bool complete = true;
+    for (size_t k = 4; k < command.size(); ++k) complete &= all.add(read_file(command[k] + ".why"));
+    const string text = all.text();
+    if (complete) write_file(path + ".why", text.data(), text.size());
+  }
+  for (size_t k = 4; k < command.size(); ++k) unlink(command[k].c_str()), unlink((command[k] + ".why").c_str());
   if (reuse && ok && part_hashes != MAP_FAILED) {
     vector<string> now;
     for (size_t k = 0; k < parts.size(); ++k) now.push_back(Parts::name(g.file, part_hashes[k]));
@@ -1221,22 +1288,29 @@ static uint64_t text_key(llvm::StringRef text) { return llvm::xxh3_64bits(text) 
 static pid_t keeper = 0;
 static void keep_code(const llvm::Module &M) {
   static const size_t least = getenv("CWK_KEEP_CODE") ? atoi(getenv("CWK_KEEP_CODE")) : 500; // instructions
-  unlink(object(g.file, ".bc").c_str()); // whatever happens now, it is not the code of the next object
   if (!may_share() || share.on || M.debug_compile_units_begin() != M.debug_compile_units_end()) return;
   size_t size = 0;
   for (auto &F : M) size += F.getInstructionCount();
   if (size < least) return;
+  code_id = llvm::xxh3_64bits(std::to_string(now()) + "." + std::to_string(getpid())) | 1;
   const bool aside = g.shared->spare;
   if (aside && (fflush(nullptr), keeper = fork())) return;
-  string code = stored::bitcode(M), path = object(g.file, ".bc");
+  string code = stored::bitcode(M), path = object(g.file, ".new.bc");
   const uint64_t key = text_key(g.ci->getSourceManager().getBufferData(g.first));
+  code.append(reinterpret_cast<const char *>(&code_id), sizeof code_id);
   code.append(reinterpret_cast<const char *>(&key), sizeof key);
-  const bool ok = write_file(path + ".new", code.data(), code.size()) && !rename((path + ".new").c_str(), path.c_str());
+  const bool ok = write_file(path, code.data(), code.size());
   if (aside) _exit(!ok);
+  if (!ok) unlink(path.c_str());
 }
-static void end_keeping() {
+// The code takes the place of the old one together with the object.
+static void end_keeping(bool ok) {
+  int status = 0;
   if (keeper > 0)
-    while (waitpid(keeper, nullptr, 0) < 0 && errno == EINTR) {}
+    while (waitpid(keeper, &status, 0) < 0 && errno == EINTR) {}
+  const string made = object(g.file, ".new.bc"), path = object(g.file, ".bc");
+  if (!ok) return void(unlink(made.c_str()));
+  if (!code_id || status || rename(made.c_str(), path.c_str())) unlink(made.c_str()), unlink(path.c_str());
 }
 
 static bool emit(llvm::Module &M, const string &path) {
@@ -1249,7 +1323,9 @@ static bool emit(llvm::Module &M, const string &path) {
     separate_groups(M);
     share_large_functions(M);
     find_inlined(M);
-    write_inlined(::object(g.file, ".in"));
+    write_inlined(::object(g.file, ".new.in"));
+    if (code_id) g.ci->getCodeGenOpts().FunctionSections = true; // so that a function can leave the object
+    if (changes.on && code_id && emit_changed(M, path)) return true;
     if (auto parts = cut(M); !parts.empty()) return emit_parts(M, path, parts);
   }
   std::string err;
@@ -1279,9 +1355,97 @@ static bool emit(llvm::Module &M, const string &path) {
   // The way of Clang itself, so that every code generation option is the one Clang would use.
   auto OS = std::make_unique<raw_fd_ostream>(path, *new std::error_code);
   if (OS->has_error()) return false;
+  if (code_id) recorder.begin(M), M.getContext().setDiagnosticHandler(std::make_unique<changed::Watch>(recorder));
   emitBackendOutput(*g.ci, g.ci->getCodeGenOpts(), g.ci->getTarget().getDataLayoutString(), &M, Backend_EmitObj,
                     g.ci->getVirtualFileSystemPtr(), std::move(OS));
+  if (const string text = recorder.notes.text(); code_id) write_file(path + ".why", text.data(), text.size());
   return !g.ci->getDiagnostics().hasErrorOccurred();
+}
+
+// The first line of the notes tells which object and which kept code they are about.
+static string notes_key(const string &object, uint64_t code) { return std::to_string(llvm::xxh3_64bits(object)) + " " + std::to_string(code); }
+static void finish_notes(const string &made) {
+  const string path = object(g.file, ".why"), text = read_file(made + ".why");
+  unlink((made + ".why").c_str()), unlink(path.c_str());
+  if (!code_id || text.empty()) return;
+  const string all = notes_key(read_file(made), code_id) + "\n" + text;
+  write_file(path, all.data(), all.size());
+  // Until now, any function of the module could be inside of another one. The local ones stay in the list, as the optimizer
+  // knows more about them.
+  changed::Notes notes;
+  if (!notes.add(text)) return;
+  std::set<string> inside;
+  for (auto &name : inlined_names)
+    if (auto *e = notes.find(name); local_names.count(name) || (e && !e->inside_of.empty())) inside.insert(name);
+  inlined_names = std::move(inside);
+  write_inlined(object(g.file, ".new.in"));
+}
+
+// Optimizes only what the edit can change, and puts it into the last object (see changed.h).
+static vector<string> edited; // the functions with new code
+static vector<double> steps;  // processor time after each step
+static bool emit_changed(llvm::Module &M, const string &path) {
+  using namespace llvm;
+  static const bool off = getenv("CWK_WHOLE_PASSES");
+  const double t = now();
+  auto no = [&](const char *why) {
+    if (g.verbose) fprintf(stderr, "cwk: every function: %s: %s\n", why, g.files[g.file].path.c_str());
+    return false;
+  };
+  const string last = read_file(::object(g.file)), text = read_file(::object(g.file, ".why"));
+  if (off || text.empty()) return no("no notes");
+  auto [key, rest] = StringRef(text).split('\n');
+  if (key != notes_key(last, changes.code_id)) return no("notes about another object");
+  changed::Notes before;
+  changed::Object old;
+  if (!before.add(rest) || !old.read(last)) return no("the last object");
+  changed::Plan plan{M, before, old, joining::shared_mark + std::to_string(g.file), std::to_string(code_id), 60};
+  static const bool explain = getenv("CWK_WHY");
+  if (explain) plan.because = new StringMap<string>;
+  const bool possible = plan.run(edited);
+  if (explain)
+    for (auto &b : *plan.because) fprintf(stderr, "cwk: %s <- %s\n", b.first().str().c_str(), b.second.c_str());
+  if (!possible) return no(plan.why);
+  // From here on, the module is no longer complete.
+  steps.push_back(PassTimes::cpu());
+  only_changed = in_parts = true;
+  plan.reduce();
+  DenseSet<Function *> used;
+  size_t size = 0;
+  reach(M, [&](Function &F) { used.insert(&F); });
+  drop_unused(M, used);
+  for (auto *F : plan.again) size += F->getInstructionCount();
+  if (g.verbose) fprintf(stderr, "cwk: %zu functions again, %zu instructions, %zu to inline, %.3f s: %s\n", plan.again.size(), size, M.getInstructionCount() - size, now() - t, g.files[g.file].path.c_str());
+  if (getenv("CWK_VERIFY") && verifyModule(M, &errs())) whole_file("a part that is not valid");
+  const string part = path + ".again";
+  vector<string> objects;
+  StringSet<> &replaced = plan.gone;
+  if (!plan.again.empty()) {
+    auto parts = cut(M);
+    if (!(parts.empty() ? emit(M, part) : emit_parts(M, part, parts))) return whole_file("a part that does not compile"), false;
+    steps.push_back(PassTimes::cpu());
+    objects.push_back(read_file(part));
+    joining::Part made{objects[0]};
+    if (!made.open()) whole_file("the new object");
+    for (unsigned k = 1; k < made.symbol_count; ++k)
+      if (auto &y = made.symbols[k]; y.getType() == ELF::STT_FUNC && y.st_shndx != ELF::SHN_UNDEF && y.getBinding() != ELF::STB_LOCAL)
+        if (StringRef name = made.text + y.st_name; !joining::is_copy(name)) replaced.insert(joining::base(name));
+  }
+  objects.push_back(last);
+  string all;
+  if (plan.again.empty() && replaced.empty()) all = last;
+  else if (!joining::objects(objects, all, &replaced)) whole_file("the last object does not take the new code");
+  changed::Notes after;
+  after.add(rest, [&](StringRef name) { return replaced.contains(name); });
+  if (!plan.again.empty()) after.add(read_file(part + ".why"));
+  const string notes = after.text();
+  write_file(path + ".why", notes.data(), notes.size());
+  unlink(part.c_str()), unlink((part + ".why").c_str());
+  steps.push_back(PassTimes::cpu());
+  if (g.verbose && steps.size() == 5)
+    fprintf(stderr, "cwk: front end %.0f ms, merge %.0f, plan %.0f, passes %.0f, join %.0f: %s\n", steps[0] * 1e3, (steps[1] - steps[0]) * 1e3, (steps[2] - steps[1]) * 1e3, (steps[3] - steps[2]) * 1e3,
+            (steps[4] - steps[3]) * 1e3, g.files[g.file].path.c_str());
+  return write_file(path, all.data(), all.size());
 }
 
 // Writes the files that this one includes or uses. The server adds what those include.
@@ -1499,6 +1663,13 @@ struct TemplateTimes : TemplateInstantiationCallback {
 };
 static TemplateTimes *template_times = nullptr;
 
+// Clang has no public way to tell whether the parser has read ahead. An explicit instantiation may name a private member.
+template <auto Member> struct Private {
+  friend bool has_read_ahead(const Preprocessor &PP) { return (PP.*Member)(); }
+};
+template struct Private<&Preprocessor::InCachingLexMode>;
+bool has_read_ahead(const Preprocessor &PP);
+
 // Functions that are used only by skipped ones would look unused.
 static void ignore_unused() {
   auto &D = g.ci->getDiagnostics();
@@ -1575,7 +1746,10 @@ struct NewBodies {
     static const char *last = "cwk_end_of_a_new_body";
     const string text = "#line " + std::to_string(1 + llvm::StringRef(H.now).take_front(is.begin).count('\n')) + " \"" + H.path + "\"\n" + body + "\n" + last + "\n";
     FileID file = SM.createFileID(llvm::MemoryBuffer::getMemBufferCopy(text, H.path), SrcMgr::C_User, 0, 0, at);
-    if (!PP.getCurrentLexer() || PP.EnterSourceFile(file, nullptr, at)) stale_layer("no way to read a new body");
+    const bool ahead = has_read_ahead(PP);
+    if (ahead) PP.RemoveTopOfLexerStack(); // what the parser has read ahead stays for later
+    if (!PP.getCurrentLexer()) stale_layer(ahead ? "a macro that the parser has read in part" : "no place to read a new body");
+    if (PP.EnterSourceFile(file, nullptr, at)) stale_layer("a new body without a file");
     CachedTokens tokens;
     for (Token t;;) {
       PP.Lex(t);
@@ -1586,6 +1760,7 @@ struct NewBodies {
       tokens.push_back(t);
     }
     PP.RemoveTopOfLexerStack();
+    if (ahead) PP.EnableBacktrackAtThisPos(), PP.CommitBacktrackedTokens(); // this puts it in front again
     if (tokens.empty() || !tokens.back().is(tok::r_brace) || g.ci->getDiagnostics().hasErrorOccurred()) stale_layer("a new body that is not complete");
     tokens.front().setFlagValue(Token::StartOfLine, false);
     made.insert(file);
@@ -1662,6 +1837,8 @@ struct NewBodies {
       auto hunks = part::compare(H.now, H.old, g.ci->getLangOpts());
       if (!hunks) stale_layer("a preprocessor line in a header");
       H.hunks = *hunks, H.done.resize(hunks->size());
+      for (auto &h : *hunks)
+        if (llvm::StringRef(H.now).slice(h.begin, h.end).count('\n') != H.old.slice(h.old_begin, h.old_end).count('\n')) g.shared->lines_moved = true;
       headers[file] = std::move(H);
     }
     vector<std::pair<FunctionDecl *, LateParsedTemplate *>> late;
@@ -1675,6 +1852,13 @@ struct NewBodies {
     find(g.ci->getASTContext().getTranslationUnitDecl(), parsed);
     for (auto *F : parsed)
       if (auto *H = changed(F, was, is)) unparse(F, *H, was, is);
+    // The server only asks for this if nothing else changed since it read the header. A layer can have an older text.
+    for (auto &[file, H] : headers)
+      for (size_t k = 0; k < H.hunks.size(); ++k) {
+        auto &h = H.hunks[k];
+        if (H.done[k] || (part::tokens(H.old.slice(h.old_begin, h.old_end), g.ci->getLangOpts()).empty() && part::tokens(llvm::StringRef(H.now).slice(h.begin, h.end), g.ci->getLangOpts()).empty())) continue;
+        stale_layer("a change that is in no function");
+      }
   }
   // Everything that the new code defines has to have its new body.
   void check(const FunctionDecl *F) {
@@ -1690,7 +1874,7 @@ struct NewBodies {
 
 // If the server asks for a part of the file, finds the places that changed.
 static void find_changed_functions(SourceManager &SM) {
-  if (g.shared->state[g.unit] != Asked) return;
+  if (g.shared->state[g.unit] != Asked) return new_bodies.run();
   changes.text = SM.getBufferData(g.first);
   changes.base = read_file(object(g.file, ".text"));
   auto hunks = part::compare(changes.base, changes.text, g.ci->getLangOpts());
@@ -1704,7 +1888,11 @@ static void find_changed_functions(SourceManager &SM) {
   if (g.optimised) {
     string kept = read_file(object(g.file, ".bc"));
     uint64_t key = 0;
-    if (kept.size() > sizeof key) memcpy(&key, kept.data() + kept.size() - sizeof key, sizeof key), kept.resize(kept.size() - sizeof key);
+    if (kept.size() > 2 * sizeof key) {
+      memcpy(&key, kept.data() + kept.size() - sizeof key, sizeof key);
+      memcpy(&changes.code_id, kept.data() + kept.size() - 2 * sizeof key, sizeof key);
+      kept.resize(kept.size() - 2 * sizeof key);
+    }
     if (key != text_key(changes.base)) return give_up("no kept code");
     if (!changes.code.read(std::move(kept), *g.context)) return give_up("the kept code");
     if (const auto touched = stored::Touched::read(read_file(g.objdir + "/touched")); !touched.empty())
@@ -1724,7 +1912,7 @@ static void find_changed_functions(SourceManager &SM) {
       if (kind == tok::raw_identifier && known.find(word) == known.end() && !llvm::StringRef(changes.base).contains(word)) changes.fresh.insert(word.str());
   }
   g.shared->state[g.unit] = Whole; // should this compiler crash
-  if (g.optimised) new_bodies.run();
+  new_bodies.run();
   ignore_unused();
 }
 
@@ -1821,7 +2009,7 @@ struct StepHandler : PragmaHandler {
     PP.getHeaderSearchInfo().getFileInfo(*F);
     PP.markIncluded(*F);
     g.first = PP.getSourceManager().createFileID(*F, L, SrcMgr::C_User);
-    if (share.on) share.size = PP.getSourceManager().getBufferData(g.first).size() + 1, ignore_unused();
+    if (share.on) share.size = PP.getSourceManager().getBufferData(g.first).size() + 1, new_bodies.run(), ignore_unused();
     else find_changed_functions(PP.getSourceManager());
     DelayInlineBodies = false; // what the file defines itself, it mostly needs
     if (getenv("CWK_TEMPLATE_TIMES")) {
@@ -2083,7 +2271,7 @@ struct ChangesConsumer : MultiplexConsumer {
     if (auto &options = g.ci->getCodeGenOpts(); g.optimised) g.passes_disabled = options.DisableLLVMPasses, options.DisableLLVMPasses = true;
     MultiplexConsumer::HandleTranslationUnit(C);
     if (g.ci->getDiagnostics().hasErrorOccurred() || !generator->GetModule()) return;
-    if (changes.on && g.optimised)
+    if (!new_bodies.headers.empty())
       for (auto &F : *generator->GetModule())
         if (!F.isDeclaration()) new_bodies.check(dyn_cast_or_null<FunctionDecl>(generator->GetDeclForMangledName(F.getName())));
     if (changes.on)
@@ -2257,11 +2445,13 @@ static void use_large_pages_for_code() {
   if (changes.on && g.optimised) {
     if (!ok && !changes.other_errors) g.shared->state[g.unit] = Failed, fflush(nullptr), _exit(1);
     const double t = now();
+    steps.push_back(PassTimes::cpu());
     std::unique_ptr<llvm::Module> M = act.takeModule();
     if (!ok || !M) whole_file("an error elsewhere");
     stored::Merge merge{changes.code, changes.names, changes.twins, changes.needed};
     if (!merge.run(*M)) whole_file(merge.why);
-    if (g.verbose) fprintf(stderr, "cwk: %zu new functions in the kept code in %.3f s\n", merge.moved.size(), now() - t);
+    edited = merge.edited, steps.push_back(PassTimes::cpu());
+    if (g.verbose) fprintf(stderr, "cwk: %zu new functions in the kept code in %.3f s, %zu as before\n", merge.moved.size(), now() - t, merge.moved.size() - edited.size());
   } else if (changes.on) {
     if (!ok && !changes.other_errors) g.shared->state[g.unit] = Failed, fflush(nullptr), _exit(1);
     std::unique_ptr<llvm::Module> M = act.takeModule();
@@ -2290,24 +2480,34 @@ static void use_large_pages_for_code() {
   if (ok) {
     std::unique_ptr<llvm::Module> M = changes.on ? std::move(changes.code.M) : act.takeModule();
     string made = object(g.file, ".new"), path = object(g.file);
-    if (M && !g.optimised) write_inlined(object(g.file, ".in"));
+    if (M && !g.optimised) write_inlined(object(g.file, ".new.in"));
     ok = M && emit(*M, made) && (changes.on || write_deps(CI.getSourceManager()));
-    end_keeping();
+    if (g.optimised && ok) finish_notes(made);
+    if (g.optimised) end_keeping(ok);
     if (pass_times) pass_times->write();
     M.release();
     string text = object(g.file, ".text"), new_text = text + ".new";
     auto &SM = CI.getSourceManager();
     llvm::StringRef used = SM.getBufferData(g.first);
     ok = ok && write_file(new_text, used.data(), used.size());
+    // The list of inlined functions belongs to the object. This compiler can be stopped at any time, and the last object
+    // then needs the last list.
+    auto put_list = [] {
+      const string list = object(g.file, ".in");
+      if (rename(object(g.file, ".new.in").c_str(), list.c_str())) unlink(list.c_str());
+    };
+    if (!ok) unlink(object(g.file, ".new.in").c_str());
     if (ok && changes.on) {
+      put_list();
       ok = !rename(new_text.c_str(), text.c_str()) && !rename(made.c_str(), path.c_str());
       if (ok) g.shared->state[g.unit] = Kept;
     } else if (ok && read_file(made) == read_file(path)) {
-      unlink(made.c_str());
+      unlink(made.c_str()), put_list();
       ok = !rename(new_text.c_str(), text.c_str());
       if (ok) g.shared->state[g.unit] = Same;
     } else if (ok) {
       g.shared->state[g.unit] = Replacing;
+      put_list();
       ok = !rename(new_text.c_str(), text.c_str()) && !rename(made.c_str(), path.c_str());
       if (ok) g.shared->state[g.unit] = Done;
     }
@@ -2435,22 +2635,20 @@ static void loaded() {
     return load_next();
   }
   std::ifstream info(g.objdir + "/layer");
-  bool stale = false;
   for (string kind, a, b; std::getline(info, kind, '\t');) {
     if (kind == "H") {
       std::getline(info, a);
       l.headers.insert(a);
       Stamp s = stamp(a);
       auto [it, fresh] = g.stamps.emplace(a, s);
-      if (!fresh && it->second != s) stale = true;    // the next look for changes deals with it
-      if (s.time >= l.began) it->second = {}, stale = true;
+      if (!fresh && it->second != s) l.unsure.insert(a); // the next look for changes deals with it
+      if (s.time >= l.began) it->second = {}, l.unsure.insert(a);
       continue;
     }
     std::getline(info, a, '\t'), std::getline(info, b);
     if (kind == "I") g.item_path[a] = b;
     else g.graph[a].push_back(b);
   }
-  (void)stale;
   l.ready = true;
   if (g.verbose) fprintf(stderr, "cwk: layer %d: %zu items, %zu files, %.3f s\n", i, l.items.size(), l.headers.size(), (clock_ns() - l.began) * 1e-9);
   if (l.bodies) send(g.pipes[i][0], "M", 1); // files start from here that cannot use the layers above
@@ -2508,6 +2706,20 @@ static void replace_layers(const Paths &changed) {
     auto at = late_popular ? std::find_if(g.groups.begin(), g.groups.end(), [](auto &x) { return !x.popular; }) : g.groups.end();
     g.groups.insert(at, {late, late_popular});
   }
+}
+
+// A layer that is still loading can have read a header before it changed. Nothing is known about its headers yet.
+static void restart_loading(const Paths &changed) {
+  if (!loading() || g.layers.back().bodies) return;
+  auto elsewhere = [](const string &c) { // a source file that nobody includes, or a header of a layer below
+    return std::any_of(g.layers.begin(), g.layers.end(), [&](auto &l) { return l.headers.count(c); }) ||
+           (std::any_of(g.files.begin(), g.files.end(), [&](auto &f) { return f.path == c; }) && std::none_of(g.files.begin(), g.files.end(), [&](auto &f) { return f.path != c && f.deps.count(c); }));
+  };
+  if (std::all_of(changed.begin(), changed.end(), elsewhere)) return;
+  const vector<string> items = g.layers.back().items;
+  const bool popular = g.layers.back().popular;
+  drop_layers(g.layers.size() - 1);
+  g.groups.insert(g.groups.begin(), {items, popular});
 }
 
 // The layers read the headers of which they only had new function bodies.
@@ -2897,10 +3109,10 @@ static bool has_any(const Layer &l, const Paths &headers) {
 // The last ready layer without a header that the file avoids.
 static int layer_for(const File &f) {
   int best = 0;
-  const bool whole = !g.swapped.empty() && !g.trying.count(&f - g.files.data()); // it cannot use old function bodies
+  const bool itself = !g.swapped.empty() && g.reading.count(&f - g.files.data());
   for (int i = 1; i < int(g.layers.size()) && g.layers[i].ready; ++i) {
     auto &items = g.layers[i].items;
-    if (whole && has_any(g.layers[i], g.swapped)) break;
+    if (itself && has_any(g.layers[i], g.swapped)) break;
     if (!f.avoid.empty() && std::any_of(items.begin(), items.end(), [&](auto &x) { return f.avoid.count(x); })) break;
     best = i;
   }
@@ -3048,18 +3260,50 @@ static vector<string> target_flags() {
     auto any = [&](auto... prefix) { return (f.starts_with(prefix) || ...); };
     if ((f == "-target" || f == "--sysroot" || f == "--gcc-toolchain" || f == "-B") && i + 1 < g.flags.size())
       chosen.push_back(g.flags[i]), chosen.push_back(g.flags[++i]);
-    else if (any("--target=", "--sysroot=", "--gcc-toolchain=", "--gcc-install-dir=", "--gcc-triple=", "-B", "-m", "-static", "-stdlib=", "-rtlib=", "-unwindlib="))
+    else if (any("--target=", "--sysroot=", "--gcc-toolchain=", "--gcc-install-dir=", "--gcc-triple=", "-B", "-m", "-static", "-stdlib=", "-rtlib=", "-unwindlib=",
+                 "-fsanitize", "-fno-sanitize", "-fopenmp", "-fprofile", "-nostd", "-nodefaultlibs", "-nostartfiles") ||
+             f == "-shared" || f == "-pie" || f == "-no-pie" || f == "-rdynamic" || f == "--coverage")
       chosen.push_back(g.flags[i]);
   }
   return chosen;
 }
 
-static bool link_program() {
-  // A copy of the program may be running, so the new one replaces the file instead of its content.
-  string made = g.out + ".new";
-  vector<string> cmd = {CWK_CLANG, g.windows ? "-fuse-ld=lld" : "-fuse-ld=mold", "-Qunused-arguments", "-pthread", "-o", made}; // mold writes ELF only
+// A copy of the program may be running, so the new one replaces the file instead of its content.
+static string new_program() { return g.out + ".new"; }
+
+static vector<string> driver() {
+  vector<string> cmd = {CWK_CLANG, g.windows ? "-fuse-ld=lld" : "-fuse-ld=mold", "-Qunused-arguments", "-pthread", "-o", new_program()}; // mold writes ELF only
   for (auto &f : target_flags()) cmd.push_back(f);
   if (g.c) cmd.insert(cmd.begin() + 1, "--driver-mode=gcc");
+  return cmd;
+}
+
+// The driver of Clang takes a good part of the time that a small program needs to link. It always runs the linker in the
+// same way, so the server asks once and then runs the linker itself.
+static void learn_linker() {
+  if (!g.linker.empty() || !g.linked || g.windows || g.list_only || g.once || getenv("CWK_DRIVER")) return;
+  vector<string> cmd = driver();
+  const string some = object(0), log = g.objdir + "/linker";
+  cmd.insert(cmd.begin() + 1, "-###"), cmd.push_back(some);
+  cmd.insert(cmd.end(), g.libraries.begin(), g.libraries.end());
+  if (!wait_ok(run(cmd, log))) return;
+  const string text = read_file(log);
+  llvm::StringRef line = llvm::StringRef(text).rtrim();
+  line = line.substr(line.rfind('\n') + 1);
+  vector<string> found;
+  unsigned objects = 0;
+  for (size_t at = line.find('"'); at != llvm::StringRef::npos; at = line.find('"', at + 1)) {
+    string arg;
+    for (++at; at < line.size() && line[at] != '"'; ++at) arg += line[line[at] == '\\' && at + 1 < line.size() ? ++at : at];
+    if (arg == some) arg.clear(), ++objects;
+    found.push_back(arg);
+  }
+  if (objects == 1 && std::count(found.begin(), found.end(), "") == 1 && found.size() > 4 && llvm::StringRef(found[0]).ends_with("mold")) g.linker = found;
+}
+
+static bool link_program() {
+  const string made = new_program();
+  vector<string> cmd = driver();
   const size_t first = cmd.size();
   for (unsigned i = 0; i < g.files.size(); ++i)
     if (g.files[i].part == File::Made) cmd.push_back(object(i, ".old.o")), cmd.push_back(object(i, ".part.o"));
@@ -3074,6 +3318,16 @@ static bool link_program() {
   if (!g.c_part.empty()) {
     std::ifstream list(c_objects());
     for (string l; std::getline(list, l);) cmd.push_back(l);
+  }
+  if (!g.linker.empty()) {
+    vector<string> direct = g.linker;
+    auto at = direct.erase(std::find(direct.begin(), direct.end(), ""));
+    direct.insert(at, cmd.begin() + first, cmd.end());
+    if (wait_ok(run(direct, g.objdir + "/link.log"))) {
+      if (const string warnings = any_part() || !g.kept.empty() ? "" : read_file(g.objdir + "/link.log"); !warnings.empty()) fputs(warnings.c_str(), stderr);
+      return !rename(made.c_str(), g.out.c_str());
+    }
+    g.linker.clear(); // the driver may do it differently now, and its messages count
   }
   cmd.insert(cmd.end(), g.libraries.begin(), g.libraries.end());
   // If a program with parts of files does not link, whole files follow, and only their messages count.
@@ -3309,17 +3563,19 @@ static void drop_stale_claims() {
 }
 
 // The objects of the files that compile again, for functions that they do not have afterwards.
+constexpr std::pair<const char *, const char *> last_kinds[] = {{".o", ".was.o"}, {".why", ".was.why"}, {".bc", ".was.bc"}};
 static void save_last_objects(const vector<unsigned> &files) {
   if (!g.optimised || g.windows || !g.symbols_known) return;
   for (unsigned i : files)
     if (i < g.files.size() && !g.last_objects.count(i)) {
       const File &f = g.files[i];
       g.last_objects[i] = {read_file(object(i, ".in")), f.part, f.fresh, f.base, f.cut};
-      unlink(object(i, ".was.o").c_str()), void(link(object(i).c_str(), object(i, ".was.o").c_str()));
+      for (auto [kind, was] : last_kinds) unlink(object(i, was).c_str()), void(link(object(i, kind).c_str(), object(i, was).c_str()));
     }
 }
 static void drop_last_objects() {
-  for (auto &l : std::exchange(g.last_objects, {})) unlink(object(l.first, ".was.o").c_str());
+  for (auto &l : std::exchange(g.last_objects, {}))
+    for (auto [kind, was] : last_kinds) unlink(object(l.first, was).c_str());
 }
 // A compiler that was stopped may have claimed functions that files which did finish rely on, or a file has left a function
 // to it. These files get their last objects back, which are as right as before, until every function has a file again.
@@ -3336,6 +3592,8 @@ static unsigned take_back(std::set<unsigned> finished) {
         if (!finished.erase(i)) continue;
         auto &l = g.last_objects[i];
         if (rename(object(i, ".was.o").c_str(), object(i).c_str())) continue;
+        for (auto [kind, was] : last_kinds) // the code and the notes go with the object
+          if (string(kind) != ".o" && rename(object(i, was).c_str(), object(i, kind).c_str())) unlink(object(i, kind).c_str());
         if (l.inlined.empty()) unlink(object(i, ".in").c_str());
         else write_file(object(i, ".in"), l.inlined.data(), l.inlined.size());
         File &f = g.files[i];
@@ -3347,6 +3605,36 @@ static unsigned take_back(std::set<unsigned> finished) {
   return had - finished.size();
 }
 
+// Finds the functions of an object that have something inside that the edit reaches. Returns false if it can be any of them.
+static bool out_of_date(unsigned i, const string &inlined, std::set<string> &found) {
+  auto reached = [](llvm::StringRef name) {
+    vector<NameIndex::Id> names;
+    g.names_of.names_in(name, names);
+    return g.reach.contains(names);
+  };
+  if (g.reach.vague) return false;
+  const string data = read_file(object(i, ".was.o")), text = read_file(object(i, ".was.why"));
+  auto [key, rest] = llvm::StringRef(text).split('\n');
+  changed::Notes notes;
+  if (text.empty() || !key.starts_with(std::to_string(llvm::xxh3_64bits(data)) + " ") || !notes.add(rest)) {
+    for (llvm::StringRef all = inlined, name; !all.empty();)
+      if (std::tie(name, all) = all.split('\n'); reached(name)) return false;
+    return true;
+  }
+  vector<unsigned> todo;
+  for (unsigned n = 0; n < notes.names.size(); ++n) {
+    if (!reached(notes.names[n])) continue;
+    if (notes.entries[n].flags || !notes.entries[n].unused.empty()) return false;
+    todo.push_back(n);
+  }
+  for (llvm::DenseSet<unsigned> seen(todo.begin(), todo.end()); !todo.empty();) {
+    const unsigned n = todo.back();
+    todo.pop_back(), found.insert(notes.names[n].str());
+    for (unsigned f : notes.entries[n].inside_of)
+      if (seen.insert(f).second) todo.push_back(f);
+  }
+  return true;
+}
 // Functions that a file no longer has, and that others need, can come from its last object (keep.h).
 static void keep_lost() {
   std::map<unsigned, std::set<string>> all;
@@ -3366,6 +3654,16 @@ static void keep_lost() {
   static unsigned made = 0;
   for (auto &[i, names] : all) {
     string out, path;
+    std::set<string> old;
+    const bool known = out_of_date(i, g.last_objects[i].inlined, old);
+    if (g.verbose && getenv("CWK_WHY"))
+      for (auto &name : names) {
+        auto *o = g.claims.find(Claims::key(name), false);
+        fprintf(stderr, "cwk: %s was in %u, claimed by %d%s, %s\n", name.c_str(), i, o ? int(Claims::file(*o)) - 1 : -2, o && *o & Claims::wanted ? ", wanted" : "", !known ? "may be old" : old.count(name) ? "is old" : "stays");
+      }
+    if (!known) continue;
+    std::erase_if(names, [&](auto &name) { return old.count(name); });
+    if (names.empty()) continue;
     while (path.empty() || !access(path.c_str(), F_OK)) path = object(i, (".keep" + std::to_string(made++) + ".o").c_str());
     auto elsewhere = [](llvm::StringRef name) {
       auto it = g.symbols.find(name);
@@ -3443,9 +3741,14 @@ static vector<unsigned> replace_missing() {
 // out of date and compiles again later.
 static bool remove_from_object(unsigned i, const std::set<string> &names) {
   using namespace llvm::ELF;
-  string data = read_file(object(i));
+  string data = read_file(object(i)), notes = g.optimised ? read_file(object(i, ".why")) : "";
+  const string was = std::to_string(llvm::xxh3_64bits(data)) + " ";
   auto replace = [&] {
     string made = object(i, ".new");
+    if (llvm::StringRef(notes).starts_with(was)) {
+      notes = std::to_string(llvm::xxh3_64bits(data)) + " " + notes.substr(was.size());
+      write_file(object(i, ".why"), notes.data(), notes.size());
+    }
     return write_file(made, data.data(), data.size()) && !rename(made.c_str(), object(i).c_str());
   };
   if (g.windows) return coff::remove(data, names) && replace();
@@ -3523,6 +3826,7 @@ static vector<unsigned> find_changes() {
       if (!s.text || s.text != old.text) changed.insert(path); // else it was only written again
       old = s;
     }
+  restart_loading(changed);
   if (g.optimised ? std::all_of(g.files.begin(), g.files.end(), [](auto &f) { return f.built == Yes; }) : !any_unconfirmed()) g.reach = {};
   NameIndex::Reach reach;
   for (auto &c : changed)
@@ -3597,11 +3901,11 @@ static vector<unsigned> find_changes() {
   refresh_functions(todo);
   for (auto &f : g.files) later += f.built == Unconfirmed;
   if (g.verbose && later) fprintf(stderr, "cwk: %u files wait until after the answer\n", later);
-  // If only function bodies changed, the layers can wait until after the answer. A file without kept code has to read the
-  // changed headers itself, so there should be few.
-  const auto without_code = std::count_if(todo.begin(), todo.end(), [](unsigned i) { return access(object(i, ".bc").c_str(), R_OK) != 0; });
+  // If only function bodies changed, the layers can wait until after the answer.
   static const bool may_swap = !getenv("CWK_NO_SWAP");
-  if (may_swap && g.optimised && !g.windows && !g.c && blunt.empty() && reach.dirty.empty() && !reach.vague && without_code <= 2) {
+  g.reading.clear(), g.shared->lines_moved = false;
+  const bool sure = std::none_of(g.layers.begin(), g.layers.end(), [&](auto &l) { return std::any_of(changed.begin(), changed.end(), [&](auto &c) { return l.unsure.count(c); }); });
+  if (may_swap && sure && !g.windows && !g.c && blunt.empty() && reach.dirty.empty() && !reach.vague) {
     string text;
     for (auto &c : changed)
       if (std::any_of(g.layers.begin(), g.layers.end(), [&](auto &l) { return l.headers.count(c); })) g.swapped.insert(c), text += c + "\n";
@@ -3853,7 +4157,8 @@ static int build() {
             f.built = Unconfirmed, f.part = File::Shares, f.base = false, f.fresh = true, g.linked = false;
             f.proven = g.generation, f.proven_layer = layer;
           } else if (s == Done || s == Same) {
-            f.built = Yes, f.proven = g.generation, f.proven_layer = layer, f.base = true;
+            const bool old_lines = !g.swapped.empty() && g.shared->lines_moved && layer > 0;
+            f.built = old_lines ? Unconfirmed : Yes, f.fresh = old_lines, f.proven = g.generation, f.proven_layer = layer, f.base = true;
             if (s == Done || f.part) g.linked = false;
             f.part = File::None;
           } else if (layer > 0 && (s == Unsafe || f.proven != g.generation || layer > f.proven_layer)) {
@@ -3883,7 +4188,7 @@ static int build() {
         first = compile_while_loading(rest, trying);
         continue;
       }
-      for (unsigned i : stale) trying.erase(i);
+      for (unsigned i : stale) trying.erase(i), g.reading.insert(i);
       if (rest.empty() && ok && g.symbols_known) {
         // A new object may no longer have a function that others need.
         for (unsigned i : unread)
@@ -3987,6 +4292,16 @@ static void end_confirming(bool link) {
   learn_dependencies();
   if (!link) confirmed -= back = take_back(finished);
   drop_last_objects();
+  std::ofstream log(g.objdir + "/confirm.log", std::ios::app);
+  if (getenv("CWK_WHY"))
+    for (auto &name : g.orphans)
+      if (auto it = g.symbols.find(name); it != g.symbols.end() && it->second.files.empty())
+        if (auto *o = g.claims.find(Claims::key(name), false)) {
+          log << "no file has " << name << ", claimed by " << Claims::file(*o) - 1 << (*o & Claims::wanted ? " wanted" : "") << (*o & Claims::large ? " large" : "") << ", lost by "
+              << (g.lost.count(name) ? int(g.lost[name]) : -1) << ", used by";
+          for (unsigned i : it->second.users) log << " " << i;
+          log << "\n";
+        }
   if (link)
     for (unsigned i : replace_missing()) g.files[i].built = Unconfirmed, g.needed.insert(i); // compiles right after this
   unsigned left = std::count_if(g.files.begin(), g.files.end(), [](auto &f) { return f.built == Unconfirmed; });
@@ -3996,7 +4311,6 @@ static void end_confirming(bool link) {
     failed = !link_program();
     if (!failed) g.linked = true, g.program = stamp(g.out);
   }
-  std::ofstream log(g.objdir + "/confirm.log", std::ios::app);
   log << (link ? "" : "cancelled: ") << confirmed << " files compiled after the answer, " << differ << " objects changed, " << cut << " had old functions taken out" << (back ? ", " + std::to_string(back) + " have their last object back" : "") << (failed ? ", LINK FAILED" : "");
   if (link && left) log << ", " << left << " more to compile";
   log << "\n";
@@ -4051,6 +4365,7 @@ static void reply(int code) {
 // go straight there. Returns false when the server should end.
 static bool next_call() {
   read_swapped();
+  learn_linker();
   for (int minutes = 0;;) {
     load_next();
     if (!loading() && g.confirming.empty()) start_confirming();

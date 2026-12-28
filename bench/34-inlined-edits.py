@@ -49,10 +49,11 @@ def case(level, mode, pause, part): # `part`: from how many instructions a file 
     os.mkdir(at); write(at)
     def build(): return subprocess.run([cwk, mode, '-j', '8', '-objdir', 'o', '-o', 'app', '--', level, '-std=c++17', '-w', *NAMES], capture_output=True, text=True, cwd=at, env=env)
     r = build(); assert not r.returncode, r.stderr
+    n = 0
     for edit in EDITS:
         for what, changes, right in (edit[0], changed(edit), want[edit[0]]), (edit[0] + ', undone', {}, plain):
-            time.sleep(pause); write(at, changes); r = build(); got = output(at + '/app')
-            if r.returncode or got != right: wrong.append(f'WRONG {level} {mode} pause {pause} part {part}: {what}: exit {r.returncode}, {got.strip()} | {right.strip()} {r.stderr[-300:] if r.returncode else ""}')
+            time.sleep(pause); write(at, changes); r = build(); got = output(at + '/app'); n += 1; open(f'{at}/log.{n}', 'w').write(r.stderr)
+            if r.returncode or got != right: wrong.append(f'WRONG {level} {mode} pause {pause} part {part}: {what}: exit {r.returncode}, {got.strip()} | {right.strip()} {r.stderr[-300:] if r.returncode else ""}, see {at}/log.{n}')
     subprocess.run([cwk, '-stop', '-objdir', 'o'], cwd=at)
     print(f'{level} {mode} pause {pause} part {part}: {len(wrong)} wrong', flush=True)
     return wrong

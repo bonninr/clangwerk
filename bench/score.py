@@ -1,5 +1,6 @@
 # One table for each version: what is right, how fast it is, and how far each time is from the goal
 # On the test machine: score.py run CWK NAME [checks|edits|builds ...]    all three by default, results in /root/w/scores/NAME.tsv
+#                      score.py table LEDGER NAME FTLC CLANG          the same for the README, in Markdown
 #                      score.py run ftlc 'FTLC 0.4.28' edits builds      the same with FTLC, or with clang 'Clang 23.1.8'
 # Anywhere:            score.py show LEDGER NAME [OLD]                    NAME next to OLD and FTLC, the largest gap first
 # The ledger has a line for each measurement: version, kind (check or time), name, value, all values.
@@ -32,7 +33,7 @@ def run(cwk, name, parts):
         for l in re.findall(r'^.*(?:fails|WRONG).*$', text, re.M): note('check', f'{prefix}{l[:60]}', 1)
     def timed(script, *args, **env):
         p = start(script, *args, J='42', **env)
-        try: text = p.communicate(timeout=100)[0]
+        try: text = p.communicate(timeout=300 if script[:2] in ('35', '40') else 120)[0] # an edit that hangs is an error, not a slow row
         except subprocess.TimeoutExpired: p.kill(); subprocess.run(['pkill', '-KILL', '-x', os.path.basename(cwk)[:15]]); text = f'WRONG: {script} {" ".join(args)} hangs'
         open(f'{W}/{script[:2]}{"".join(args).replace("/", "_")}-{len(lines)}.log', 'w').write(text); return text
     def rocksdb(level): # full builds from nothing
@@ -78,5 +79,16 @@ def show(ledger, name, old=None):
         print(f'{what:46} {f"{other:.2f} s" if other else "-":>12} {f"{t:.2f} s":>8} {f"{ratio:.1f}x" if other else "":>7} {gap:>10} {f"{last:.2f} s" if last else "":>8}{"  SLOWER" if worse else ""}')
     met = sum(r[0] >= GOAL for r in rows); print(f'{met} of {len(rows)} at {GOAL:.0f}x. {"REJECTED" if bad or slower else "Accepted"}: {len(bad)} checks wrong, {slower} times slower than before')
 
-if sys.argv[1] == 'run': run(sys.argv[2], sys.argv[3], sys.argv[4:] or ['checks', 'edits', 'builds'])
+def table(ledger, *names):
+    all = collections.defaultdict(dict)
+    for l in open(ledger):
+        v, kind, what, value = l.rstrip('\n').split('\t')[:4]
+        if kind == 'time': all[v][what] = float(value)
+    name, ftlc, clang = names
+    for what in all[name]:
+        row = [all[v].get(what) for v in (clang, ftlc, name)]; best = min(x for x in row if x)
+        print(f'| {what} | ' + ' | '.join('–' if x is None else f'**{x:.2f} s**' if x == best else f'{x:.2f} s' for x in row) + ' |')
+
+if sys.argv[1] == 'table': table(*sys.argv[2:])
+elif sys.argv[1] == 'run': run(sys.argv[2], sys.argv[3], sys.argv[4:] or ['checks', 'edits', 'builds'])
 else: show(*sys.argv[2:])

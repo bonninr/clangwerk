@@ -9,6 +9,20 @@ CLANG, LEVELS = os.environ.get('CLANG', '/root/llvm-rel/bin/clang++'), os.enviro
 # Text of the file, and what main adds up. An edit changes 1111 to 2222 and back, and @@ to more and more lines
 K = {
  'function': ('int f() { @@ return 1111; }', 'f()'),
+ # What the optimizer knew about a function or a variable is wrong after the edit
+ 'function that gets an effect': ('int n; __attribute__((noinline)) int f(int a) { @@ if (1111 == 2222) n += 7; return 3; }\n__attribute__((noinline)) int g() { f(1); return n; }', 'g()'),
+ 'function with one result': ('int n; __attribute__((noinline)) int f(int a) { @@ n += a; return 1111; }\n__attribute__((noinline)) int g() { return f(1) * 2; }', 'g()'),
+ 'parameter that gets a use': ('int n; __attribute__((noinline)) int f(int a) { @@ if (1111 == 2222) return a; return n; }\n__attribute__((noinline)) int g(int x) { return f(x * 3); }', 'g(5)'),
+ 'function that starts to throw': ('int n; __attribute__((noinline)) int f(int a) { @@ if (1111 == 2222) throw 1; return a; }\n__attribute__((noinline)) int g() { try { return f(4); } catch (int) { return 77; } }', 'g()'),
+ 'one more value for a static function': ('int n; static __attribute__((noinline)) int f(int a) { n += a; return n; }\n__attribute__((noinline)) int g() { return f(1); }\n__attribute__((noinline)) int h() { @@ return f(1111 / 1000); }', '(g(), h())'),
+ 'static function with a changed caller': ('int n; static __attribute__((noinline)) int f(int a, int b) { n += a; return n; }\n__attribute__((noinline)) int g() { return f(1, 7); }\n__attribute__((noinline)) int h(int k) { @@ return f(k, 1111); }', '(g(), h(3))'),
+ 'static variable that gets a value': ('static int v = 3; __attribute__((noinline)) int g() { return v; }\n__attribute__((noinline)) int f() { @@ if (1111 == 2222) v = 9; return 1; }', '(f(), g())'),
+ 'static variable that nobody read': ('static int v; __attribute__((noinline)) void g(int a) { v = a; }\n__attribute__((noinline)) int f() { @@ return 1111 == 2222 ? v : 1; }', '(g(8), f())'),
+ 'static variable with two values': ('static int v; __attribute__((noinline)) int g() { return v ? 5 : 3; }\n__attribute__((noinline)) int f(int a) { @@ v = a ? 1111 : 0; return v; }', '(f(1), g()) + f(1)'),
+ 'address of a static function': ('static int a(int x) { @@ return x + 1111; }\n__attribute__((noinline)) int (*get())(int) { return a; }\n__attribute__((noinline)) int f(int (*p)(int)) { return p == a ? a(1) : 0; }', 'f(get())'),
+ 'table of static functions': ('static int a() { @@ return 1111; }\nstatic int b() { return 3; }\nstatic int (*const table[])() = {a, b};\n__attribute__((noinline)) int g(int i) { return table[i](); }\n__attribute__((noinline)) int h() { return table[0](); }', 'g(0) + g(1) + h()'),
+ 'function with a jump table': ('int n; __attribute__((noinline)) int s(int a) { n += a; return n; }\n__attribute__((noinline)) int f(int a) { @@ switch (a) { case 0: return s(1111); case 1: return s(5) + 1; case 2: return s(6) * 3; case 3: return s(7) - 2; case 4: return s(8) * 7; case 5: return s(9) ^ 5; } return 0; }\n__attribute__((noinline)) int g(int a) { switch (a) { case 0: return s(1); case 1: return s(5) + 4; case 2: return s(6) * 9; case 3: return s(7) - 5; case 4: return s(8) * 8; case 5: return s(9) ^ 4; } return f(a - 6); }', 'f(0) + f(4) + g(3) + g(6)'),
+ 'constant that has an address': ('extern const int k; static const int t[] = {1, 2, 1111}; __attribute__((noinline)) const int *g() { return t; }\n__attribute__((noinline)) int f(int a) { @@ return g() == t ? t[a] + 1111 : 0; }', 'f(2)'),
  'static function': ('static int f() { @@ return 1111; }', 'f() + f()'),
  'static function with a parameter': ('static int f(int a, int b) { @@ return a * 1111 + b; }\nint g(int a) { return f(a, 1) + f(a, 1); }', 'g(2)'),
  'function that another one inlines': ('int f() { @@ return 1111; }\nint g() { return f() + 1; }', 'g() + f()'),

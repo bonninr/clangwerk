@@ -454,7 +454,7 @@ private:
           continue;
         }
         // A function body, an initializer or an enumeration
-        bool value = has(cur, h, equal) || starts("enum") || starts("typedef") || starts("using");
+        bool value = assigns(cur, h) || starts("enum") || starts("typedef") || starts("using");
         bool initializers = has(cur, h, colon);
         for (int depth = 0; i < t.size();) {
           if (directive(i)) {
@@ -497,6 +497,17 @@ private:
 
     static bool has(const Tokens &c, size_t from, Kind k) {
       return std::any_of(c.begin() + std::min(from, c.size()), c.end(), [&](auto &t) { return t.kind == k; });
+    }
+
+    // Whether these tokens set something to a value, unlike `operator=` and default arguments.
+    bool assigns(const Tokens &c, size_t from) const {
+      using namespace clang::tok;
+      int depth = 0;
+      for (size_t k = from; k < c.size(); ++k) {
+        depth += (c[k].kind == l_paren) - (c[k].kind == r_paren);
+        if (depth == 0 && c[k].kind == equal && !(k > from && x.is(c[k - 1], "operator"))) return true;
+      }
+      return false;
     }
 
     Id inner(Id scope, const Tokens &head) {
@@ -667,8 +678,7 @@ private:
       using namespace clang::tok;
       for (size_t i = 0; i < open; ++i) {
         llvm::StringRef s = x.spelling[c[i].id];
-        if (s == "constexpr" || s == "consteval" || s == "auto" || s.contains("always_inline") ||
-            (s.contains("INLINE") && !s.contains("NOINLINE")))
+        if (s == "constexpr" || s == "consteval" || s == "auto")
           return c.size();
       }
       int depth = 0;
