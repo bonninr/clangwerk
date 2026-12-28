@@ -101,6 +101,7 @@ namespace llvm {
 extern bool FoldingSetSparse; // patches/0002
 }
 #include "llvm/BinaryFormat/ELF.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Support/xxhash.h"
 #ifndef CWK_SYSTEM_MALLOC
 #include "memory.h"
@@ -172,6 +173,7 @@ struct Shared {
   // The share that has the functions of each piece of a file, + 1. The first one to get there takes them.
   std::atomic<unsigned char> chunks[max_splits][max_chunks];
   std::atomic<unsigned> next[max_layers];
+  std::atomic<unsigned> gate[max_layers]; // 1 + the files that may start, 0 for all. The others wait for more headers
   std::atomic<bool> background, cancel;
   std::atomic<unsigned> part_size; // from twice as many instructions a file is cut into parts
   sem_t slots; // how many more compilers may run, over all layers
@@ -322,10 +324,16 @@ static struct {
   llvm::StringMap<Symbol> symbols;
   struct Object {
     vector<string> defines, uses; // its symbols
+    vector<string> inlined;       // functions that are part of its code even without optimization
     vector<uint64_t> shared;      // the functions it has for all files, sorted
     size_t size = 0;
   };
   vector<Object> objects;
+  struct Inlined {
+    vector<NameIndex::Id> names;
+    std::set<unsigned> files;
+  };
+  std::unordered_map<string, Inlined> inlined;
   NameIndex::Reach reach;         // of the changes since every file was last up to date
   vector<unsigned> learn;         // files whose names and symbols to read
   std::set<string> orphans;       // functions that may have lost their only definition
@@ -798,6 +806,34 @@ struct Finishing : llvm::PassInfoMixin<Finishing> {
   }
   static bool isRequired() { return true; }
 };
+// Functions that become part of their callers even without optimization, so that a change of one has to reach those. Clang
+// inlines them before the module gets here, so this looks before its first pass.
+static std::set<string> inlined_names;
+struct FindInlined : llvm::PassInfoMixin<FindInlined> {
+  llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &) {
+    using namespace llvm;
+    for (auto &F : M) {
+      if (F.isIntrinsic() || F.use_empty() || F.getName().starts_with("_mm")) continue;
+      bool inside = F.hasFnAttribute(Attribute::AlwaysInline) || any_of(F.users(), [&](User *U) {
+        auto *C = dyn_cast<CallBase>(U);
+        return C && C->getCalledOperand() == &F && C->getAttributes().hasFnAttr(Attribute::AlwaysInline);
+      });
+      if (inside) inlined_names.insert(F.getName().str());
+    }
+    return PreservedAnalyses::all();
+  }
+  static bool isRequired() { return true; }
+};
+static void write_inlined(const string &path, bool add = false) {
+  if (g.optimised) return;
+  auto names = inlined_names;
+  if (string old = add ? read_file(path) : ""; !old.empty())
+    for (llvm::StringRef rest = old, l; !rest.empty();) std::tie(l, rest) = rest.split('\n'), names.insert(l.str());
+  string text;
+  for (auto &name : names) text += name + "\n";
+  if (text.empty()) unlink(path.c_str());
+  else write_file(path, text.data(), text.size());
+}
 static void add_passes(llvm::PassBuilder &PB) {
   using namespace llvm;
   if (!may_share()) return;
@@ -836,6 +872,43 @@ static void ungroup_initializers(llvm::Module &M) {
   V->setInitializer(ConstantArray::get(all->getType(), entries));
 }
 
+// The parts of a large file keep their objects for the next builds, named after a hash of their code before optimization.
+// objdir/N.parts lists them, and with which function each part begins, so that an edit moves no function to another part.
+struct Parts {
+  static constexpr size_t most = 24; // objects to keep: those of the last three builds or more
+  vector<string> objects;
+  std::map<size_t, vector<string>> begins; // by the number of parts
+  static string list(unsigned file) { return object(file, ".parts"); }
+  static string name(unsigned file, uint64_t hash) {
+    char text[32];
+    snprintf(text, sizeof text, ".%016zx.part", size_t(hash));
+    return object(file, text);
+  }
+  explicit Parts(unsigned file) {
+    string text = read_file(list(file));
+    for (llvm::StringRef rest = text, l; !rest.empty();) {
+      std::tie(l, rest) = rest.split('\n');
+      if (l.consume_front("O ")) objects.push_back(l.str());
+      size_t n;
+      if (l.consume_front("B ") && !l.consumeInteger(10, n)) begins[n].push_back(l.drop_front().str());
+    }
+  }
+  void save(unsigned file) {
+    for (size_t k = most; k < objects.size(); ++k) unlink(objects[k].c_str());
+    if (objects.size() > most) objects.resize(most);
+    string text;
+    for (auto &o : objects) text += "O " + o + "\n";
+    for (auto &[n, names] : begins)
+      for (auto &name : names) text += "B " + std::to_string(n) + " " + name + "\n";
+    write_file(list(file), text.data(), text.size());
+  }
+  static void forget(unsigned file) {
+    for (auto &o : Parts(file).objects) unlink(o.c_str());
+    unlink(list(file).c_str());
+  }
+};
+static uint64_t *part_hashes = nullptr; // shared with the processes of the parts
+
 static vector<llvm::DenseSet<llvm::Function *>> cut(llvm::Module &M) {
   using namespace llvm;
   const unsigned size = getenv("CWK_PART") ? atoi(getenv("CWK_PART")) : g.shared->part_size.load();
@@ -870,16 +943,58 @@ static vector<llvm::DenseSet<llvm::Function *>> cut(llvm::Module &M) {
   // initializes one of them can be in the same group.
   DenseSet<const GlobalObject *> aliased;
   for (auto &A : M.aliases()) aliased.insert(A.getAliaseeObject());
+  auto fixed = [&](Function *F) { return aliased.count(F) || (F->getComdat() && F->getComdat()->getName() != F->getName()); };
+  // As in the last build, unless a part has become much larger than the others.
+  Parts known(g.file);
+  vector<string> &begins = known.begins[n];
+  size_t part = 0, largest = 0, sum = 0;
+  if (begins.size() == n) {
+    for (auto *F : functions) {
+      if (fixed(F)) continue;
+      if (part + 1 < n && F->getName() == begins[part + 1]) largest = std::max(largest, std::exchange(sum, 0)), ++part;
+      sum += F->getInstructionCount();
+    }
+    largest = std::max(largest, sum);
+  }
+  const bool same = part == n - 1 && largest < total / n * 2;
+  if (!same) begins.assign(n, "");
+  part = 0;
   size_t done = 0;
   for (auto *F : functions) {
-    if (aliased.count(F) || (F->getComdat() && F->getComdat()->getName() != F->getName())) {
+    if (fixed(F)) {
       parts[0].insert(F);
       continue;
     }
-    parts[std::min(n - 1, done * n / (total + 1))].insert(F);
+    if (same) part += part + 1 < n && F->getName() == begins[part + 1];
+    else if (size_t next = std::min(n - 1, done * n / (total + 1)); next != part)
+      while (part < next) begins[++part] = F->getName().str();
+    parts[part].insert(F);
     done += F->getInstructionCount();
   }
+  if (!same) known.save(g.file);
   return parts;
+}
+
+// Leaves out what the part does not use, so that its hash does not depend on it.
+static uint64_t hash_part(llvm::Module &M) {
+  using namespace llvm;
+  for (bool more = true; more;) {
+    more = false;
+    auto drop = [&](GlobalValue &V) {
+      V.removeDeadConstantUsers();
+      if (!V.use_empty() || V.getName().starts_with("llvm.") || !(V.isDeclaration() || V.hasLocalLinkage() || V.hasAvailableExternallyLinkage() || V.hasLinkOnceLinkage())) return;
+      V.eraseFromParent(), more = true;
+    };
+    for (auto &V : make_early_inc_range(M.globals())) drop(V);
+    for (auto &F : make_early_inc_range(M)) drop(F);
+  }
+  for (auto &V : M.globals())
+    if (V.hasPrivateLinkage()) V.setName(""); // these are numbered through the file
+  string code;
+  raw_string_ostream out(code);
+  WriteBitcodeToFile(M, out);
+  out.flush();
+  return xxh3_64bits(code) ^ g.key;
 }
 
 static void keep_part(llvm::Module &M, const llvm::DenseSet<llvm::Function *> &mine, bool first) {
@@ -915,6 +1030,32 @@ static void keep_part(llvm::Module &M, const llvm::DenseSet<llvm::Function *> &m
 
 static bool emit(llvm::Module &M, const string &path);
 
+// Whether the object of an earlier build still fits. Which file has a small function is settled during the passes, so an
+// object can lack one that belongs to this file now.
+static bool still_fits(llvm::Module &M, const string &path) {
+  using namespace llvm::ELF;
+  llvm::DenseMap<uint64_t, bool> has; // by function: whether the object defines it or only uses it
+  const string data = read_file(path);
+  if (data.size() < sizeof(Elf64_Ehdr)) return false;
+  auto *head = reinterpret_cast<const Elf64_Ehdr *>(data.data());
+  auto *sections = reinterpret_cast<const Elf64_Shdr *>(data.data() + head->e_shoff);
+  for (unsigned n = 0; n < head->e_shnum; ++n) {
+    if (sections[n].sh_type != SHT_SYMTAB) continue;
+    auto *symbols = reinterpret_cast<const Elf64_Sym *>(data.data() + sections[n].sh_offset);
+    const char *names = data.data() + sections[sections[n].sh_link].sh_offset;
+    for (size_t k = 1; k < sections[n].sh_size / sizeof(Elf64_Sym); ++k)
+      if (symbols[k].getBinding() != STB_LOCAL) has[Claims::key(names + symbols[k].st_name)] = symbols[k].st_shndx != SHN_UNDEF;
+  }
+  Shareable shared(M);
+  for (auto &F : M) {
+    if (F.isDeclaration() || !shared(F)) continue;
+    auto key = Claims::key(F.getName());
+    auto it = has.find(key);
+    if (it != has.end() && g.claims.take(key, g.unit, true, g.file) && !it->second) return false;
+  }
+  return true;
+}
+
 // Optimises the parts of a module in processes of their own and joins their objects.
 static bool emit_parts(llvm::Module &M, const string &path, const vector<llvm::DenseSet<llvm::Function *>> &parts) {
   vector<pid_t> children;
@@ -923,13 +1064,26 @@ static bool emit_parts(llvm::Module &M, const string &path, const vector<llvm::D
   for (size_t k = 0; k < parts.size(); ++k) command.push_back(path + ".p" + std::to_string(k));
   fflush(nullptr);
   in_parts = true;
+  static const bool reuse = !getenv("CWK_NO_REUSE");
+  Parts known(g.file);
+  part_hashes = static_cast<uint64_t *>(mmap(nullptr, sizeof(uint64_t) * max_shares, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+  const double began = now();
   for (size_t k = 1; k <= parts.size(); ++k) { // the last turn is that of this process
     pid_t child = k < parts.size() ? fork() : 0;
     if (child > 0) { children.push_back(child); continue; }
     if (child < 0) { ok = false; break; }
     size_t part = k % parts.size();
     keep_part(M, parts[part], !part);
-    bool made = emit(M, command[4 + part]);
+    unlink(command[4 + part].c_str()); // of a build that was stopped, and perhaps the same file as an object to keep
+    bool made = false;
+    string kept;
+    if (reuse && part_hashes != MAP_FAILED) {
+      kept = Parts::name(g.file, part_hashes[part] = hash_part(M));
+      made = std::find(known.objects.begin(), known.objects.end(), kept) != known.objects.end() && still_fits(M, kept) && !link(kept.c_str(), command[4 + part].c_str());
+    }
+    const bool old = made;
+    if (!made && (made = emit(M, command[4 + part])) && !kept.empty()) unlink(kept.c_str()), void(link(command[4 + part].c_str(), kept.c_str()));
+    if (g.verbose) fprintf(stderr, "cwk: part %zu %s, %.3f s after the front end\n", part, old ? "is the same" : "is new", now() - began);
     if (k < parts.size()) fflush(nullptr), _exit(made ? 0 : 1);
     ok &= made;
   }
@@ -957,6 +1111,14 @@ static bool emit_parts(llvm::Module &M, const string &path, const vector<llvm::D
     ok = child > 0 && WIFEXITED(status) && !WEXITSTATUS(status);
   }
   for (size_t k = 4; k < command.size(); ++k) unlink(command[k].c_str());
+  if (reuse && ok && part_hashes != MAP_FAILED) {
+    vector<string> now;
+    for (size_t k = 0; k < parts.size(); ++k) now.push_back(Parts::name(g.file, part_hashes[k]));
+    for (auto &o : known.objects)
+      if (std::find(now.begin(), now.end(), o) == now.end()) now.push_back(o);
+    known.objects = now;
+    known.save(g.file);
+  }
   return ok;
 }
 
@@ -1160,6 +1322,7 @@ static bool compile(const vector<unsigned> &todo) {
       if (g.shared->background) setpriority(PRIO_PROCESS, 0, 10);
       for (bool more = true;; more = w >= ahead) {
         if (!more) _exit(0);
+        for (unsigned gate; (gate = g.shared->gate[g.layer]) && g.shared->next[g.layer] >= gate - 1 && g.shared->next[g.layer] < todo.size() && !g.shared->cancel;) usleep(500);
         while (queue && sem_wait(&g.shared->slots)) {}
         unsigned k = g.shared->cancel ? todo.size() : g.shared->next[g.layer].fetch_add(1);
         if (k < todo.size() && one(todo[k], w)) return true;
@@ -1624,6 +1787,9 @@ static void use_large_pages_for_code() {
   CompilerInstance CI(inv);
   g.ci = &CI;
   if (g.optimised) CI.getCodeGenOpts().PassBuilderCallbacks.push_back(add_passes);
+  else CI.getCodeGenOpts().PassBuilderCallbacks.push_back([](llvm::PassBuilder &PB) {
+    PB.registerPipelineStartEPCallback([](llvm::ModulePassManager &MPM, llvm::OptimizationLevel) { MPM.addPass(FindInlined()); });
+  });
   CI.createVirtualFileSystem();
   CI.createDiagnostics(new Messages(llvm::errs(), CI.getDiagnosticOpts()));
   // Clang maps large files into memory. An edit would change the text under a process that has read it, and with it
@@ -1640,6 +1806,7 @@ static void use_large_pages_for_code() {
     if (!ok && !changes.other_errors) g.shared->state[g.unit] = Failed, fflush(nullptr), _exit(1);
     std::unique_ptr<llvm::Module> M = act.takeModule();
     if (!ok || !M) whole_file("an error elsewhere");
+    write_inlined(object(g.file, ".in"), true);
     part::Fit fit{*M, changes.old, std::to_string(g.file), changes.names, changes.twins};
     if (!fit.run()) whole_file(fit.why);
     string &old = changes.old.write();
@@ -1652,6 +1819,7 @@ static void use_large_pages_for_code() {
     if (!ok) fflush(nullptr), _exit(1);
     std::unique_ptr<llvm::Module> M = act.takeModule();
     if (!M) whole_file("no module");
+    write_inlined(output(g.unit, ".in"));
     part::Share fit{*M, share.unit.number == 0, std::to_string(g.file), share.names, share.twins, share.hidden, share.computed};
     if (!fit.run()) whole_file(fit.why);
     ok = emit(*M, output(g.unit, ".o")) && write_deps(CI.getSourceManager());
@@ -1662,6 +1830,7 @@ static void use_large_pages_for_code() {
   if (ok) {
     std::unique_ptr<llvm::Module> M = act.takeModule();
     string made = object(g.file, ".new"), path = object(g.file);
+    if (M) write_inlined(object(g.file, ".in"));
     ok = M && emit(*M, made) && write_deps(CI.getSourceManager());
     M.release();
     string text = object(g.file, ".text"), new_text = text + ".new";
@@ -1746,7 +1915,7 @@ static void load_next() {
     text += ";\n";
     write_file(g.objdir + "/items", text.data(), text.size());
     int below = g.layers.size() - 1;
-    if (g.layers[below].compiling) finish_compiling(below);
+    if (g.layers[below].compiling) g.shared->gate[below] = 0, finish_compiling(below);
     l.began = clock_ns();
     send(g.pipes[below][0], "X", 1);
     if (!receive(g.pipes[below][0], &l.pid, sizeof l.pid)) return;
@@ -1785,6 +1954,8 @@ static void loaded() {
       g.groups = std::exchange(g.in_order, {});
       for (auto &group : g.groups) std::erase_if(group.items, [&](auto &item) { return have.count(item) || g.dropped.count(item); });
       std::erase_if(g.groups, [](auto &group) { return group.items.empty(); });
+      if (g.layers[i - 1].compiling)
+        for (auto &group : g.groups) group.popular = false;
       return load_next();
     }
     if (bad >= 0 && bad < int(items.size())) {
@@ -2272,7 +2443,7 @@ static std::map<int, vector<unsigned>> compile_while_loading(vector<unsigned> &r
   // The thread that loads headers is what everything waits for, so it should not share its core.
   // With optimisation most of the time goes into what follows the headers, so in a full build a file does not wait for the
   // last few. After an edit, all files would read the same changed headers.
-  const bool early = g.optimised && rest.size() > g.files.size() / 2;
+  const bool many = rest.size() > g.files.size() / 2, early = g.optimised && many;
   const unsigned share = g.optimised ? 100 : 50, may_miss = early ? 3 : 0;
   const unsigned most = std::max(1u, g.jobs * share / 100); // more slow down the reading of the headers
   const int from = 1;
@@ -2287,6 +2458,7 @@ static std::map<int, vector<unsigned>> compile_while_loading(vector<unsigned> &r
       if (auto it = started.find(current); it != started.end()) { // take back what has not started yet
         auto &files = it->second;
         unsigned n = std::min<unsigned>(files.size(), g.shared->next[current].exchange(files.size()));
+        g.shared->gate[current] = 0;
         rest.insert(rest.end(), files.begin() + n, files.end());
         files.resize(n);
       }
@@ -2296,33 +2468,31 @@ static std::map<int, vector<unsigned>> compile_while_loading(vector<unsigned> &r
       for (auto &group : g.groups)
         if (group.popular && !last) coming.insert(group.items.begin(), group.items.end());
       std::map<int, vector<unsigned>> work;
-      vector<unsigned> later, tail; // the tail starts here if the next headers come too late for it
-      // The largest files decide when the build ends, so they start first in any case.
-      int64_t large = INT64_MAX;
-      if (early && !last && rest.size() > g.jobs) {
-        vector<int64_t> weights;
-        for (unsigned i : rest) weights.push_back(weight(i));
-        std::nth_element(weights.begin(), weights.begin() + g.jobs / 2, weights.end(), std::greater<>());
-        large = weights[g.jobs / 2];
-      }
+      vector<unsigned> later, tail; // the tail starts here if the next headers do not compile
       for (unsigned i : rest) {
         const File &f = g.files[file_of(i)];
         auto comes = [&](auto &x) { return coming.count(x); };
         bool fits = f.avoid.empty() && unsigned(std::count_if(f.items.begin(), f.items.end(), comes) + std::count_if(f.waits.begin(), f.waits.end(), comes)) <= may_miss;
         int l = last ? layer_for(f) : fits ? layer : -1;
         if (last && started.count(l) && f.avoid.empty()) l = layer;
-        if (l < 0 && early && !started.count(layer_for(f))) {
+        const bool alone = many && f.redefines && weight(i) < 64 << 10; // it would only have to start again
+        if (l < 0 && (early || alone) && !started.count(layer_for(f))) {
           l = layer_for(f); // another layer changes nothing for a file that avoids this one
-          if (l == layer && weight(i) < large) { tail.push_back(i); continue; }
+          if (l == layer && !f.redefines) { tail.push_back(i); continue; }
         }
         (l < 0 || started.count(l) ? later : work[l]).push_back(i);
       }
       unsigned spare = 0;
       for (auto &w : work) divide(w.second, spare);
-      if (!tail.empty()) divide(tail, spare), work[layer].insert(work[layer].end(), tail.begin(), tail.end());
       // These may have to start again without the shared headers, and that shows soon.
       if (early)
         for (auto &w : work) std::stable_partition(w.second.begin(), w.second.end(), [](unsigned i) { return i < g.files.size() && g.files[i].redefines; });
+      if (!tail.empty()) {
+        divide(tail, spare);
+        auto &files = work[layer];
+        g.shared->gate[layer] = files.size() + 1;
+        files.insert(files.end(), tail.begin(), tail.end());
+      }
       rest = later;
       if (g.verbose) fprintf(stderr, "cwk: %.3f s: layer %d%s, %zu groups of files, %zu files wait\n", now() - began, layer, last ? ", the last" : "", work.size(), rest.size());
       start_compiling({work.begin(), work.end()}, false);
@@ -2331,6 +2501,7 @@ static std::map<int, vector<unsigned>> compile_while_loading(vector<unsigned> &r
     if (last) break;
     loaded();
   }
+  for (auto &gate : g.shared->gate) gate = 0;
   if (started.empty()) return started;
   // A file that cannot use its shared headers starts again as soon as a layer with fewer of them is free.
   std::map<int, vector<unsigned>> again;
@@ -2567,6 +2738,16 @@ static void read_symbols(unsigned i) {
   g.objects[i] = {};
   for (auto &name : before.defines) g.symbols[name].files.erase(i);
   for (auto &name : before.uses) g.symbols[name].users.erase(i);
+  for (auto &name : before.inlined) g.inlined[name].files.erase(i);
+  string inlined = g.optimised ? "" : read_file(object(i, ".in"));
+  for (unsigned k = 0; k < g.files[i].shares && g.files[i].part == File::Shares; ++k) inlined += read_file(object(i, share_ext(k, ".in").c_str()));
+  for (llvm::StringRef rest = inlined, name; !rest.empty();) {
+    std::tie(name, rest) = rest.split('\n');
+    if (name.empty() || (!name.starts_with("_Z") && !g.names_of.known(name))) continue;
+    auto &x = g.inlined[name.str()];
+    if (x.names.empty()) g.names_of.names_in(name, x.names);
+    if (x.files.insert(i).second) g.objects[i].inlined.push_back(name.str());
+  }
   auto finish = [&] {
     auto &shared = g.objects[i].shared;
     std::sort(shared.begin(), shared.end());
@@ -2712,7 +2893,7 @@ static vector<unsigned> replace_missing() {
     if (g.verbose) fprintf(stderr, "cwk: %s now comes from %s\n", name.c_str(), g.files[best].path.c_str());
   }
   g.orphans.clear();
-  for (unsigned i : chosen) g.files[i].built = No;
+  for (unsigned i : chosen) g.files[i].built = No, Parts::forget(i); // a part that stays would not have the function
   return chosen;
 }
 
@@ -2848,6 +3029,13 @@ static vector<unsigned> find_changes() {
     if (f.built != No && !there) f.built = No, f.part = File::None, f.base = false, g.linked = false; // someone deleted it
     if (f.built == No) todo.push_back(i);
   }
+  if (any_unconfirmed())
+    for (auto &entry : g.inlined) {
+      auto &x = entry.second;
+      if (x.files.empty() || std::none_of(x.names.begin(), x.names.end(), [](auto id) { return g.reach.contains(id); })) continue;
+      for (unsigned i : x.files)
+        if (g.files[i].built == Unconfirmed) g.files[i].built = No, todo.push_back(i);
+    }
   refresh_functions(todo);
   for (auto &f : g.files) later += f.built == Unconfirmed;
   if (g.verbose && later) fprintf(stderr, "cwk: %u files wait until after the answer\n", later);
@@ -3201,7 +3389,7 @@ static void end_confirming(bool link) {
       if (done) f.proven = g.generation, f.proven_layer = layer, g.compiled.push_back(i);
       if (s != Same || f.part) g.linked = false;
       for (unsigned k = 0; k < f.shares && f.part == File::Shares; ++k)
-        for (const char *ext : {".o", ".d", ".log"}) unlink(object(i, share_ext(k, ext).c_str()).c_str());
+        for (const char *ext : {".o", ".d", ".in", ".log"}) unlink(object(i, share_ext(k, ext).c_str()).c_str());
       f.part = File::None, f.base = done;
     }
   g.confirming.clear();
