@@ -1,6 +1,6 @@
 #!/bin/bash
 # Test function bodies in shared headers whose meaning would change with the code below them
-# Environment: CWK, CLANG
+# Environment: CWK, CLANG, CWK_FLAGS (more flags), CWK_RUN (what runs the programs, such as an emulator)
 cwk=${CWK:-cwk} clang=${CLANG:-clang++}; d=$(mktemp -d); cd "$d" || exit 1
 export CWK_CACHE=
 cat > h.h <<'C'
@@ -121,12 +121,12 @@ printf '#include "h.h"\n#pragma pack(1)\n#define X(n) std::cout << #n " " << f_#
 for i in $(seq 60); do echo "#include \"h.h\"
 #define X(n) + f_##n()
 int g$i() { return 0 CASES(X); }"; done | split -l 3 --additional-suffix=.cc - g
-F="-std=c++17 -O0 -w"; $clang $F ./*.cc -o ref 2> log || { head -20 log; exit 1; }; ./ref > ref.txt
+F="-std=c++17 -O0 -w"; $clang $F ./*.cc -o ref 2> log || { head -20 log; exit 1; }; $CWK_RUN ./ref > ref.txt
 bad=0
 for mode in "" "-once"; do
-  $cwk -stop -objdir o > stop.log 2>&1; rm -rf o app; $cwk $mode -v -objdir o -o app -- $F ./*.cc > log 2>&1 || { grep -m5 error log; bad=1; }
+  $cwk -stop -objdir o > stop.log 2>&1; rm -rf o app; $cwk $mode -v -objdir o -o app -- $F $CWK_FLAGS ./*.cc > log 2>&1 || { grep -m5 error log; bad=1; }
   grep -qE 'layers.* [1-9]:' log || { echo "WRONG: no headers were shared"; bad=1; }
-  ./app > app.txt; diff ref.txt app.txt > diff.txt && echo "right: $(wc -l < app.txt) cases" || { echo "WRONG:"; join ref.txt app.txt | awk '$2 != $3 { print "  " $1 ": " $3 " instead of " $2 }'; bad=1; }
+  $CWK_RUN ./app > app.txt; diff ref.txt app.txt > diff.txt && echo "right: $(wc -l < app.txt) cases" || { echo "WRONG:"; join ref.txt app.txt | awk '$2 != $3 { print "  " $1 ": " $3 " instead of " $2 }'; bad=1; }
   grep -m3 'again,' log && { echo "WRONG: files compiled twice"; bad=1; }
 done
 $cwk -stop -objdir o; rm -rf "$d"; exit $bad
