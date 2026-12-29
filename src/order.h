@@ -86,7 +86,8 @@ static const Decl *definer(Sema &S) {
   for (auto &c : llvm::reverse(S.CodeSynthesisContexts)) {
     using Context = Sema::CodeSynthesisContext;
     if (c.Kind == Context::DefaultFunctionArgumentInstantiation && isa_and_nonnull<ParmVarDecl>(c.Entity)) return c.Entity;
-    if (c.Kind == Context::TemplateInstantiation && isa_and_nonnull<FieldDecl>(c.Entity)) return c.Entity;
+    // Those of a class in a function are made with the class.
+    if (auto *F = dyn_cast_or_null<FieldDecl>(c.Entity); F && c.Kind == Context::TemplateInstantiation && !cast<CXXRecordDecl>(F->getParent())->isLocalClass()) return F;
     if (isa_and_nonnull<FunctionDecl>(c.Entity)) break;
   }
   for (DeclContext *C = S.CurContext; C; C = C->getParent()) {
@@ -178,6 +179,11 @@ static string log_name(ASTContext &C, const Decl *D) {
     llvm::raw_string_ostream out(text);
     R->getNameForDiagnostic(out, C.getPrintingPolicy(), true);
     return text;
+  }
+  if (isa<ParmVarDecl, FieldDecl>(D)) { // these have no name for the linker
+    auto *N = cast<NamedDecl>(D);
+    auto *F = dyn_cast<FunctionDecl>(D->getDeclContext());
+    return "default " + (F ? log_name(C, F) : N->getQualifiedNameAsString()) + "/" + N->getNameAsString() + (F ? std::to_string(cast<ParmVarDecl>(D)->getFunctionScopeIndex()) : "");
   }
   ASTNameGenerator names(C);
   return names.getName(D);

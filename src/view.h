@@ -76,41 +76,151 @@ struct Headers {
 
 // For a compiler
 static clang::SourceManager *manager = nullptr;
-static clang::Preprocessor *names = nullptr;
 static unsigned own = 0; // where its own text begins, behind all shared ones
 static Headers seen;     // so far
 
 static const bool exact = getenv("CWK_ORDER"); // see order.h
 static llvm::DenseMap<unsigned, unsigned> counters; // how often each header uses __COUNTER__
-// #ifdef A in a header. The macro is that of another one, or not defined.
-struct Test {
+// What the shared headers do with macros. In a file that includes others before them, a macro can be another one there.
+struct MacroEvent {
+  enum Kind : char { Define, Undefine, Test, Expand };
   unsigned at;
+  Kind kind;
   const clang::IdentifierInfo *name;
-  int from; // the header, or -1
+  const clang::MacroInfo *info; // null if it was not defined
 };
-static std::vector<std::vector<Test>> tests;
+static std::vector<std::vector<MacroEvent>> events, checks; // for each header all of them, and those that matter
+static llvm::DenseMap<unsigned, clang::FileID> read_as;
+static llvm::DenseSet<unsigned> repeated; // headers without a guard
+inline void note(clang::FileID from, unsigned at, MacroEvent::Kind kind, const clang::IdentifierInfo *name, const clang::MacroInfo *info) {
+  static llvm::DenseSet<std::pair<std::pair<unsigned, const void *>, const void *>> expanded;
+  auto it = shared.find(from);
+  if (it == shared.end()) return;
+  const unsigned header = it->second;
+  if (read_as.insert({header, from}).first->second != from) repeated.insert(header);
+  if (kind == MacroEvent::Expand && !expanded.insert({{header, name}, info}).second) return;
+  if (header >= events.size()) events.resize(header + 64);
+  events[header].push_back({at, kind, name, info});
+}
+// Whether two macros come to the same. Those that are empty, such as attributes that Clang does not have, do not count.
+inline bool same_text(clang::Preprocessor &PP, const clang::MacroInfo *A, const clang::MacroInfo *B) {
+  using namespace clang;
+  if (A == B || A->isIdenticalTo(*B, PP, /*Syntactically=*/true)) return true;
+  if (A->isFunctionLike() != B->isFunctionLike() || !std::equal(A->param_begin(), A->param_end(), B->param_begin(), B->param_end())) return false;
+  auto rest = [&](const MacroInfo *I) {
+    std::vector<std::string> out;
+    auto all = I->tokens();
+    for (size_t i = 0; i < all.size(); ++i) {
+      auto *II = all[i].isAnnotation() || all[i].isLiteral() ? nullptr : all[i].getIdentifierInfo();
+      auto *M = II ? PP.getMacroInfo(II) : nullptr;
+      if (!M || M->isBuiltinMacro() || M->getNumTokens()) {
+        out.push_back((all[i].hasLeadingSpace() ? " " : "") + PP.getSpelling(all[i]));
+        continue;
+      }
+      if (!M->isFunctionLike() || i + 1 >= all.size() || all[i + 1].isNot(tok::l_paren)) continue;
+      for (unsigned depth = 0; ++i < all.size();) {
+        if (all[i].is(tok::l_paren)) ++depth;
+        if (all[i].is(tok::r_paren) && !--depth) break;
+      }
+    }
+    return out;
+  };
+  return rest(A) == rest(B);
+}
+// For a layer, at its end: finds the macros that can be other ones in a file.
+inline void find_checks(clang::Preprocessor &PP) {
+  struct About {
+    int by = -1; // the header that defines it
+    bool several = false, differs = false, loose = false, watched = false;
+    const clang::MacroInfo *info = nullptr;
+  };
+  llvm::DenseMap<const clang::IdentifierInfo *, About> names;
+  for (unsigned h = 0; h < events.size(); ++h)
+    for (auto &e : events[h]) {
+      if (e.kind != MacroEvent::Define && e.kind != MacroEvent::Undefine) continue;
+      auto &a = names[e.name];
+      a.loose |= repeated.contains(h);
+      if (e.kind != MacroEvent::Define) continue;
+      a.several |= a.by >= 0 && a.by != int(h);
+      a.by = h;
+      a.differs |= a.info && !same_text(PP, a.info, e.info);
+      a.info = e.info;
+    }
+  auto matters = [&](unsigned h, const MacroEvent &e, const About &a) {
+    if (a.loose || repeated.contains(h)) return false;
+    return e.kind == MacroEvent::Test ? a.several || a.by != int(h) : e.kind == MacroEvent::Expand && a.differs;
+  };
+  for (unsigned h = 0; h < events.size(); ++h)
+    for (auto &e : events[h])
+      if (auto it = names.find(e.name); it != names.end() && matters(h, e, it->second)) it->second.watched = true;
+  checks.assign(events.size(), {});
+  for (unsigned h = 0; h < events.size(); ++h)
+    for (auto &e : events[h])
+      if (auto it = names.find(e.name); it != names.end() && it->second.watched && (e.kind == MacroEvent::Define || e.kind == MacroEvent::Undefine || matters(h, e, it->second)))
+        checks[h].push_back(e);
+}
+// Whether the test is that of #ifndef A, #define A, #endif. Then A and all else in between are there in any case, from this
+// header or from another one. If these define A in different ways, that shows where A is used.
+static bool declares = false; // whether it was the other case below
+inline bool provides(clang::Preprocessor &PP, unsigned header, const MacroEvent &e) {
+  using namespace clang;
+  auto it = read_as.find(header);
+  auto text = it == read_as.end() ? std::nullopt : manager->getBufferOrNone(it->second);
+  if (!text) return false;
+  llvm::StringRef before = text->getBuffer().take_front(e.at);
+  before = before.substr(before.rfind('\n') + 1);
+  const bool negative = before.contains("ifndef") || before.contains('!');
+  // #ifdef A, a declaration, #endif in a header of the system: one more declaration changes nothing.
+  const bool more = !negative && e.info && before.trim(" #\t") == "ifdef" && manager->isInSystemHeader(manager->getLocForStartOfFile(it->second));
+  if (!negative && !more) return false;
+  Lexer lexer(it->second, *text, *manager, PP.getLangOpts());
+  lexer.seek(e.at, /*IsAtStartOfLine=*/false);
+  Token T;
+  for (unsigned depth = 0;;) {
+    if (lexer.LexFromRawLexer(T); T.is(tok::eof)) return false;
+    if (more && T.is(tok::l_brace)) return false;
+    if (!T.isAtStartOfLine() || T.isNot(tok::hash)) continue;
+    if (lexer.LexFromRawLexer(T); T.is(tok::eof)) return false;
+    const std::string word = PP.getSpelling(T);
+    if (llvm::StringRef(word).starts_with("if")) ++depth;
+    if (word == "endif" && !depth--) return declares = more;
+    if (more && (word == "define" || word == "undef" || word == "include")) return false;
+    if (llvm::StringRef(word).starts_with("el") && !depth) return false;
+    if (word != "define") continue;
+    lexer.LexFromRawLexer(T);
+    if (PP.getSpelling(T) == e.name->getName()) return true;
+  }
+}
 // For a compiler, when it gets to a header: how often this one and those that it includes use __COUNTER__, if they are new.
-// The first test that has another result in this file is `other`, in header `where`.
-inline unsigned count_new(unsigned header, const Test *&other, unsigned &where) {
+// The first macro that is another one in this file is `other`, in header `where`.
+inline unsigned count_new(clang::Preprocessor &PP, unsigned header, const MacroEvent *&other, unsigned &where) {
   static Headers reached;
+  static llvm::DenseMap<const clang::IdentifierInfo *, const clang::MacroInfo *> macros;
   if (!reached.add_alone(header)) return 0;
   unsigned sum = counters.lookup(header);
-  static const std::vector<Test> none;
-  auto &all = header < tests.size() ? tests[header] : none;
+  static const std::vector<MacroEvent> none;
+  auto &all = header < checks.size() ? checks[header] : none;
   auto next = all.begin();
-  auto check = [&](unsigned end) {
+  const clang::IdentifierInfo *skipped = nullptr; // the definition in an #ifndef that Clang would skip
+  auto read = [&](unsigned end) {
     for (; next != all.end() && next->at < end; ++next) {
-      bool same = next->from < 0 || reached.contains(next->from);
-      if (next->from < 0)
-        for (auto *D = names->getLocalMacroDirectiveHistory(next->name); D && same; D = D->getPrevious())
-          if (auto it = shared.find(manager->getFileID(D->getLocation())); it != shared.end() && it->second != header && D->getMacroInfo() && !D->getMacroInfo()->isUsedForHeaderGuard())
-            same = !reached.contains(it->second);
-      if (!same && !other) other = &*next, where = header;
+      if (next->kind == MacroEvent::Define && next->name == std::exchange(skipped, next->name == skipped ? nullptr : skipped)) continue;
+      if (next->kind == MacroEvent::Define) macros[next->name] = next->info;
+      if (next->kind == MacroEvent::Undefine) macros.erase(next->name);
+      if (other || (next->kind != MacroEvent::Test && next->kind != MacroEvent::Expand)) continue;
+      auto *info = macros.lookup(next->name);
+      if (next->kind == MacroEvent::Test ? !info == !next->info : info && same_text(PP, info, next->info)) continue;
+      if (next->kind == MacroEvent::Test && provides(PP, header, *next)) {
+        if (info) skipped = next->name;
+        else if (next->info && !std::exchange(declares, false)) macros[next->name] = next->info;
+        continue;
+      }
+      other = &*next, where = header;
     }
   };
   if (header < includes.size())
-    for (auto &i : includes[header]) check(i.at), sum += count_new(i.header, other, where);
-  check(~0u);
+    for (auto &i : includes[header]) read(i.at), sum += count_new(PP, i.header, other, where);
+  read(~0u);
   return sum;
 }
 

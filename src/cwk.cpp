@@ -666,6 +666,7 @@ static string path_of(const FileEntry &F) { return F.tryGetRealPathName().str();
 // Ends a compiler that cannot use its shared headers. Its file starts again with fewer of them.
 [[noreturn]] static void without_shared(const string &why, unsigned header) {
   fprintf(stderr, "cwk: %s\n", why.c_str());
+  if (static const char *log = getenv("CWK_UNSAFE_LOG"); log) std::ofstream(log, std::ios::app) << why << "\n";
   g.shared->state[g.unit] = Unsafe + view::layer_of(header);
   fflush(nullptr);
   _exit(0);
@@ -673,11 +674,11 @@ static string path_of(const FileEntry &F) { return F.tryGetRealPathName().str();
 
 // Clang would have the counter and the macros of the headers that the file includes, in their order.
 static void arrive(unsigned header) {
-  auto &PP = *(view::names = &g.ci->getPreprocessor());
-  const view::Test *other = nullptr;
+  auto &PP = g.ci->getPreprocessor();
+  const view::MacroEvent *other = nullptr;
   unsigned where = 0;
-  PP.setCounterValue(PP.getCounterValue() + view::count_new(header, other, where));
-  if (other) without_shared("a header asks for a macro that is another one in this file: " + other->name->getName().str(), where);
+  PP.setCounterValue(PP.getCounterValue() + view::count_new(PP, header, other, where));
+  if (other) without_shared("a header has another macro in this file: " + other->name->getName().str(), where);
 }
 
 // Whether a header gives its functions the linkage of C by itself, so that it is the same inside of extern "C" { }.
@@ -1808,6 +1809,7 @@ struct IncludeRecorder : PPCallbacks {
     if (g.file < 0) braces.skip(R);
   }
   void MacroExpands(const Token &T, const MacroDefinition &MD, SourceRange, const MacroArgs *) override {
+    note(view::MacroEvent::Expand, T.getLocation(), T.getIdentifierInfo(), MD.getMacroInfo());
     if (const MacroInfo *I = MD.getMacroInfo(); g.file >= 0 || !I || !I->isBuiltinMacro() || T.getIdentifierInfo()->getName() != "__COUNTER__") return;
     if (auto it = view::shared.find(SM.getFileID(SM.getExpansionLoc(T.getLocation()))); it != view::shared.end()) ++view::counters[it->second];
   }
@@ -1819,22 +1821,17 @@ struct IncludeRecorder : PPCallbacks {
     if (auto to = view::shared.find(SM.getFileID(I->getDefinitionLoc())); from != g.items_file && to != view::shared.end())
       view::add(view::number(SM.getFileEntryForID(from)), to->second, SM.getFileOffset(Loc));
   }
-  // What a header asks for, to see whether a file would give the same answer.
-  void test(const Token &T, const MacroDefinition &MD) {
-    if (!view::exact || g.file >= 0 || !T.getIdentifierInfo()) return;
-    const auto [from, at] = SM.getDecomposedExpansionLoc(T.getLocation());
-    auto it = view::shared.find(from);
-    if (it == view::shared.end()) return;
-    const MacroInfo *I = MD.getMacroInfo();
-    if (I && I->isUsedForHeaderGuard()) return;
-    int by = -1;
-    if (I) {
-      auto to = view::shared.find(SM.getFileID(I->getDefinitionLoc()));
-      if (to == view::shared.end() || to->second == it->second) return; // of the options or its own
-      by = to->second;
-    }
-    if (it->second >= view::tests.size()) view::tests.resize(it->second + 64);
-    view::tests[it->second].push_back({at, T.getIdentifierInfo(), by});
+  // What a header does with macros, to see whether they are the same ones in a file.
+  void note(view::MacroEvent::Kind kind, SourceLocation L, const IdentifierInfo *name, const MacroInfo *I) {
+    if (!view::exact || g.file >= 0 || !name || L.isInvalid()) return;
+    if (I && (I->isBuiltinMacro() || !view::shared.contains(SM.getFileID(SM.getExpansionLoc(I->getDefinitionLoc()))))) return; // of the options
+    const auto [from, at] = SM.getDecomposedExpansionLoc(L);
+    view::note(from, at, kind, name, I);
+  }
+  void test(const Token &T, const MacroDefinition &MD) { note(view::MacroEvent::Test, T.getLocation(), T.getIdentifierInfo(), MD.getMacroInfo()); }
+  void MacroDefined(const Token &T, const MacroDirective *D) override { note(view::MacroEvent::Define, T.getLocation(), T.getIdentifierInfo(), D->getMacroInfo()); }
+  void MacroUndefined(const Token &T, const MacroDefinition &MD, const MacroDirective *) override {
+    if (MD.getMacroInfo()) note(view::MacroEvent::Undefine, T.getLocation(), T.getIdentifierInfo(), MD.getMacroInfo());
   }
   void Defined(const Token &T, const MacroDefinition &MD, SourceRange) override { guard(T.getLocation(), MD), test(T, MD); }
   void Ifdef(SourceLocation, const Token &T, const MacroDefinition &MD) override { test(T, MD); }
@@ -2455,6 +2452,7 @@ struct StepHandler : PragmaHandler {
     write_file(g.objdir + "/layer", g.edges.data(), g.edges.size());
     g.edges.clear();
     include_recorder->write_times();
+    if (view::exact) view::find_checks(PP);
     step("notes for the server");
     fflush(nullptr);
     send(fd, "R", 1);
