@@ -1768,7 +1768,7 @@ struct IncludeRecorder : PPCallbacks {
     if (!I || !I->isUsedForHeaderGuard()) return;
     FileID from = SM.getFileID(Loc);
     if (auto to = view::shared.find(SM.getFileID(I->getDefinitionLoc())); from != g.items_file && to != view::shared.end())
-      view::add(view::number(SM.getFileEntryForID(from)), to->second);
+      view::add(view::number(SM.getFileEntryForID(from)), to->second, SM.getFileOffset(Loc));
   }
   void Defined(const Token &T, const MacroDefinition &MD, SourceRange) override { guard(T.getLocation(), MD); }
   void Ifndef(SourceLocation Loc, const Token &, const MacroDefinition &MD) override { guard(Loc, MD); }
@@ -1785,7 +1785,7 @@ struct IncludeRecorder : PPCallbacks {
     if (!F || g.file >= 0) return;
     FileID from = SM.getFileID(Loc);
     string to = path_of(F->getFileEntry());
-    if (from != g.items_file || (g.layer == 0 && !g.forced.empty())) view::add(view::number(SM.getFileEntryForID(from)), view::number(&F->getFileEntry()));
+    if (from != g.items_file || (g.layer == 0 && !g.forced.empty())) view::add(view::number(SM.getFileEntryForID(from)), view::number(&F->getFileEntry()), SM.getFileOffset(Loc));
     const unsigned header = view::number(&F->getFileEntry());
     if (from == g.items_file) of_item.have.clear();
     fresh = of_item.contains(header) ? SourceLocation() : Loc;

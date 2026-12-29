@@ -21,16 +21,25 @@ namespace view {
 // A header is a number here. 0 stands for the options, which can include some too.
 inline unsigned number(const clang::FileEntry *F) { return F ? F->getUID() + 1 : 0; }
 
-static std::vector<std::vector<unsigned>> includes(1);       // by header
+struct Include {
+  unsigned header, at; // and where it is in the text
+};
+static std::vector<std::vector<Include>> includes(1);        // by header, in the order of the text
 static llvm::DenseMap<clang::FileID, unsigned> shared;       // the texts that layers have read
 static std::vector<std::pair<unsigned, unsigned>> texts;     // the same in order: where each begins, and its header
 static std::vector<unsigned> ends;                           // how many texts there are after each layer
-static std::vector<std::pair<clang::Decl *, unsigned>> kept; // definitions for the files that include this header
+struct Kept {
+  clang::Decl *D;
+  unsigned header, at;
+};
+static std::vector<Kept> kept;                               // definitions for the files that include this header
 static std::vector<clang::CXXRecordDecl *> tables;           // classes whose virtual tables shared headers use
 
-inline void add(unsigned from, unsigned to) {
+inline void add(unsigned from, unsigned to, unsigned at) {
   if (from >= includes.size()) includes.resize(from + 64);
-  if (auto &all = includes[from]; std::find(all.begin(), all.end(), to) == all.end()) all.push_back(to);
+  auto &all = includes[from];
+  if (std::any_of(all.begin(), all.end(), [&](auto &i) { return i.header == to; })) return;
+  all.insert(std::upper_bound(all.begin(), all.end(), at, [](unsigned at, auto &i) { return at < i.at; }), {to, at});
 }
 
 // A layer begins to read a text, perhaps that of a header.
@@ -51,13 +60,16 @@ inline unsigned layer_of(unsigned header) {
 struct Headers {
   std::vector<char> have;
   bool contains(unsigned h) const { return h < have.size() && have[h]; }
+  bool add_alone(unsigned h) { // whether it is new
+    if (h >= have.size()) have.resize(h + 256);
+    return !std::exchange(have[h], 1);
+  }
   void add(unsigned h) { // and all that it includes
     std::vector<unsigned> todo = {h};
     while (!todo.empty()) {
       h = todo.back(), todo.pop_back();
-      if (h >= have.size()) have.resize(h + 256);
-      if (std::exchange(have[h], 1) || h >= includes.size()) continue;
-      todo.insert(todo.end(), includes[h].begin(), includes[h].end());
+      if (!add_alone(h) || h >= includes.size()) continue;
+      for (auto &i : includes[h]) todo.push_back(i.header);
     }
   }
 };
@@ -154,31 +166,41 @@ template <class F> bool keep(clang::SourceManager &SM, clang::Decl *D, F &&hand_
       if (!keep(SM, d, hand_on)) return false;
     return true;
   }
-  auto it = shared.find(SM.getFileID(SM.getExpansionLoc(explicit_instance(D) ? cast<FunctionDecl>(D)->getPointOfInstantiation() : D->getLocation())));
+  const auto [text, at] = SM.getDecomposedExpansionLoc(explicit_instance(D) ? cast<FunctionDecl>(D)->getPointOfInstantiation() : D->getLocation());
+  auto it = shared.find(text);
   if (it == shared.end()) return hand_on(D);
-  kept.push_back({D, it->second});
+  kept.push_back({D, it->second, at});
   return true;
 }
 
 static std::vector<std::pair<clang::SourceLocation, unsigned>> arrivals; // what the file includes, and where
 
 // For a compiler: hands on the definitions of what the file includes before this place, or anywhere if it is invalid.
+// The layers may have read the headers in another order. Start-up code runs in that of the file.
 template <class F> void release(clang::SourceManager &SM, clang::SourceLocation place, F &&hand_on) {
   static Headers reached;
   static size_t arrived = 0;
-  if (kept.empty()) return;
-  bool more = reached.have.empty();
-  if (more) reached.add(0);
+  static llvm::DenseMap<unsigned, std::vector<Kept>> by_header;
+  auto visit = [&](auto &self, unsigned header) -> void {
+    if (!reached.add_alone(header)) return;
+    std::vector<Kept> own;
+    if (auto it = by_header.find(header); it != by_header.end()) own = std::move(it->second), by_header.erase(it);
+    auto next = own.begin();
+    if (header < includes.size())
+      for (auto &i : includes[header]) {
+        for (; next != own.end() && next->at < i.at; ++next) hand_on(next->D);
+        self(self, i.header);
+      }
+    for (; next != own.end(); ++next) hand_on(next->D);
+  };
+  for (auto &k : std::exchange(kept, {})) by_header[k.header].push_back(k);
+  if (by_header.empty()) return;
+  visit(visit, 0);
   for (; arrived < arrivals.size(); ++arrived) {
     auto &[at, header] = arrivals[arrived];
     if (place.isValid() && !SM.isBeforeInTranslationUnit(at, SM.getExpansionLoc(place))) break;
-    more |= !reached.contains(header), reached.add(header);
+    visit(visit, header);
   }
-  if (!more) return;
-  auto all = std::exchange(kept, {});
-  for (auto &[D, header] : all)
-    if (reached.contains(header)) hand_on(D);
-    else kept.push_back({D, header});
 }
 
 // Finds out which #includes are inside of braces. A header is something else there: its functions are in a namespace, or
