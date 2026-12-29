@@ -52,11 +52,11 @@ RocksDB has 351 files. These are its times at `-O0` with 32 jobs on an EPYC 7B13
 | | Fast build | `-identical` | Clang |
 |---|---:|---:|---:|
 | Full build | 5.0 s | 42 s | 46 s |
-| First edit of `db_impl_write.cc` | 0.15 s | 7.7 s | 8.0 s |
-| Next edits | 0.15 s | 4.0 s | 8.0 s |
+| First edit of `db_impl_write.cc` | 0.15 s | 7.4 s | 8.0 s |
+| Next edits | 0.15 s | 3.6 s | 8.0 s |
 | No change | 0.02 s | 0.09 s | |
 
-The GNU linker takes 2.3 s of each edit. The time for Clang is one compile of the file and the link.
+The GNU linker takes 1.9 s of each edit. The time for Clang is one compile of the file and the link.
 
 Files compile again in each build if Clang writes more than the object for them. This applies to `--coverage`, `-gsplit-dwarf` and `-MMD`. With `-save-temps`, Clang does the whole build. Programs that contain `__DATE__` or `__TIME__` differ in each build with any compiler. In a program with C and C++ files, `clang` compiles the C files and their objects come last.
 

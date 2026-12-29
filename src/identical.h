@@ -336,7 +336,7 @@ static bool link_program(const Plan &plan) {
   vector<string> cmd = plan.link;
   cmd.push_back("--dependency-file=" + list);
   const int64_t start = file_time();
-  if (!wait_ok(run(cmd, log))) return wait_ok(run(plan.link)); // for its own messages, or it has no such option
+  if (!wait_ok(run(cmd, log, true))) return wait_ok(run(plan.link)); // for its own messages, or it has no such option
   fputs(read_file(log).c_str(), stderr);
   string text = "made 0\n";
   auto add = [&](const string &path, bool made) {
