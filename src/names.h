@@ -90,6 +90,7 @@ public:
 
   // Whether a header or a file has this word.
   bool known(llvm::StringRef word) const { return ids.count(word); }
+  size_t count() const { return ids.size(); }
 
   // The names in the linker name of a function or variable. C++ writes each one after its length. A name can end in a
   // digit, so a length can start at any digit. A name too many only adds files.
@@ -131,6 +132,8 @@ public:
     why = clear ? "" : "its conditions";
     vector<const Declaration *> gone, fresh;
     compare(old.declarations, now.declarations, gone, fresh);
+    // A missing semicolon, for example, or members in another order
+    if (clear && gone.empty() && fresh.empty() && old.words != now.words) clear = false, why = "a change outside of its declarations";
     // A function of which only the body changed
     for (auto *&a : gone)
       for (auto *&b : fresh)
@@ -266,6 +269,7 @@ private:
   struct Header {
     vector<Declaration> declarations;
     vector<Id> conditions; // the text of all directives except #define
+    uint64_t words = 0;    // of all its text without comments
   };
 
   llvm::StringMap<Id> ids;
@@ -706,6 +710,7 @@ private:
     Parser p{*this, lex(text), {}};
     intern("");
     for (size_t i = 0; i < p.t.size();) i = p.level(i, 0, 0);
+    for (auto &t : p.t) p.out.words = (p.out.words ^ t.id) * 0x9e3779b97f4a7c15 + 1;
     return std::move(p.out);
   }
 
