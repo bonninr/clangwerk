@@ -1899,7 +1899,12 @@ static bool compile(const vector<unsigned> &todo) {
     g.shared->state[i] = Unknown;
     return once(i, worker);
   };
-  if (todo.size() == 1) return one(todo[0], 0);
+  auto wait_for_gate = [&] {
+    for (unsigned gate; (gate = g.shared->gate[g.layer]) && g.shared->next[g.layer] >= gate - 1 && g.shared->next[g.layer] < todo.size() && !g.shared->cancel;) usleep(500);
+  };
+  // The server can take back what has not started yet, and compile it with more headers. So every file counts as started here.
+  auto take = [&]() -> unsigned { return g.shared->cancel ? todo.size() : g.shared->next[g.layer].fetch_add(1); };
+  if (todo.size() == 1) return wait_for_gate(), !take() && one(todo[0], 0);
   // One worker for each thread. A worker forks its compilers one after the other, so that copying the
   // page tables happens in parallel too.
   vector<pid_t> workers;
@@ -1913,9 +1918,9 @@ static bool compile(const vector<unsigned> &todo) {
       if (g.shared->background) setpriority(PRIO_PROCESS, 0, 10);
       for (bool more = true;; more = w >= ahead) {
         if (!more) _exit(0);
-        for (unsigned gate; (gate = g.shared->gate[g.layer]) && g.shared->next[g.layer] >= gate - 1 && g.shared->next[g.layer] < todo.size() && !g.shared->cancel;) usleep(500);
+        wait_for_gate();
         while (queue && sem_wait(&g.shared->slots)) {}
-        unsigned k = g.shared->cancel ? todo.size() : g.shared->next[g.layer].fetch_add(1);
+        const unsigned k = take();
         if (k < todo.size() && one(todo[k], w)) return true;
         if (queue) sem_post(&g.shared->slots);
         if (k >= todo.size()) _exit(0);
@@ -2926,7 +2931,8 @@ static void find_forced_headers() {
     string text = object(g.file, ".text"), new_text = text + ".new";
     auto &SM = CI.getSourceManager();
     llvm::StringRef used = SM.getBufferData(g.first);
-    ok = ok && write_file(new_text, used.data(), used.size());
+    const string object_now = ok ? read_file(made) : "";
+    ok = ok && !object_now.empty() && write_file(new_text, used.data(), used.size());
     find_places(SM);
     const string list = places.write(text_key(used)), numbers = object(g.file, ".lines");
     // Without this file there are none. One with the key of another text says that they are not known.
@@ -2947,7 +2953,7 @@ static void find_forced_headers() {
       put_list();
       ok = put_text() && !rename(made.c_str(), path.c_str());
       if (ok) g.shared->state[g.unit] = Kept;
-    } else if (ok && read_file(made) == read_file(path)) {
+    } else if (ok && object_now == read_file(path)) {
       unlink(made.c_str()), put_list();
       ok = put_text();
       if (ok) g.shared->state[g.unit] = Same;
