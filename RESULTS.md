@@ -80,49 +80,49 @@ Time of the whole command, from the call to the linked program. Clang inside cwk
 
 ## Optimised builds
 
-Times with `-O3`, on two Intel Xeon Gold 6152 processors with 42 threads available. The speed of this machine changes with the load of its other users. For Jolt Physics and Bullet, the three compilers therefore took turns. For RocksDB, FTLC and Clangwerk took turns with the full builds. The RocksDB edits and all RocksDB times of Clang are from separate runs on the same machine. Each time is the middle of three runs, or of five for the full builds of RocksDB. Clang made each full build once.
+Times with `-O3`, on two Intel Xeon Gold 6152 processors with 42 threads available. The speed of this machine changes with the load of its other users. For Jolt Physics and Bullet, the three compilers therefore took turns. For RocksDB, FTLC and Clangwerk took turns with the full builds. The RocksDB edits and all RocksDB times of Clang are from separate runs on the same machine. Each time is the middle of three runs. Clang made each full build once.
 
-| | Clang 23 | FTLC 0.5.0 | Clangwerk |
+| | Clang 23 | FTLC 0.5.3 | Clangwerk |
 |---|---:|---:|---:|
-| RocksDB, small source file | 0.65 s | 4.57 s | **0.23 s** |
-| RocksDB, source file of 3,000 lines | 6.01 s | 4.57 s | **0.39 s** |
-| RocksDB, largest source file | 9.68 s | 4.57 s | **0.57 s** |
-| RocksDB, comment in a header | – | 4.57 s | **0.08 s** |
-| RocksDB, inline method in a header | 12.52 s | 4.57 s | **0.87 s** |
-| RocksDB, new member in a header | – | 4.57 s | **1.69 s** |
-| RocksDB, header that most files use | 24.67 s | 4.57 s | **0.45 s** |
-| RocksDB, full build | 30.48 s | **4.57 s** | 7.62 s |
-| Jolt Physics, source file | 1.98 s | 5.00 s | **0.21 s** |
-| Jolt Physics, header that few files use | 3.99 s | 5.25 s | **0.23 s** |
-| Jolt Physics, header that all files use | 10.64 s | 5.33 s | **1.34 s** |
-| Jolt Physics, full build | 10.82 s | 5.50 s | **4.74 s** |
-| Bullet, source file | 0.74 s | 0.72 s | **0.13 s** |
-| Bullet, header that few files use | 1.14 s | 0.71 s | **0.20 s** |
-| Bullet, header that all files use | 4.22 s | 0.73 s | **0.59 s** |
-| Bullet, full build | 4.14 s | **0.71 s** | 1.77 s |
+| RocksDB, small source file | 0.65 s | 4.38 s | **0.13 s** |
+| RocksDB, source file of 3,000 lines | 6.01 s | 4.38 s | **0.48 s** |
+| RocksDB, largest source file | 9.68 s | 4.38 s | **0.28 s** |
+| RocksDB, comment in a header | – | 4.38 s | **0.04 s** |
+| RocksDB, inline method in a header | 12.52 s | 4.38 s | **0.38 s** |
+| RocksDB, new member in a header | – | 4.38 s | **1.63 s** |
+| RocksDB, header that most files use | 24.67 s | 4.38 s | **0.22 s** |
+| RocksDB, full build | 30.48 s | **4.38 s** | 6.57 s |
+| Jolt Physics, source file | 1.99 s | 4.67 s | **0.13 s** |
+| Jolt Physics, header that few files use | 4.05 s | 4.78 s | **0.18 s** |
+| Jolt Physics, header that all files use | 10.51 s | 5.38 s | **1.15 s** |
+| Jolt Physics, full build | 10.49 s | 4.60 s | **3.53 s** |
+| Bullet, source file | 0.72 s | 0.73 s | **0.08 s** |
+| Bullet, header that few files use | 1.12 s | 0.72 s | **0.17 s** |
+| Bullet, header that all files use | 4.16 s | 0.75 s | **0.37 s** |
+| Bullet, full build | 4.20 s | **0.70 s** | 1.85 s |
 
-The edits of Jolt Physics and Bullet change the body of a function in one source file or in one header (`bench/38-same-files.py`). The edits of RocksDB are in `bench/35-optimized-edits.py`. After an edit, Clang compiles the files that include the edited one, as Ninja would. FTLC compiles the complete program, so its RocksDB edits show the time of a full build. A dash stands for a time that we did not measure.
+The edits of Jolt Physics and Bullet change the body of a function in one source file or in one header (`bench/38-same-files.py`). The edits of RocksDB are in `bench/35-optimized-edits.py`. After an edit, Clang compiles the files that include the edited one, as Ninja would. FTLC compiles the complete program, so its RocksDB edits show the time of a full build. FTLC also has a cache, which is off by default. With `--cache`, an unchanged program takes 0.02 to 0.06 s, an edit of RocksDB with `-O3` takes 3.6 to 4.0 s, and the other edits take about as long as in the tables. A dash stands for a time that we did not measure.
 
-The same runs with `-O0`. Here the RocksDB edits of Clangwerk are the middle of six runs.
+The same runs with `-O0`.
 
-| | Clang 23 | FTLC 0.5.0 | Clangwerk |
+| | Clang 23 | FTLC 0.5.3 | Clangwerk |
 |---|---:|---:|---:|
-| RocksDB, small source file | 0.68 s | 3.29 s | **0.33 s** |
-| RocksDB, source file of 3,000 lines | 4.40 s | 3.29 s | **0.40 s** |
-| RocksDB, largest source file | 5.52 s | 3.29 s | **0.36 s** |
-| RocksDB, comment in a header | – | 3.29 s | **0.21 s** |
-| RocksDB, inline method in a header | 9.75 s | 3.29 s | **0.63 s** |
-| RocksDB, new member in a header | – | 3.29 s | **1.07 s** |
-| RocksDB, header that most files use | 23.36 s | 3.29 s | **0.53 s** |
-| RocksDB, full build | 26.38 s | **3.29 s** | 4.16 s |
-| Jolt Physics, source file | 2.14 s | 5.29 s | **0.17 s** |
-| Jolt Physics, header that few files use | 3.01 s | 5.37 s | **0.28 s** |
-| Jolt Physics, header that all files use | 11.82 s | 4.87 s | **1.54 s** |
-| Jolt Physics, full build | 12.78 s | 5.39 s | **3.81 s** |
-| Bullet, source file | 0.55 s | 0.60 s | **0.12 s** |
-| Bullet, header that few files use | 0.60 s | 0.60 s | **0.12 s** |
-| Bullet, header that all files use | 1.71 s | 0.56 s | **0.11 s** |
-| Bullet, full build | 2.18 s | **0.74 s** | 1.10 s |
+| RocksDB, small source file | 0.68 s | 2.92 s | **0.15 s** |
+| RocksDB, source file of 3,000 lines | 4.40 s | 2.92 s | **0.29 s** |
+| RocksDB, largest source file | 5.52 s | 2.92 s | **0.21 s** |
+| RocksDB, comment in a header | – | 2.92 s | **0.09 s** |
+| RocksDB, inline method in a header | 9.75 s | 2.92 s | **0.36 s** |
+| RocksDB, new member in a header | – | 2.92 s | **0.79 s** |
+| RocksDB, header that most files use | 23.36 s | 2.92 s | **0.45 s** |
+| RocksDB, full build | 26.38 s | **2.92 s** | 3.81 s |
+| Jolt Physics, source file | 1.47 s | 3.54 s | **0.09 s** |
+| Jolt Physics, header that few files use | 2.04 s | 3.57 s | **0.14 s** |
+| Jolt Physics, header that all files use | 7.47 s | 3.74 s | **0.98 s** |
+| Jolt Physics, full build | 7.39 s | 3.55 s | **2.46 s** |
+| Bullet, source file | 0.47 s | 0.53 s | **0.06 s** |
+| Bullet, header that few files use | 0.53 s | 0.54 s | **0.07 s** |
+| Bullet, header that all files use | 1.58 s | 0.52 s | **0.07 s** |
+| Bullet, full build | 1.57 s | **0.54 s** | 0.79 s |
 
 ## The Android runtime
 
@@ -130,11 +130,11 @@ The same runs with `-O0`. Here the RocksDB edits of Clangwerk are the middle of 
 
 | | Clang 23, `-O3` | Clangwerk, `-O3` | Clang 23, `-O0` | Clangwerk, `-O0` |
 |---|---:|---:|---:|---:|
-| Full build | 78.9 s | **19.6 s** | 68.1 s | **14.8 s** |
-| Edit of a source file | 8.8 s | **0.38 s** | 9.3 s | **0.25 s** |
-| Edit of a header that 87 files use | 30.0 s | **2.5 s** | 25.8 s | **1.2 s** |
-| Edit of a header that most files use | 73.2 s | **21.0 s** | 68.2 s | **10.4 s** |
-| Peak memory, full build | 11.4 GB | **9.8 GB** | 11.7 GB | **4.7 GB** |
+| Full build | 78.6 s | **19.5 s** | 62.0 s | **12.9 s** |
+| Edit of a source file | 8.6 s | **0.32 s** | 8.0 s | **0.23 s** |
+| Edit of a header that 87 files use | 26.8 s | **1.8 s** | 23.3 s | **1.6 s** |
+| Edit of a header that most files use | 65.9 s | **14.5 s** | 58.8 s | **8.8 s** |
+| Peak memory, full build | 11.7 GB | **9.7 GB** | 11.9 GB | **4.8 GB** |
 
 - `bench/48-android-runtime` fetches the sources and repeats the measurement on the machine of the optimised builds, with 42 processes.
 - Each edit changes the body of one function. Clang compiles every file that includes the edited one, as Ninja would. Its times leave out the search for these files.
@@ -174,7 +174,7 @@ The objects of two builds are compared function by function, taking the copy tha
 
 ## Popular projects
 
-We compiled 20 well-known C++ projects with the same flags in Clang, Clangwerk and FTLC 0.5.0, each file on its own. The table counts the files that compile. The last column names what the first remaining file of a project needs.
+We compiled 20 well-known C++ projects with the same flags in Clang, Clangwerk and FTLC 0.5.3, each file on its own. The table counts the files that compile. The last column names what the first remaining file of a project needs.
 
 | Project | Files | Clang | Clangwerk | FTLC | Needs |
 |---|---:|---:|---:|---:|---|
@@ -188,17 +188,17 @@ We compiled 20 well-known C++ projects with the same flags in Clang, Clangwerk a
 | fmt | 21 | 21 | 21 | 17 | Deeply nested expressions |
 | yaml-cpp | 31 | 31 | 31 | 31 |  |
 | leveldb | 38 | 38 | 38 | 38 |  |
-| ninja | 38 | 38 | 38 | 37 | `mknod` |
+| ninja | 38 | 38 | 38 | 38 |  |
 | flatbuffers | 40 | 40 | 40 | 4 | `strtoll_l` |
-| llama.cpp | 64 | 64 | 64 | 52 | `std::float_t` |
+| llama.cpp | 64 | 64 | 64 | 53 | `std::float_t` |
 | cppcheck | 71 | 71 | 71 | 70 | Declaration in an `if` condition |
 | Catch2 | 108 | 108 | 108 | 107 | `unique_ptr` |
 | nlohmann/json | 130 | 130 | 130 | 119 | Allocators of `char8_t` strings |
 | protobuf | 154 | 154 | 154 | 153 | `NT_GNU_BUILD_ID` |
 | Abseil | 161 | 161 | 161 | 160 | `NT_GNU_BUILD_ID` |
-| DuckDB | 211 | 211 | 211 | 182 | `push_back` with an explicit constructor |
-| RocksDB | 640 | 640 | 640 | 403 | `std::tr1` in the bundled googletest |
-| **Total** | **1,741** | **1,741** | **1,741** | **1,407** | |
+| DuckDB | 211 | 211 | 211 | 202 | A choice between constructors |
+| RocksDB | 640 | 640 | 640 | 403 | `DEFINE_string` of gflags |
+| **Total** | **1,741** | **1,741** | **1,741** | **1,429** | |
 
 For RocksDB, FTLC received the path of the installed gflags library as a flag. DuckDB joins its sources into 211 files by default. Without that it has about 2,200 files. Clangwerk built them into a program that runs SQL queries.
 
