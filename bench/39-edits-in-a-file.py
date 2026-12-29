@@ -2,7 +2,7 @@
 # Usage: 39-edits-in-a-file.py CWK [KIND...]. LEVELS=-O3 does one level, DIR is the work folder
 # '##' in the text stands for new functions, '%%' for calls of them, '~~' for a new overload
 # After each edit the program has to print what the same text prints when Clang compiles it
-import concurrent.futures, os, re, shutil, subprocess, sys, time
+import concurrent.futures, os, platform, re, shutil, subprocess, sys, time
 os.environ.update(CWK_CACHE='', CWK_KEEP_CODE='1'); os.environ.setdefault('CWK_VERIFY', '1') # keeps the code of small files too
 cwk, only, W = sys.argv[1], sys.argv[2:], os.environ.get('DIR', '/root/w/t39')
 CLANG, LEVELS = os.environ.get('CLANG', '/root/llvm-rel/bin/clang++'), os.environ.get('LEVELS', '-O0 -O3').split()
@@ -98,6 +98,7 @@ HEAD = ''.join(f'#include <{h}>\n' for h in 'algorithm coroutine cstdarg cstdio 
 
 def text(kind, turn):
     code, sum_ = K[kind]
+    if platform.machine() == 'aarch64': code = code.replace('movl %1, %0', 'mov %w0, %w1')
     code = code.replace('@@', ''.join(f'\n  puts("line {n}");' for n in range(turn)) + ('\n ' if turn else ''))
     new = lambda before, name: ''.join(f'{before}int {name}_{n}(int a) {{ static int k = {n}; auto l = [a] {{ return a + 1000; }}; return l() + k++; }}\n' for n in range(turn))
     code = code.replace('##', new('', 'added')).replace('@S#', new('static ', 'added')).replace('@N#', 'int shared(const char *a) { return 6; }\n' * (turn > 0))
@@ -130,4 +131,4 @@ with concurrent.futures.ThreadPoolExecutor(int(os.environ.get('J', '12'))) as po
     for kind, level, wrong, how in pool.map(lambda x: case(*x), [(k, l) for l in LEVELS for k in kinds]):
         n += 1; bad += bool(wrong); kept += 'kept' in how
         if wrong or os.environ.get('SHOW'): print(('WRONG ' if wrong else '') + f'{level} {kind}: {"; ".join(wrong)} | {", ".join(how[1:])}')
-print(f'{bad} wrong of {n} kinds of functions, {kept} took over single functions')
+print(f'{bad} wrong of {n} kinds of functions, {kept} took over single functions'); sys.exit(bad > 0)

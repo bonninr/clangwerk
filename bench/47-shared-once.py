@@ -1,10 +1,10 @@
 # 47-shared-once.py CWK: headers that a file can share, although they look different at first
 # Each program is built with Clang and with Clangwerk, from nothing and after an edit of each file. All have to print the
-# same, and no file may compile twice.
+# same, and no file may compile twice. JOBS has the job counts: with fewer than files, these start while headers still load.
 import glob, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 cwk = sys.argv[1] if len(sys.argv) > 1 else 'cwk'; clang = os.environ.get('CLANG', 'clang++'); top = os.environ.get('DIR') or tempfile.mkdtemp(); levels = os.environ.get('LEVELS', '-O0 -O3').split()
-os.environ['CWK_CACHE'] = ''
+os.environ.update(CWK_CACHE='', CWK_PASS_TIMES='1') # each compiler leaves a file with its times
 USERS = '\n'.join('extern int f%d();' % i for i in range(8)) + '\nint main() { int r = 0; ' + ' '.join('r = r * 7 + f%d();' % i for i in range(8)) + ' printf("%d\\n", r); }\n'
 CASES = {
     # A member template has its body in one file only, and others use the copy there
@@ -63,8 +63,8 @@ inline int C::k(int x) { Log l; for (int i = 0; i < x; ++i) l.s << i * n << " ";
 ONLY_IN = {'an explicit instance': (' Gram<Vec>::unused()', 4)} # at most so many objects have this function
 MAY_REPEAT = {'a macro with another value'}
 ONE_BY_ONE = {'functions of two base classes'}
-def check(level, name):
-    files = CASES[name]; d = os.path.join(top, re.sub(r'\W+', '-', name) + level); shutil.rmtree(d, ignore_errors=True); os.makedirs(d); wrong = checks = 0
+def check(level, name, jobs):
+    files = CASES[name]; d = os.path.join(top, re.sub(r'\W+', '-', name) + level + '-' + jobs); shutil.rmtree(d, ignore_errors=True); os.makedirs(d); wrong = checks = 0
     for f, text in files.items(): open(os.path.join(d, f), 'w', newline='\n').write(text)
     sources = [f for f in files if f.endswith('.cc')]; options = ['-std=c++20', '-w', level]
     run = lambda *a: subprocess.run(a, cwd=d, capture_output=True, text=True)
@@ -73,12 +73,14 @@ def check(level, name):
         for f in sources if step == 'first build' else [step] if step in files else []: run(clang, *options, '-c', f)
         r = run(clang, *[f[:-3] + '.o' for f in sources], '-o', 'ref'); want = run('./ref').stdout if not r.returncode else r.stderr
         if step == 'again': shutil.rmtree(os.path.join(d, 'o'), ignore_errors=True)
-        r = run(cwk, '-v', '-objdir', 'o', '-o', 'app', *(['-j', '1'] if name in ONE_BY_ONE else []), '--', *options, *sources); got = run('./app').stdout if not r.returncode else r.stderr[-700:]
+        r = run(cwk, '-v', '-objdir', 'o', '-o', 'app', '-j', '1' if name in ONE_BY_ONE else jobs, '--', *options, *sources); got = run('./app').stdout if not r.returncode else r.stderr[-700:]
         twice = re.findall(r'cwk: again.*|now comes from.*', r.stderr) if name not in MAY_REPEAT else []; checks += 1
+        started = len(glob.glob(os.path.join(d, 'o', 'times.*'))) if step == 'first build' else 0
+        if started > len(sources): twice.append(f'{started} compilers for {len(sources)} files')
         if name in ONLY_IN and not r.returncode:
             text, most = ONLY_IN[name]; have = sorted(os.path.basename(o) for o in glob.glob(os.path.join(d, 'o', '*.o')) if '.old.' not in o and '.was.' not in o and text in run('nm', '-C', '--defined-only', o).stdout)
             if not 0 < len(have) <= most: twice.append(f'{len(have)} objects have{text}: {" ".join(have)}')
-        if got != want or r.returncode or twice: wrong += 1; print(f'WRONG {level} {name}, {step}: {got.strip()[-600:]} instead of {want.strip()[-200:]}', *twice[:2], sep='\n   ', flush=True)
+        if got != want or r.returncode or twice: wrong += 1; print(f'WRONG {level} {name}, {jobs} jobs, {step}: {got.strip()[-600:]} instead of {want.strip()[-200:]}', *twice[:2], sep='\n   ', flush=True)
     run(cwk, '-stop', '-objdir', 'o'); return checks, wrong
-with ThreadPoolExecutor(8) as pool: all = [f.result() for f in [pool.submit(check, level, name) for level in levels for name in CASES]]
+with ThreadPoolExecutor(8) as pool: all = [f.result() for f in [pool.submit(check, level, name, jobs) for level in levels for name in CASES for jobs in (['1'] if name in ONE_BY_ONE else os.environ.get('JOBS', '4 32').split())]]
 print(f'{sum(c for c, _ in all)} checks, {sum(w for _, w in all)} wrong'); sys.exit(any(w for _, w in all))
