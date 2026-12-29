@@ -5219,7 +5219,7 @@ static void check_processor(int, char **, char **) {
 #ifdef __AVX2__
   __builtin_cpu_init();
   if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("fma")) return;
-  static const char text[] = "cwk: this build needs a processor with AVX2. build.sh makes one for this processor.\n";
+  static const char text[] = "cwk: this build needs a processor with AVX2. The x86_64-v2 package runs on this one, and so does a build of build.sh.\n";
 #else
   if (getauxval(16 /*AT_HWCAP*/) & 1 << 8) return; // the atomic instructions of Armv8.1
   static const char text[] = "cwk: this build needs a processor with Armv8.1. MARCH=armv8-a ./build.sh makes one for this processor.\n";
