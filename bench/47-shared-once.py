@@ -76,7 +76,7 @@ def check(level, name):
         r = run(cwk, '-v', '-objdir', 'o', '-o', 'app', *(['-j', '1'] if name in ONE_BY_ONE else []), '--', *options, *sources); got = run('./app').stdout if not r.returncode else r.stderr[-700:]
         twice = re.findall(r'cwk: again.*|now comes from.*', r.stderr) if name not in MAY_REPEAT else []; checks += 1
         if name in ONLY_IN and not r.returncode:
-            text, most = ONLY_IN[name]; have = sorted(os.path.basename(o) for o in glob.glob(os.path.join(d, 'o', '*.o')) if '.old.' not in o and text in run('nm', '-C', '--defined-only', o).stdout)
+            text, most = ONLY_IN[name]; have = sorted(os.path.basename(o) for o in glob.glob(os.path.join(d, 'o', '*.o')) if '.old.' not in o and '.was.' not in o and text in run('nm', '-C', '--defined-only', o).stdout)
             if not 0 < len(have) <= most: twice.append(f'{len(have)} objects have{text}: {" ".join(have)}')
         if got != want or r.returncode or twice: wrong += 1; print(f'WRONG {level} {name}, {step}: {got.strip()[-600:]} instead of {want.strip()[-200:]}', *twice[:2], sep='\n   ', flush=True)
     run(cwk, '-stop', '-objdir', 'o'); return checks, wrong

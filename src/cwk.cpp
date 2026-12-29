@@ -66,6 +66,7 @@
 #include "clang/AST/MangleNumberingContext.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/VTableBuilder.h"
+#include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/DiagnosticLex.h"
 #include "clang/Basic/DiagnosticOptions.h"
 #include "clang/Basic/TargetInfo.h"
@@ -83,6 +84,8 @@
 #include "clang/Lex/Pragma.h"
 #include "clang/Lex/Preprocessor.h"
 #include "clang/Sema/Sema.h"
+#include "clang/Serialization/ASTReader.h"
+#include "clang/Serialization/PCHContainerOperations.h"
 #include "clang/Sema/TemplateInstCallback.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/IR/InstIterator.h"
@@ -325,6 +328,12 @@ static struct {
     bool popular;
   };
   vector<Group> groups; // still to load
+  vector<string> forced;  // items that the options include before the text of every file. Layer 1 reads them
+  Paths unproven;              // headers that changed since the last build without errors
+  std::set<unsigned> checking; // files that compile only to find errors in one
+  size_t bodies_before = 0;    // how many bodies the shared headers have kept as text
+  bool unforced = false;  // they do not compile, so there are no shared headers
+  std::map<string, Stamp> first_read; // what the first process has read. Only a new server reads it again
   Paths dropped;        // items that do not compile together with the others
   vector<Group> in_order; // the groups before a change put some items last
   Paths moved_up;         // the items that load earlier than before for that
@@ -387,6 +396,7 @@ static struct {
     std::set<unsigned> files;
   };
   std::unordered_map<string, Inlined> inlined;
+  size_t names_seen = 0; // how many words were known when the names in all of these were looked up
   NameIndex::Reach reach;         // of the changes since every file was last up to date
   vector<unsigned> learn;         // files whose names and symbols to read
   std::set<string> orphans;       // functions that may have lost their only definition
@@ -820,7 +830,7 @@ static void parse_now(FunctionDecl *F) {
   Sema &S = g.ci->getSema();
   S.TUScope = g.scope;
   auto it = S.LateParsedTemplateMap.find(F);
-  if (it == S.LateParsedTemplateMap.end()) return;
+  if (it == S.LateParsedTemplateMap.end() || !F->isLateTemplateParsed()) return; // a second body would be a second definition
   S.LateTemplateParser(S.OpaqueParser, *it->second);
   S.DefineUsedVTables();
   S.PerformPendingInstantiations(/*LocalOnly=*/false, /*AtEndOfTU=*/true);
@@ -1775,7 +1785,7 @@ struct IncludeRecorder : PPCallbacks {
     if (!F || g.file >= 0) return;
     FileID from = SM.getFileID(Loc);
     string to = path_of(F->getFileEntry());
-    if (from != g.items_file) view::add(view::number(SM.getFileEntryForID(from)), view::number(&F->getFileEntry()));
+    if (from != g.items_file || (g.layer == 0 && !g.forced.empty())) view::add(view::number(SM.getFileEntryForID(from)), view::number(&F->getFileEntry()));
     const unsigned header = view::number(&F->getFileEntry());
     if (from == g.items_file) of_item.have.clear();
     fresh = of_item.contains(header) ? SourceLocation() : Loc;
@@ -1857,7 +1867,7 @@ static bool compile(const vector<unsigned> &todo) {
     pid_t p = fork();
     if (p == 0) {
       start_process();
-      g.unit = i, g.file = file_of(i);
+      g.unit = i, g.file = file_of(i), g.bodies_before = g.ci->getSema().LateParsedTemplateMap.size();
       if (getenv("CWK_PASS_TIMES")) pass_times = new PassTimes, pass_times->start = PassTimes::cpu(), prctl(PR_SET_NAME, "cwk-front");
       if (g.unit != g.file) share.on = true, share.unit = g.shared->units[i - g.files.size()];
       llvm::FoldingSetSparse = false;
@@ -1983,6 +1993,7 @@ struct NewBodies {
   };
   llvm::DenseMap<FileID, Header> headers;
   llvm::DenseSet<FileID> made; // the texts of the new bodies
+  vector<FunctionDecl *> renewed; // the functions that have them
 
   [[noreturn]] static void stale_layer(const char *why) {
     if (g.verbose) fprintf(stderr, "cwk: headers in memory: %s\n", why);
@@ -2154,16 +2165,43 @@ struct NewBodies {
       if (auto *F = const_cast<FunctionDecl *>(D); F->isLateTemplateParsed() && !text->Toks.empty() && headers.count(SM.getDecomposedExpansionLoc(F->getLocation()).first)) late.push_back({F, text.get()});
     part::Range was, is;
     for (auto &[F, text] : late)
-      if (auto *H = changed(F, was, is)) text->Toks = read(*H, was, is, text->Toks.back().getLocation());
+      if (auto *H = changed(F, was, is)) text->Toks = read(*H, was, is, text->Toks.back().getLocation()), renewed.push_back(F);
     if (llvm::all_of(headers, [](auto &h) { return llvm::all_of(h.second.done, [](bool d) { return d; }); })) return;
     vector<FunctionDecl *> parsed;
     find(g.ci->getASTContext().getTranslationUnitDecl(), parsed);
     for (auto *F : parsed)
-      if (auto *H = changed(F, was, is)) unparse(F, *H, was, is);
+      if (auto *H = changed(F, was, is)) unparse(F, *H, was, is), renewed.push_back(F);
     // The server only asks for this if nothing else changed since it read the header. A layer can have an older text.
     for (auto &[file, H] : headers)
       if (auto it = std::find(H.done.begin(), H.done.end(), false); it != H.done.end())
         stale_layer(("a change that is in no function: " + H.path + ":" + std::to_string(1 + H.old.take_front(H.hunks[it - H.done.begin()].begin).count('\n'))).c_str());
+  }
+  // The headers in which this file finds the errors for all.
+  static Paths to_check() {
+    Paths all;
+    if (g.file < 0 || (share.on && share.unit.number)) return all;
+    const string list = read_file(g.objdir + "/checks");
+    for (llvm::StringRef rest = list, l; !rest.empty();)
+      if (std::tie(l, rest) = rest.split('\n'); l.consume_front(std::to_string(g.file) + " ")) all.insert(l.str());
+    return all;
+  }
+  // The bodies that this file does not use can have errors too.
+  void parse_rest() {
+    if (g.file < 0) return;
+    vector<FunctionDecl *> all = std::exchange(renewed, {});
+    // If a brace is missing at the end of a header, the last body goes on into this file.
+    SourceManager &SM = g.ci->getSourceManager();
+    auto &late = g.ci->getSema().LateParsedTemplateMap;
+    for (size_t i = g.bodies_before; i < late.size(); ++i) {
+      auto &[D, text] = late.begin()[i];
+      if (text->Toks.empty() || SM.getDecomposedExpansionLoc(D->getLocation()).first == SM.getDecomposedExpansionLoc(text->Toks.back().getLocation()).first) continue;
+      if (view::hides(D->getLocation())) without_shared("a function of one of them has no end", view::shared.lookup(SM.getDecomposedExpansionLoc(D->getLocation()).first));
+      all.push_back(const_cast<FunctionDecl *>(D));
+    }
+    if (const Paths headers = to_check(); !headers.empty())
+      for (auto &[D, text] : late) // as far as this file sees them
+        if (auto E = SM.getFileEntryRefForID(SM.getDecomposedExpansionLoc(D->getLocation()).first); E && headers.count(path_of(E->getFileEntry())) && !view::hides(D->getLocation())) all.push_back(const_cast<FunctionDecl *>(D));
+    for (auto *F : all) parse_now(F);
   }
   // Everything that the new code defines has to have its new body.
   void check(const FunctionDecl *F) {
@@ -2225,6 +2263,7 @@ static void find_changed_functions(SourceManager &SM) {
     }
   }
   if (hunks->empty() && changes.touched.empty() && changes.wanted.empty() && changes.moved.empty()) { // only comments
+    if (!NewBodies::to_check().empty()) return give_up("it checks a header");
     g.shared->state[g.unit] = Same;
     _exit(0);
   }
@@ -2348,6 +2387,10 @@ struct StepHandler : PragmaHandler {
     g.scope = g.ci->getSema().TUScope;
     PP.addPPCallbacks(std::make_unique<SharedHeaderGuard>(PP.getSourceManager(), PP.getLangOpts()));
     enter(PP, Tok, g.first, L);
+    if (g.layer || g.forced.empty()) return;
+    string text;
+    for (auto &item : g.forced) text += "#include " + item + "\n";
+    PP.EnterSourceFile(PP.getSourceManager().createFileID(llvm::MemoryBuffer::getMemBufferCopy(text, "<command line>"), SrcMgr::C_User, 0, 0, L), nullptr, L);
   }
 };
 
@@ -2752,6 +2795,38 @@ static void use_large_pages_for_code() {
 }
 
 // The process that becomes layer 0. Every other layer and every compiler is a fork of it.
+// What Clang makes of the options.
+static std::shared_ptr<CompilerInvocation> read_options(CreateInvocationOptions how = {}) {
+  string text;
+  for (int i = 0; i <= max_layers; ++i) text += g.c ? "#pragma cwk step\nextern int cwk_step;\n" : "#pragma cwk step\n;\n";
+  const string main_file = g.objdir + (g.c ? "/cwk-main.c" : "/cwk-main.cc");
+  write_file(main_file, text.data(), text.size());
+  vector<const char *> args = {own_clang().c_str()};
+  if (g.c) args.push_back("--driver-mode=gcc");
+  for (auto &f : g.flags) args.push_back(f.c_str());
+  args.push_back("-fsyntax-only");
+  args.push_back(main_file.c_str());
+  return createInvocation(args, std::move(how));
+}
+
+// The headers of -include, and the one that a precompiled header was made of. An edit there has to count like one in any
+// other header, so the layers read them.
+static void find_forced_headers() {
+  DiagnosticOptions options;
+  CreateInvocationOptions how;
+  how.Diags = CompilerInstance::createDiagnostics(*llvm::vfs::getRealFileSystem(), options, new IgnoringDiagConsumer);
+  auto diags = how.Diags;
+  auto inv = read_options(std::move(how));
+  if (!inv) return; // the first process says why
+  auto &PP = inv->getPreprocessorOpts();
+  vector<string> names = PP.Includes;
+  if (names.empty() && !PP.ImplicitPCHInclude.empty()) {
+    FileManager files(inv->getFileSystemOpts());
+    if (string from = ASTReader::getOriginalSourceFile(PP.ImplicitPCHInclude, files, RawPCHContainerReader(), *diags); !from.empty()) names.push_back(from);
+  }
+  for (auto &name : names) g.forced.push_back("\"" + name + "\"");
+}
+
 [[noreturn]] static void run_clang() {
   use_large_pages_for_code();
   profile::start();
@@ -2767,12 +2842,8 @@ static void use_large_pages_for_code() {
     InstantiateNow = instantiate_now;
   }
   ParseNow = parse_now;
-  BeforeFinalWarnings = before_final_warnings;
+  BeforeFinalWarnings = [](Sema &S) { new_bodies.parse_rest(), before_final_warnings(S); };
   DelayInlineBodies = g.store_bodies;
-  string text;
-  for (int i = 0; i <= max_layers; ++i) text += g.c ? "#pragma cwk step\nextern int cwk_step;\n" : "#pragma cwk step\n;\n";
-  string main_file = g.objdir + (g.c ? "/cwk-main.c" : "/cwk-main.cc");
-  write_file(main_file, text.data(), text.size());
   spdlog::set_level(spdlog::level::off); // TPDE reports what it hands back to LLVM
   // All that LLVM was built with, as --target may name another one.
   llvm::InitializeAllTargetInfos();
@@ -2781,13 +2852,9 @@ static void use_large_pages_for_code() {
   llvm::InitializeAllAsmPrinters();
   llvm::InitializeAllAsmParsers();
 
-  vector<const char *> args = {own_clang().c_str()};
-  if (g.c) args.push_back("--driver-mode=gcc");
-  for (auto &f : g.flags) args.push_back(f.c_str());
-  args.push_back("-fsyntax-only");
-  args.push_back(main_file.c_str());
-  std::shared_ptr<CompilerInvocation> inv = createInvocation(args);
+  std::shared_ptr<CompilerInvocation> inv = read_options();
   if (!inv) _exit(1);
+  if (!g.forced.empty()) inv->getPreprocessorOpts().Includes.clear(), inv->getPreprocessorOpts().ImplicitPCHInclude.clear();
   inv->getFrontendOpts().DisableFree = true;
   inv->getFrontendOpts().SkipFunctionBodies = true; // ChangesConsumer has the last word
   inv->getCodeGenOpts().DisableFree = true;
@@ -2932,6 +2999,9 @@ static void finish_compiling(int layer) {
   if (answer(layer) != 'D') fprintf(stderr, "cwk: a layer ended early\n"), _exit(1);
 }
 
+// Whether this layer reads the headers of the options.
+static bool is_forced(size_t layer) { return layer == 1 && !g.forced.empty(); }
+
 static bool loading() { return !g.layers.empty() && !g.layers.back().ready; }
 
 // Starts to load the next group of headers.
@@ -2968,6 +3038,36 @@ static void load_next() {
   }
 }
 
+// What a layer has read.
+static void read_notes(Layer &l) {
+  std::ifstream info(g.objdir + "/layer");
+  for (string kind, a, b; std::getline(info, kind, '\t');) {
+    if (kind == "H") {
+      std::getline(info, a);
+      l.headers.insert(a);
+      Stamp s = stamp(a);
+      auto [it, fresh] = g.stamps.emplace(a, s);
+      if (!fresh && it->second != s) l.unsure.insert(a); // the next look for changes deals with it
+      if (s.time >= l.began) it->second = {}, l.unsure.insert(a);
+      continue;
+    }
+    std::getline(info, a, '\t'), std::getline(info, b);
+    if (kind == "I") g.item_path[a] = b;
+    else g.graph[a].push_back(b);
+  }
+}
+
+// The headers that these messages have errors for. The next build checks them again.
+static void find_unproven(const string &log) {
+  for (llvm::StringRef rest = log, m; !rest.empty();) {
+    std::tie(m, rest) = rest.split('\n');
+    if (!m.contains(": error: ")) continue;
+    llvm::SmallString<256> path;
+    if (llvm::sys::fs::real_path(m.split(": error: ").first.rsplit(':').first.rsplit(':').first, path)) continue;
+    if (string p = path.str().str(); std::none_of(g.files.begin(), g.files.end(), [&](auto &f) { return f.path == p; })) g.unproven.insert(p);
+  }
+}
+
 // Takes the answer of the layer that is loading, and starts the next one.
 static void loaded() {
   int i = g.layers.size() - 1;
@@ -2979,12 +3079,20 @@ static void loaded() {
     if (g.layers[i - 1].compiling) // the files do not wait for another attempt
       for (auto &group : g.groups) group.popular = false;
   };
+  if (c != 'R' && is_forced(i)) { // every file reads them itself, and reports what is wrong
+    int bad;
+    if (c == 'F') receive(g.pipes[i][0], &bad, sizeof bad);
+    if (g.verbose) fprintf(stderr, "cwk: no shared headers, as those of the options do not compile\n");
+    g.groups.clear(), g.in_order.clear(), g.moved_up.clear(), g.unforced = true;
+    return drop_layers(i);
+  }
   if (c != 'R') {
     int bad = -1;
     if (c == 'F') receive(g.pipes[i][0], &bad, sizeof bad);
     vector<string> items = l.items;
-    if (l.bodies) { // a body has an error: the files that need it report it
+    if (l.bodies) { // a body has an error: the files that need it report it, or else the next build
       g.store_bodies = false;
+      find_unproven(read_file(g.objdir + "/layers.log"));
       again({}, false);
       return load_next();
     }
@@ -3013,21 +3121,7 @@ static void loaded() {
     }
     return load_next();
   }
-  std::ifstream info(g.objdir + "/layer");
-  for (string kind, a, b; std::getline(info, kind, '\t');) {
-    if (kind == "H") {
-      std::getline(info, a);
-      l.headers.insert(a);
-      Stamp s = stamp(a);
-      auto [it, fresh] = g.stamps.emplace(a, s);
-      if (!fresh && it->second != s) l.unsure.insert(a); // the next look for changes deals with it
-      if (s.time >= l.began) it->second = {}, l.unsure.insert(a);
-      continue;
-    }
-    std::getline(info, a, '\t'), std::getline(info, b);
-    if (kind == "I") g.item_path[a] = b;
-    else g.graph[a].push_back(b);
-  }
+  read_notes(l);
   l.ready = true;
   if (g.verbose) fprintf(stderr, "cwk: layer %d: %zu items, %zu files, %.3f s\n", i, l.items.size(), l.headers.size(), (clock_ns() - l.began) * 1e-9);
   if (l.bodies) send(g.pipes[i][0], "M", 1); // files start from here that cannot use the layers above
@@ -3053,16 +3147,17 @@ static Paths leading_to(const Paths &changed) {
 
 // Replaces the layers that read a changed header. What leads to it loads last from now on.
 static void replace_layers(const Paths &changed) {
-  size_t from = 0;
+  size_t from = 1; // for the first process see next_call
   auto hit = [&](const Layer &l) { return std::any_of(changed.begin(), changed.end(), [&](auto &c) { return l.headers.count(c); }); };
   while (from < g.layers.size() && !hit(g.layers[from])) ++from;
-  if (from == g.layers.size()) return;
+  if (from >= g.layers.size()) return;
   Paths affected = leading_to(changed);
   vector<decltype(g.groups)::value_type> groups, in_order;
   vector<string> late, late_others; // apart, as a file that has to avoid one of the others can still use the popular ones
   for (size_t i = from; i < g.layers.size(); ++i) {
     if (g.layers[i].bodies) continue;
     in_order.push_back({g.layers[i].items, g.layers[i].popular});
+    if (is_forced(i)) continue;
     vector<string> keep;
     for (auto &item : g.layers[i].items) {
       bool bad = affected.count(g.item_path[item]);
@@ -3070,6 +3165,7 @@ static void replace_layers(const Paths &changed) {
     }
     if (!keep.empty()) groups.push_back({keep, g.layers[i].popular});
   }
+  const bool forced = is_forced(from);
   drop_layers(from);
   ++g.generation;
   in_order.insert(in_order.end(), g.groups.begin(), g.groups.end());
@@ -3080,6 +3176,7 @@ static void replace_layers(const Paths &changed) {
   g.groups.insert(g.groups.begin(), groups.begin(), groups.end());
   if (!late.empty()) g.groups.insert(std::find_if(g.groups.begin(), g.groups.end(), [](auto &x) { return !x.popular; }), {late, true});
   if (!late_others.empty()) g.groups.push_back({late_others, false});
+  if (forced) g.groups.insert(g.groups.begin(), {g.forced, true});
 }
 
 // A layer that is still loading can have read a header before it changed. Nothing is known about its headers yet.
@@ -3343,6 +3440,7 @@ static void choose_headers() {
     if (n < popular) others.push_back(item);
     else if (item[0] == '<') library.push_back(item);
     else project.insert(item);
+  if (!g.forced.empty()) g.groups.push_back({g.forced, true});
   if (!library.empty()) g.groups.push_back({library, true});
   vector<string> group;
   int step = 1;
@@ -3772,6 +3870,7 @@ static void save_state() {
     if (auto k = g.kept.find(i); k != g.kept.end())
       for (auto &path : k->second) files += "K " + path + "\n";
   }
+  for (auto &header : g.unproven) files += "U " + header + "\n";
   string text = std::to_string(g.key) + "\n" + std::to_string(g.linked && !any_part()) + " " + std::to_string(g.program.time) + " " +
                 std::to_string(g.program.size) + "\n" + paths + files;
   string temporary = state_file() + ".new";
@@ -3864,6 +3963,8 @@ static void load_state() {
       std::getline(l, path);
       g.stamps[path] = s;
       paths.push_back(path);
+    } else if (line[0] == 'U') {
+      g.unproven.insert(line.substr(2));
     } else if (line[0] == 'A') {
       if (next) g.files[next - 1].avoid.insert(line.substr(2));
     } else if (line[0] == 'K') {
@@ -3885,6 +3986,25 @@ static void load_state() {
   for (auto &f : g.files) f.built = No;
 }
 
+// The names in the linker name of a function that others have inside. A C function that no header is known to have has none.
+static void names_in_inlined(llvm::StringRef name, vector<NameIndex::Id> &names) {
+  if (name.starts_with("_Z") || g.names_of.known(name)) g.names_of.names_in(name, names);
+}
+
+// An object can be read before the header that has its functions, after a restart for example. Then their names are
+// not known yet. Without them, no edit of the header would find the files that have these functions.
+static void find_names_again() {
+  if (std::exchange(g.names_seen, g.names_of.count()) == g.names_of.count()) return;
+  for (auto &entry : g.symbols) {
+    auto &names = entry.second.names;
+    if (entry.second.files.empty()) continue;
+    llvm::StringRef name = entry.first();
+    if (!name.empty() && isdigit(name[0])) name = name.split(' ').second; // a local one, after the number of its file
+    names.clear(), g.names_of.names_in(name, names);
+  }
+  for (auto &[name, x] : g.inlined) x.names.clear(), names_in_inlined(name, x.names);
+}
+
 // Reads which functions and variables an object defines and uses, and brings the claims in line with it.
 static void read_symbols(unsigned i) {
   using Now = decltype(g)::Names::Now;
@@ -3895,12 +4015,12 @@ static void read_symbols(unsigned i) {
   Now inside, defines, uses;
   for (llvm::StringRef rest = inlined, name; !rest.empty();) {
     std::tie(name, rest) = rest.split('\n');
-    if (!name.empty() && (name.starts_with("_Z") || g.names_of.known(name))) inside.push_back({Claims::key(name), name});
+    if (!name.empty()) inside.push_back({Claims::key(name), name});
   }
   for (auto &name : object_of_i.inlined.update(inside)) g.inlined[name].files.erase(i);
   for (auto &[mark, name] : inside) {
     auto &x = g.inlined[name.str()];
-    if (x.names.empty()) g.names_of.names_in(name, x.names);
+    if (x.names.empty()) names_in_inlined(name, x.names);
     x.files.insert(i), object_of_i.inlined.add(mark, name.str());
   }
   for (auto &name : std::exchange(object_of_i.cannot, {})) // other code may have them
@@ -4328,6 +4448,7 @@ static vector<unsigned> find_changes() {
       old = s;
     }
   restart_loading(changed);
+  if (std::exchange(g.unforced, false)) choose_headers(); // perhaps they compile now
   if (g.optimised ? std::all_of(g.files.begin(), g.files.end(), [](auto &f) { return f.built == Yes; }) : !any_unconfirmed()) g.reach = {};
   NameIndex::Reach reach;
   g.names_of.asserts = true;
@@ -4403,6 +4524,32 @@ static vector<unsigned> find_changes() {
         if (g.files[i].built == Unconfirmed && !g.files[i].fresh) g.files[i].built = No, todo.push_back(i);
     }
   refresh_functions(todo);
+  // An error can be in a header that none of these files includes, or in a function that no file uses. One file that
+  // includes the header finds it before the answer: the smallest of these, or of all.
+  g.checking.clear();
+  const Paths left = g.unproven; // of the last build. A part of a file only has what changed since
+  if (!blunt.empty() || !reach.dirty.empty() || !reach.touched.empty() || reach.vague)
+    for (auto &c : changed)
+      if (std::any_of(g.files.begin(), g.files.end(), [&](auto &f) { return f.path != c && f.deps.count(c); })) g.unproven.insert(c);
+  string checks;
+  for (auto &c : g.unproven) {
+    int one = -1;
+    for (unsigned i = 0; i < g.files.size(); ++i) {
+      if (g.files[i].path == c || !g.files[i].deps.count(c)) continue;
+      auto rank = [](unsigned i) { return std::pair(g.files[i].built != No, g.stamps[g.files[i].path].size); };
+      if (one < 0 || rank(i) < rank(one)) one = i;
+    }
+    if (one < 0) { // the files that failed have not said what they include
+      for (unsigned i = 0; i < g.files.size(); ++i)
+        if (g.files[i].built == No) checks += std::to_string(i) + " " + c + "\n";
+      continue;
+    }
+    if (g.files[one].built != No) g.files[one].built = No, todo.push_back(one), g.checking.insert(one);
+    if (left.count(c)) g.checking.insert(one);
+    checks += std::to_string(one) + " " + c + "\n";
+  }
+  if (checks.empty()) unlink((g.objdir + "/checks").c_str());
+  else write_file(g.objdir + "/checks", checks.data(), checks.size());
   for (auto &f : g.files) later += f.built == Unconfirmed;
   if (g.verbose && later) fprintf(stderr, "cwk: %u files wait until after the answer\n", later);
   // If only function bodies changed, the layers can wait until after the answer.
@@ -4469,13 +4616,17 @@ static void learn_dependencies() {
     return i->second;
   };
   vector<std::pair<unsigned, vector<unsigned>>> files; // and what each depends on
+  vector<unsigned> all_need; // what comes with the options
+  for (auto &item : g.forced)
+    if (auto it = g.item_path.find(item); it != g.item_path.end()) all_need.push_back(number_of(it->second));
+  for (auto &header : g.layers[0].headers) all_need.push_back(number_of(header));
   for (unsigned i : g.compiled) {
     File &f = g.files[i];
     if (f.built != Yes && f.part != File::Shares) continue;
     string text;
     if (f.part != File::Shares) text = read_file(object(i, ".d"));
     else for (unsigned k = 0; k < f.shares; ++k) text += read_file(object(i, share_ext(k, ".d").c_str()));
-    files.push_back({i, {}});
+    files.push_back({i, all_need});
     std::istringstream in(text);
     for (string p; std::getline(in, p);) files.back().second.push_back(number_of(p));
   }
@@ -4517,6 +4668,7 @@ static void learn_dependencies() {
   learn_names();
   for (unsigned i : g.learn)
     if (g.files[i].built == Yes) read_symbols(i);
+  find_names_again();
   g.learn.clear();
   for (auto &[path, s] : g.stamps)
     if (!s.text && stamp(path) == s) s.text = text_hash(path);
@@ -4611,7 +4763,7 @@ static int build() {
   trying.clear();
   if (parts && (g.optimised || (!any_unconfirmed() && rest.size() <= 8)))
     for (unsigned i : rest)
-      if ((g.optimised || (g.files[i].base && layer_for(g.files[i]) > 0)) && !access(object(i, ".text").c_str(), R_OK) && !access(object(i, g.optimised ? ".bc" : ".o").c_str(), R_OK)) trying.insert(i);
+      if (!g.checking.count(i) && (g.optimised || (g.files[i].base && layer_for(g.files[i]) > 0)) && !access(object(i, ".text").c_str(), R_OK) && !access(object(i, g.optimised ? ".bc" : ".o").c_str(), R_OK)) trying.insert(i);
   // The kept code gives the same object again, unless the compiler knows which functions are missing.
   auto alone = [&](unsigned i) { return parts && g.optimised && !access(object(i, ".text").c_str(), R_OK) && !access(object(i, ".bc").c_str(), R_OK) && !access(object(i, ".why").c_str(), R_OK); };
   for (auto &[i, names] : asked_to_have) // also those of a background compiler that was stopped
@@ -4734,6 +4886,9 @@ static int build() {
 
   g.compiled = todo, g.began = began;
   if (g.verbose) fprintf(stderr, "cwk: %zu of %zu files compiled\n", todo.size(), g.files.size());
+  if (!ok)
+    for (unsigned i : todo)
+      if (g.files[i].built == No) find_unproven(messages(i, g.files[i].part == File::Shares));
   if (!ok) return g.linked = false, g.stale_claims = true, fprintf(stderr, "cwk: build failed\n"), 1;
   if (g.linked && stamp(g.out) == g.program) return note("build", t), 0; // every object came out the same
   double l = now();
@@ -4983,7 +5138,7 @@ static bool next_call() {
     g.verbose = false; // what follows belongs to the last build
     cancel_confirming();
     g.verbose = r.verbose;
-    if (!r.stop && r.key == g.key) return true;
+    if (!r.stop && r.key == g.key && std::all_of(g.first_read.begin(), g.first_read.end(), [](auto &x) { return stamp(x.first) == x.second; })) return true;
     unlink(address().sun_path);
     reply(r.stop ? 0 : restart);
     return false;
@@ -5007,7 +5162,8 @@ static bool next_call() {
   for (auto &f : g.files)
     if (!g.stamps.count(f.path)) g.stamps[f.path] = stamp(f.path);
   Layer base;
-  base.popular = true;
+  base.popular = true, base.began = clock_ns();
+  find_forced_headers();
   fflush(nullptr);
   base.pid = fork();
   if (base.pid == 0) {
@@ -5026,9 +5182,13 @@ static bool next_call() {
     _exit(1);
   }
   g.layers[0].ready = true;
+  read_notes(g.layers[0]); // the headers of -imacros
+  std::erase_if(g.layers[0].headers, [](auto &h) { return h.find("/cwk-main.c") != string::npos; });
+  for (auto &h : g.layers[0].headers) g.first_read[h] = g.stamps[h];
   int code;
   do {
     code = build();
+    if (!code) g.unproven.clear();
     reply(code);
     g.idle = true;
     update_kept_code();
@@ -5100,7 +5260,7 @@ int main(int argc, char **argv) {
     else if (a == "-fresh") fresh = true;
     else if (a == "-stop") stop = true;
     else if (a == "-version" || a == "--version") return puts("cwk 0.1.0 with Clang " CLANG_VERSION_STRING), 0;
-    else return fprintf(stderr, "cwk: unknown option %s\n", a.c_str()), 2;
+    else return fprintf(stderr, "cwk: unknown option %s\nusage: cwk [options of cwk] -- [flags of Clang] FILES [libraries]\n", a.c_str()), 2;
   }
   vector<string> c_files, c_flags;
   for (++i; i < argc; ++i) {
@@ -5148,6 +5308,13 @@ int main(int argc, char **argv) {
   if (char *cwd = getcwd(nullptr, 0)) all += cwd, free(cwd);
   for (int k = 1; k < argc; ++k)
     if (string(argv[k]) != "-v" && string(argv[k]) != "-fresh") all += string("\n") + argv[k];
+  for (llvm::StringRef f : g.flags) { // a profile, or a list of what a sanitizer leaves out
+    const string path = f.split('=').second.str();
+    std::error_code none;
+    if (f.starts_with("-D") || path.empty() || !std::filesystem::is_regular_file(path, none)) continue;
+    const Stamp s = stamp(path);
+    all += "\n" + std::to_string(s.time) + " " + std::to_string(s.size);
+  }
   g.key = std::hash<string>()(all);
   if (!g.c_part.empty() && (stop || fresh)) {
     mkdir(g.objdir.c_str(), 0755);
@@ -5174,6 +5341,7 @@ int main(int argc, char **argv) {
   }
 #endif
   mkdir(g.objdir.c_str(), 0755);
+  if (std::error_code none; !std::filesystem::is_directory(g.objdir, none)) return fprintf(stderr, "cwk: %s has to be a folder, for the objects (-objdir)\n", g.objdir.c_str()), 1;
   if (g.once) serve();
 
   sockaddr_un a = address();
