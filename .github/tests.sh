@@ -21,6 +21,7 @@ new() { DIR=$dir/new J=$(nproc) python3 "$bench/51-new-headers.py" "$CWK"; }
 moments() { DIR=$dir/moments python3 "$bench/52-edit-while-reading.py" "$CWK"; }
 replaced() { CLANG=$clangxx DIR=$dir/replaced python3 "$bench/54-replaced-files.py" "$CWK"; }
 own() { CLANG=$clangxx DIR=$dir/own J=$(nproc) python3 "$bench/55-own-names.py" "$CWK"; }
+separate() { DIR=$dir/separate bash "$bench/60-separate-objects.sh" "$CWK" "$clangxx"; }
 bodies() { CLANG=$clangxx bash "$bench/33-late-bodies.sh"; }
 c() { CLANG=$clangxx bash "$bench/31-c.sh"; }
 edits() { CWK_CASES=$dir/cases python3 "$bench/26-part-cases.py" "$CWK"; }
