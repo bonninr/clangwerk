@@ -144,6 +144,12 @@ static Stamp stamp(const string &path) {
   if (stat(path.c_str(), &st)) return {};
   return {st.st_mtim.tv_sec * 1000000000ll + st.st_mtim.tv_nsec, st.st_size, 0};
 }
+// For sources: also a new file with the time and size of the old one counts, as cp -p and rsync -t make them.
+static Stamp source_stamp(const string &path) {
+  struct stat st;
+  if (stat(path.c_str(), &st)) return {};
+  return {std::max(st.st_mtim.tv_sec * 1000000000ll + st.st_mtim.tv_nsec, st.st_ctim.tv_sec * 1000000000ll + st.st_ctim.tv_nsec), st.st_size, 0};
+}
 
 // Whether the object matches the source. Unconfirmed: a header changed, but by name the change does not
 // reach this file, or the file has only a part compiled. The server compiles it again after the answer.
@@ -303,6 +309,9 @@ static struct {
   vector<string> libraries;      // what the linker gets after the objects
   vector<string> linker;         // how the driver of Clang runs the linker. An empty argument stands for the objects
   bool verbose = false, once = false, exact = false, optimised = false, passes_disabled = false;
+  bool counts = false;           // the program counts how often its code runs, so each file has the same code and line numbers as with Clang
+  bool duplicates = getenv("CWK_DUPLICATES"); // every file has its own copy of the functions that several have
+  string counts_for;             // the program that gives the files with the counts their names
   bool c = false;                // the files are C
   bool list_only = false;        // instead of a program, write the list of its objects to `out`
   vector<string> c_part;         // the command for the C files of a C++ program: a server of their own compiles them
@@ -321,7 +330,7 @@ static struct {
   std::map<string, vector<string>> graph; // file to the files it includes
   std::map<string, string> item_path;
   bool idle = false;             // between two calls
-  bool store_bodies = !getenv("CWK_DUPLICATES") && !getenv("CWK_BODIES");
+  bool store_bodies = !duplicates && !getenv("CWK_BODIES");
   std::unordered_map<string, Stamp> stamps;
   struct Group {
     vector<string> items;
@@ -332,6 +341,8 @@ static struct {
   Paths unproven;              // headers that changed since the last build without errors
   std::set<unsigned> checking; // files that compile only to find errors in one
   size_t bodies_before = 0;    // how many bodies the shared headers have kept as text
+  string precompiled, precompiled_from; // the precompiled header of the options, and what it was made of
+  Stamp precompiled_stamp;
   bool unforced = false;  // they do not compile, so there are no shared headers
   std::map<string, Stamp> first_read; // what the first process has read. Only a new server reads it again
   Paths dropped;        // items that do not compile together with the others
@@ -536,6 +547,11 @@ static string read_file(const string &path) {
   std::ostringstream s;
   s << f.rdbuf();
   return s.str();
+}
+
+static bool same_file(const string &a, const string &b) {
+  struct stat x, y;
+  return !stat(a.c_str(), &x) && !stat(b.c_str(), &y) && x.st_ino == y.st_ino && x.st_dev == y.st_dev;
 }
 
 static void start_process() {
@@ -891,7 +907,7 @@ struct Shareable {
     return F.getName().starts_with("_Z") && F.hasLinkOnceODRLinkage() && !F.isDeclaration() && !aliased.count(&F) && (!F.getComdat() || F.getComdat()->getName() == F.getName());
   }
 };
-static bool may_share() { return g.optimised && !g.c && !g.windows && !getenv("CWK_DUPLICATES"); }
+static bool may_share() { return g.optimised && !g.c && !g.windows && !g.duplicates; }
 static void define_elsewhere(llvm::Function &F) { F.deleteBody(), F.setComdat(nullptr); }
 
 // Clang puts the constructors or destructors of a class into one group. The linker keeps one group of each name, so all of
@@ -1601,6 +1617,7 @@ static bool emit(llvm::Module &M, const string &path) {
   auto OS = std::make_unique<raw_fd_ostream>(path, *new std::error_code);
   if (OS->has_error()) return false;
   if (code_id) recorder.begin(M), M.getContext().setDiagnosticHandler(std::make_unique<changed::Watch>(recorder));
+  if (!g.optimised) g.ci->getCodeGenOpts().DisableLLVMPasses = true; // they ran before, and those of --coverage would count twice
   emitBackendOutput(*g.ci, g.ci->getCodeGenOpts(), g.ci->getTarget().getDataLayoutString(), &M, Backend_EmitObj,
                     g.ci->getVirtualFileSystemPtr(), std::move(OS));
   if (const string text = recorder.notes.text(); code_id) write_file(path + ".why", text.data(), text.size());
@@ -1712,7 +1729,7 @@ static void find_places(SourceManager &SM) {
 // Writes the files that this one includes or uses. The server adds what those include.
 static bool write_deps(SourceManager &SM, const string &path = "") {
   UsedHeaders V(SM);
-  for (Decl *D : g.ast->getTranslationUnitDecl()->decls())
+  for (Decl *D : g.ast->getTranslationUnitDecl()->noload_decls()) // those of a module are not of this file
     if (D->getLocation().isValid() && !(SM.getFileID(SM.getExpansionLoc(D->getLocation())) < g.first)) V.TraverseDecl(D);
   for (FileID F : g.used)
     if (auto E = SM.getFileEntryRefForID(F)) g.included.insert(path_of(E->getFileEntry()));
@@ -1816,7 +1833,8 @@ struct Messages : TextDiagnosticPrinter {
     if (g.file >= 0 && Level == DiagnosticsEngine::Warning && Info.getID() == diag::ext_pp_macro_redef)
       if (auto *I = g.ci->getPreprocessor().getMacroInfo(Info.getArgIdentifier(0)); I && view::hides(I->getDefinitionLoc())) return void(unknown = true);
     if (g.file >= 0 || g.in_bodies) return TextDiagnosticPrinter::HandleDiagnostic(Level, Info);
-    DiagnosticConsumer::HandleDiagnostic(Level, Info);
+    if (g.layer > 0) DiagnosticConsumer::HandleDiagnostic(Level, Info);
+    else TextDiagnosticPrinter::HandleDiagnostic(Level, Info); // there is no layer below that could do without it
     if (Level < DiagnosticsEngine::Error || g.bad_item >= 0 || !Info.hasSourceManager()) return;
     g.bad_item = item_at(Info.getSourceManager(), Info.getLocation());
   }
@@ -1857,6 +1875,27 @@ static void collapse_memory() {
   if (g.verbose) fprintf(stderr, "cwk: layer %d: %zu MB on large pages in %.3f s\n", g.layer, size * 2, now() - t);
 }
 
+// Clang names the files with the counts after the program and the source: app-a.gcno. Only the first process has read the
+// options, so there they have the name of its own file.
+static void name_counts() {
+  namespace path = llvm::sys::path;
+  auto &options = g.ci->getCodeGenOpts();
+  string name = object(g.file, "");
+  if (const string &program = g.counts_for.empty() && !g.list_only ? g.out : g.counts_for; !program.empty()) {
+    llvm::SmallString<128> file = path::filename(g.files[g.file].path);
+    path::replace_extension(file, "");
+    name = (program == "a.out" || program == "a.exe" ? "a" : program) + "-" + file.str().str();
+  }
+  llvm::SmallString<256> whole(name), here;
+  llvm::sys::fs::make_absolute(whole), llvm::sys::fs::current_path(here);
+  for (auto [file, kind] : {std::pair(&options.CoverageNotesFile, ".gcno"), std::pair(&options.CoverageDataFile, ".gcda")}) {
+    if (!path::filename(*file).contains("cwk-main.")) continue; // none, or the options have a name
+    llvm::StringRef folder = path::parent_path(*file); // that of -fprofile-dir comes first
+    folder.consume_back(here);
+    *file = folder.str() + whole.str().str() + kind;
+  }
+}
+
 // Forks a compiler for each file. Returns true in the compilers.
 static bool compile(const vector<unsigned> &todo) {
   fflush(nullptr);
@@ -1871,6 +1910,7 @@ static bool compile(const vector<unsigned> &todo) {
       if (getenv("CWK_PASS_TIMES")) pass_times = new PassTimes, pass_times->start = PassTimes::cpu(), prctl(PR_SET_NAME, "cwk-front");
       if (g.unit != g.file) share.on = true, share.unit = g.shared->units[i - g.files.size()];
       llvm::FoldingSetSparse = false;
+      if (g.counts) name_counts();
       profile::start();
       int fd = open(output(i, ".log").c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
       dup2(fd, 1), dup2(fd, 2), close(fd);
@@ -2814,22 +2854,41 @@ static std::shared_ptr<CompilerInvocation> read_options(CreateInvocationOptions 
   return createInvocation(args, std::move(how));
 }
 
+// The header that a precompiled one was made of, or "".
+static string made_of(const string &precompiled) {
+  DiagnosticOptions options;
+  auto diags = CompilerInstance::createDiagnostics(*llvm::vfs::getRealFileSystem(), options, new IgnoringDiagConsumer);
+  FileManager files{FileSystemOptions()};
+  return ASTReader::getOriginalSourceFile(precompiled, files, RawPCHContainerReader(), *diags);
+}
+
 // The headers of -include, and the one that a precompiled header was made of. An edit there has to count like one in any
 // other header, so the layers read them.
 static void find_forced_headers() {
   DiagnosticOptions options;
   CreateInvocationOptions how;
   how.Diags = CompilerInstance::createDiagnostics(*llvm::vfs::getRealFileSystem(), options, new IgnoringDiagConsumer);
-  auto diags = how.Diags;
   auto inv = read_options(std::move(how));
   if (!inv) return; // the first process says why
   auto &PP = inv->getPreprocessorOpts();
   vector<string> names = PP.Includes;
-  if (names.empty() && !PP.ImplicitPCHInclude.empty()) {
-    FileManager files(inv->getFileSystemOpts());
-    if (string from = ASTReader::getOriginalSourceFile(PP.ImplicitPCHInclude, files, RawPCHContainerReader(), *diags); !from.empty()) names.push_back(from);
+  if (g.precompiled = PP.ImplicitPCHInclude; !g.precompiled.empty()) {
+    g.precompiled_from = made_of(g.precompiled), g.precompiled_stamp = source_stamp(g.precompiled);
+    if (g.precompiled_from.empty()) return; // the first process reads it, and says what is wrong
+    // CMake also names the header. Else it comes before the others.
+    if (std::none_of(names.begin(), names.end(), [](auto &name) { return same_file(name, g.precompiled_from); })) names.insert(names.begin(), g.precompiled_from);
   }
   for (auto &name : names) g.forced.push_back("\"" + name + "\"");
+}
+
+// Whether the precompiled header is there and still made of the same header.
+static bool same_precompiled() {
+  if (g.precompiled.empty()) return true;
+  const Stamp s = source_stamp(g.precompiled);
+  if (s == g.precompiled_stamp) return true;
+  if (g.precompiled_from.empty() || made_of(g.precompiled) != g.precompiled_from) return false;
+  g.precompiled_stamp = s;
+  return true;
 }
 
 [[noreturn]] static void run_clang() {
@@ -2842,7 +2901,7 @@ static void find_forced_headers() {
   // not throw. The object would then depend on the shared headers and on what other files emit.
   InferNoThrow = g.optimised;
   if (g.c) g.store_bodies = false; // C has no functions that several files define
-  if (!g.c && !getenv("CWK_DUPLICATES")) {
+  if (!g.c && !g.duplicates) {
     EmittedElsewhere = emitted_elsewhere; // see also share_large_functions
     InstantiateNow = instantiate_now;
   }
@@ -3051,7 +3110,7 @@ static void read_notes(Layer &l) {
     if (kind == "H") {
       std::getline(info, a);
       l.headers.insert(a);
-      Stamp s = stamp(a);
+      Stamp s = source_stamp(a);
       auto [it, fresh] = g.stamps.emplace(a, s);
       if (!fresh && it->second != s) l.unsure.insert(a); // the next look for changes deals with it
       if (s.time >= l.began) it->second = {}, l.unsure.insert(a);
@@ -3470,7 +3529,7 @@ static unsigned shares_of(unsigned i, unsigned spare) {
   static const char *each = getenv("CWK_SHARES"); // so many for every file
   static const bool never = [] {
     if (g.c || g.windows || g.optimised || getenv("CWK_WHOLE") || (getenv("CWK_COMPARABLE") && !each)) return true; // part.h changes ELF objects of C++
-    return std::any_of(g.flags.begin(), g.flags.end(), [](llvm::StringRef f) { return f.starts_with("-fprofile") || f.starts_with("-fcoverage") || f == "--coverage" || f.starts_with("-fsanitize"); });
+    return std::any_of(g.flags.begin(), g.flags.end(), [](llvm::StringRef f) { return f.starts_with("-fprofile") || g.counts || f.starts_with("-fsanitize"); });
   }();
   const File &f = g.files[i];
   if (never || !f.divisible || g.undivided.count(i)) return 1;
@@ -3856,6 +3915,9 @@ static bool link_program() {
 // The state on disk says what each object was made from, so that a new server compiles only what
 // changed since the last one. It is absent while objects are being written.
 static string state_file() { return g.objdir + "/state"; }
+static string state_key() { // the options, and which header their precompiled one was made of
+  return std::to_string(g.key) + (g.precompiled_from.empty() ? "" : " " + g.precompiled_from);
+}
 
 static void save_state() {
   std::unordered_map<string, unsigned> ids;
@@ -3877,7 +3939,7 @@ static void save_state() {
       for (auto &path : k->second) files += "K " + path + "\n";
   }
   for (auto &header : g.unproven) files += "U " + header + "\n";
-  string text = std::to_string(g.key) + "\n" + std::to_string(g.linked && !any_part()) + " " + std::to_string(g.program.time) + " " +
+  string text = state_key() + "\n" + std::to_string(g.linked && !any_part()) + " " + std::to_string(g.program.time) + " " +
                 std::to_string(g.program.size) + "\n" + paths + files;
   string temporary = state_file() + ".new";
   if (write_file(temporary, text.data(), text.size())) rename(temporary.c_str(), state_file().c_str());
@@ -3888,16 +3950,12 @@ static void save_state() {
 // from there. It takes no room as long as objdir has the same files. CWK_CACHE says where, or "" for nowhere.
 static string backup_folder() {
   const char *at = getenv("CWK_CACHE"), *cache = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
-  if (at ? !*at : !cache && !home) return "";
+  if ((at ? !*at : !cache && !home) || g.counts) return ""; // the files with the counts are not in objdir
   char name[20];
   snprintf(name, sizeof name, "/%016zx", size_t(g.key));
   return (at ? string(at) : cache ? cache + string("/cwk") : home + string("/.cache/cwk")) + name;
 }
 
-static bool same_file(const string &a, const string &b) {
-  struct stat x, y;
-  return !stat(a.c_str(), &x) && !stat(b.c_str(), &y) && x.st_ino == y.st_ino && x.st_dev == y.st_dev;
-}
 static bool put(const string &from, const string &to) {
   if (same_file(from, to)) return true;
   string made = to + ".new";
@@ -3953,7 +4011,7 @@ static void restore() {
 static void load_state() {
   std::ifstream in(state_file());
   string line;
-  if (!std::getline(in, line) || line != std::to_string(g.key)) return;
+  if (!std::getline(in, line) || line != state_key()) return;
   in >> g.linked >> g.program.time >> g.program.size;
   std::getline(in, line);
   vector<string> paths;
@@ -4448,7 +4506,7 @@ static uint64_t text_hash(const string &path) { return std::max<uint64_t>(1, llv
 static vector<unsigned> find_changes() {
   Paths changed, blunt; // blunt: headers whose change may reach every file that depends on them
   for (auto &[path, old] : g.stamps)
-    if (Stamp s = stamp(path); s != old) {
+    if (Stamp s = source_stamp(path); s != old) {
       if (old.text && s.size == old.size) s.text = text_hash(path);
       if (!s.text || s.text != old.text) changed.insert(path); // else it was only written again
       old = s;
@@ -4591,7 +4649,7 @@ static void learn_names() {
   if (g.exact || g.once) return;
   auto current = [](const string &p, string &text) { // the text that the last build saw
     text = read_file(p);
-    return stamp(p) == g.stamps[p];
+    return source_stamp(p) == g.stamps[p];
   };
   string text;
   Paths seen;
@@ -4663,7 +4721,7 @@ static void learn_dependencies() {
   }
   auto note_time = [](const string &p) {
     if (g.stamps.count(p)) return;
-    Stamp s = stamp(p);
+    Stamp s = source_stamp(p);
     g.stamps[p] = s.time < g.began ? s : Stamp{}; // written during this build: look again next time
   };
   for (auto &f : files) note_time(g.files[f.first].path);
@@ -4678,7 +4736,7 @@ static void learn_dependencies() {
   g.learn.clear();
   for (auto &[path, s] : g.stamps)
     if (!s.text)
-      if (uint64_t text = text_hash(path); stamp(path) == s) s.text = text; // in this order, as an edit can come at any moment
+      if (uint64_t text = text_hash(path); source_stamp(path) == s) s.text = text; // in this order, as an edit can come at any moment
   g.symbols_known = std::none_of(g.files.begin(), g.files.end(), [](auto &f) { return f.built == No || f.part == File::Shares; });
   if (g.symbols_known) drop_stale_claims();
 }
@@ -4765,7 +4823,7 @@ static int build() {
   if (g.optimised && g.symbols_known) g.claims.leave(rest); // else nobody knows what the others need
   save_last_objects(rest);
   // Files of which nothing but functions changed, perhaps.
-  static const bool parts = !getenv("CWK_WHOLE") && !g.c && !g.windows; // part.h changes ELF objects of C++
+  static const bool parts = !getenv("CWK_WHOLE") && !g.c && !g.windows && !g.counts; // part.h changes ELF objects of C++
   auto &trying = g.trying;
   trying.clear();
   if (parts && (g.optimised || (!any_unconfirmed() && rest.size() <= 8)))
@@ -5145,7 +5203,7 @@ static bool next_call() {
     g.verbose = false; // what follows belongs to the last build
     cancel_confirming();
     g.verbose = r.verbose;
-    if (!r.stop && r.key == g.key && std::all_of(g.first_read.begin(), g.first_read.end(), [](auto &x) { return stamp(x.first) == x.second; })) return true;
+    if (!r.stop && r.key == g.key && std::all_of(g.first_read.begin(), g.first_read.end(), [](auto &x) { return source_stamp(x.first) == x.second; }) && same_precompiled()) return true;
     unlink(address().sun_path);
     reply(r.stop ? 0 : restart);
     return false;
@@ -5164,13 +5222,13 @@ static bool next_call() {
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, p)) perror("cwk"), _exit(1);
   sem_init(&g.shared->slots, 1, g.jobs);
   g.claims.init(g.files.size());
+  find_forced_headers();
   restore();
   load_state();
   for (auto &f : g.files)
-    if (!g.stamps.count(f.path)) g.stamps[f.path] = stamp(f.path);
+    if (!g.stamps.count(f.path)) g.stamps[f.path] = source_stamp(f.path);
   Layer base;
   base.popular = true, base.began = clock_ns();
-  find_forced_headers();
   fflush(nullptr);
   base.pid = fork();
   if (base.pid == 0) {
@@ -5264,6 +5322,7 @@ int main(int argc, char **argv) {
     else if (a == "-once") g.once = true;
     else if (a == "-exact") g.exact = true;
     else if (a == "-objects") g.list_only = true;
+    else if (a == "-counts-for") g.counts_for = value(); // see c_part
     else if (a == "-fresh") fresh = true;
     else if (a == "-stop") stop = true;
     else if (a == "-version" || a == "--version") return puts("cwk 0.1.0 with Clang " CLANG_VERSION_STRING), 0;
@@ -5281,6 +5340,8 @@ int main(int argc, char **argv) {
     bool c_source = !a.starts_with("-") && a.ends_with(".c");
     if (!source && !c_source) {
       if (a.starts_with("-O")) g.optimised = a != "-O0";
+      static constexpr const char *counting[] = {"--coverage", "-coverage", "-ftest-coverage", "-fprofile-arcs", "-fprofile-generate", "-fprofile-instr-generate", "-fcs-profile-generate", "-fcoverage-mapping"};
+      if (std::any_of(std::begin(counting), std::end(counting), [&](auto *f) { return a == f || a.starts_with(string(f) + "="); })) g.counts = g.exact = g.duplicates = true, g.store_bodies = false;
       bool standard = a.starts_with("-std="), cxx = a.contains("++"); // there can be one for each language
       if (!standard || cxx) g.flags.push_back(a.str());
       if (!standard || !cxx) c_flags.push_back(a.str());
@@ -5299,6 +5360,7 @@ int main(int argc, char **argv) {
   } else if (!c_files.empty()) {
     g.c_part = {"/proc/self/exe", "-objects", "-objdir", g.objdir + "/c", "-o", c_objects(), "-j", std::to_string(g.jobs)};
     if (g.once) g.c_part.push_back("-once");
+    if (g.counts && !g.list_only) g.c_part.push_back("-counts-for"), g.c_part.push_back(g.out);
     g.c_part.push_back("--");
     g.c_part.insert(g.c_part.end(), c_flags.begin(), c_flags.end());
     g.c_part.insert(g.c_part.end(), c_files.begin(), c_files.end());
