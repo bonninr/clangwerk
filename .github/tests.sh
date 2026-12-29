@@ -13,6 +13,11 @@ hello() {
   "$CWK" -once -o hello -- -std=c++20 a.cc b.cc && ./hello
 }
 order() { CLANG=$clangxx bash "$bench/36-initialization-order.sh"; }
+variables() { CLANG=$clangxx DIR=$dir/variables bash "$bench/45-header-variables.sh"; }
+once() { CLANG=$clangxx DIR=$dir/once python3 "$bench/47-shared-once.py" "$CWK"; }
+options() { CLANG=$clangxx DIR=$dir/options J=$(nproc) python3 "$bench/49-headers-of-options.py" "$CWK"; }
+errors() { CLANG=$clangxx DIR=$dir/errors python3 "$bench/50-errors-in-headers.py" "$CWK"; }
+new() { DIR=$dir/new J=$(nproc) python3 "$bench/51-new-headers.py" "$CWK"; }
 bodies() { CLANG=$clangxx bash "$bench/33-late-bodies.sh"; }
 c() { CLANG=$clangxx bash "$bench/31-c.sh"; }
 edits() { CWK_CASES=$dir/cases python3 "$bench/26-part-cases.py" "$CWK"; }
