@@ -4677,7 +4677,8 @@ static void learn_dependencies() {
   find_names_again();
   g.learn.clear();
   for (auto &[path, s] : g.stamps)
-    if (!s.text && stamp(path) == s) s.text = text_hash(path);
+    if (!s.text)
+      if (uint64_t text = text_hash(path); stamp(path) == s) s.text = text; // in this order, as an edit can come at any moment
   g.symbols_known = std::none_of(g.files.begin(), g.files.end(), [](auto &f) { return f.built == No || f.part == File::Shares; });
   if (g.symbols_known) drop_stale_claims();
 }
