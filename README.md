@@ -68,6 +68,14 @@ The table adds the smallest and the largest edits.
 
 Header edits take longer when more files use what changed. [RESULTS.md](RESULTS.md) lists every measurement.
 
+### The Android runtime
+
+`dex2oat` is the compiler of the Android runtime. It has 613 C and C++ files, and Android builds it with `-O3`. We compiled the version of Android 17 with the options of Android and with `-O0`.
+
+![Build times and memory for dex2oat with Clangwerk and Clang](docs/img/android-runtime.png)
+
+The compilers share the parsed headers, so a full build needs less memory than with Clang. Between builds, the server keeps 1.8 GB for the next edit.
+
 The debug and the optimised builds ran on two machines:
 
 | | Debug builds | Optimised builds |
@@ -95,9 +103,11 @@ Go to your project and give `cwk` your compiler flags and all the source files. 
 cwk -o app -- -std=c++20 -Iinclude src/*.cpp -lpthread && ./app
 ```
 
-The first call leaves a server running, which makes the next builds fast. `cwk -stop` ends it.
+The first call leaves a server running, which makes the next builds fast. `cwk -stop` ends it. It also ends after an hour without work, or after two minutes if the machine runs low on memory.
 
-The x86-64 package needs a processor with AVX2. For other processors, or to change the code, build Clangwerk yourself. The build script downloads LLVM and TPDE, applies the patches and installs `cwk` in `~/.local`. These commands are for Ubuntu 24.04, and the [platform guide](docs/platforms.md) covers other systems.
+This x86-64 package needs a processor with AVX2. For an older one, put `x86_64-v2` in place of `$(uname -m)`.
+
+To change the code, build Clangwerk yourself. The build script downloads LLVM and TPDE, applies the patches and installs `cwk` in `~/.local`. These commands are for Ubuntu 24.04, and the [platform guide](docs/platforms.md) covers other systems.
 
 ```sh
 sudo apt install git cmake ninja-build mold python3 g++
