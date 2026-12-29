@@ -282,11 +282,19 @@ inline bool explicit_instance(const clang::Decl *D) {
   auto *F = llvm::dyn_cast<clang::FunctionDecl>(D);
   return F && F->getTemplateSpecializationKind() == clang::TSK_ExplicitInstantiationDefinition && F->getPointOfInstantiation().isValid();
 }
+// The last definition that is kept back and has code of its own. If this code uses a function that the text has only
+// declared so far, the definition of the function has to follow in the same way.
+static clang::SourceLocation last_code;
+inline bool follows(const clang::FunctionDecl *F) {
+  auto *P = exact && last_code.isValid() && !llvm::isa<clang::CXXMethodDecl>(F) && F->doesThisDeclarationHaveABody() ? F->getPreviousDecl() : nullptr;
+  return P && F->getASTContext().getSourceManager().isBeforeInTranslationUnit(P->getLocation(), last_code);
+}
 // Whether a declaration is or contains something that Clang puts into an object even if nothing there uses it.
 inline bool has_one(clang::Decl *D) {
   using namespace clang;
   if (auto *V = dyn_cast<VarDecl>(D))
     return computed(V) || (V->isThisDeclarationADefinition() == VarDecl::Definition && V->isFileVarDecl() && !V->isInvalidDecl() && V->getASTContext().DeclMustBeEmitted(V));
+  if (auto *F = dyn_cast<FunctionDecl>(D); F && follows(F)) return true;
   if (auto *F = dyn_cast<FunctionDecl>(D))
     return F->doesThisDeclarationHaveABody() && (!F->isInlined() || F->hasAttrs() || explicit_instance(F) || (exact && F->isOutOfLine() && isa<CXXMethodDecl>(F))) && !F->isInvalidDecl() && F->getASTContext().DeclMustBeEmitted(F);
   if (isa<FileScopeAsmDecl>(D)) return true;
@@ -315,6 +323,7 @@ template <class F> bool keep(clang::SourceManager &SM, clang::Decl *D, F &&hand_
   auto it = shared.find(text);
   if (it == shared.end()) return hand_on(D);
   kept.push_back({D, it->second, at});
+  if (auto *function = dyn_cast<FunctionDecl>(D); !function || !function->isInlined()) last_code = D->getLocation();
   return true;
 }
 
