@@ -513,6 +513,15 @@ static const string &own_clang() {
 }
 
 static string object(unsigned i, const char *ext = ".o") { return g.objdir + "/" + std::to_string(i) + ext; }
+// The end of the names that the parts of this file share. A program can have objects from several folders.
+static string shared_name() {
+  static const string folder = [] {
+    llvm::SmallString<256> path;
+    if (llvm::sys::fs::real_path(g.objdir, path)) path = g.objdir;
+    return llvm::utohexstr(llvm::xxh3_64bits(path), /*LowerCase=*/true);
+  }();
+  return joining::shared_mark + std::to_string(g.file) + "." + folder;
+}
 
 // In a compiler that has a share of a file.
 static struct {
@@ -1336,7 +1345,7 @@ static vector<llvm::DenseSet<llvm::Function *>> cut(llvm::Module &M) {
   for (auto &G : M.global_values()) {
     if (!G.hasLocalLinkage() || G.isDeclaration() || G.getName().starts_with("llvm.")) continue;
     if (auto *V = dyn_cast<GlobalVariable>(&G); V && V->isConstant() && V->hasGlobalUnnamedAddr()) continue; // each has a copy
-    G.setName((G.hasName() ? G.getName() : StringRef("local")) + ".cwk." + Twine(g.file));
+    G.setName((G.hasName() ? G.getName() : StringRef("local")) + shared_name());
     G.setLinkage(GlobalValue::ExternalLinkage);
     G.setVisibility(GlobalValue::HiddenVisibility);
   }
@@ -1690,7 +1699,7 @@ static bool emit_changed(llvm::Module &M, const string &path) {
   changed::Notes before;
   changed::Object old;
   if (!before.add(rest) || !old.read(last)) return no("the last object");
-  changed::Plan plan{M, before, old, joining::shared_mark + std::to_string(g.file), std::to_string(code_id), 60, changes.code.index};
+  changed::Plan plan{M, before, old, shared_name(), std::to_string(code_id), 60, changes.code.index};
   static const bool explain = getenv("CWK_WHY");
   if (explain) plan.because = new StringMap<string>;
   const bool possible = plan.run(edited, changes.wanted);
