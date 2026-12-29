@@ -671,6 +671,15 @@ static string path_of(const FileEntry &F) { return F.tryGetRealPathName().str();
   _exit(0);
 }
 
+// Clang would have the counter and the macros of the headers that the file includes, in their order.
+static void arrive(unsigned header) {
+  auto &PP = *(view::names = &g.ci->getPreprocessor());
+  const view::Test *other = nullptr;
+  unsigned where = 0;
+  PP.setCounterValue(PP.getCounterValue() + view::count_new(header, other, where));
+  if (other) without_shared("a header asks for a macro that is another one in this file: " + other->name->getName().str(), where);
+}
+
 // Whether a header gives its functions the linkage of C by itself, so that it is the same inside of extern "C" { }.
 static bool knows_linkage(SourceManager &SM, FileEntryRef F) {
   static const string own = [] {
@@ -772,7 +781,7 @@ struct SharedHeaderGuard : PPCallbacks {
     const unsigned header = view::number(&F->getFileEntry());
     fresh = view::seen.contains(header) || !g.headers.count(to) ? SourceLocation() : Loc;
     view::arrivals.push_back({Loc, header}), view::seen.add(header);
-    if (auto &PP = g.ci->getPreprocessor(); view::exact) PP.setCounterValue(PP.getCounterValue() + view::count_new(header));
+    if (view::exact) arrive(header);
   }
   // A header without a guard is read again here, so only the others can be different from what the file would have.
   void FileSkipped(const FileEntryRef &F, const Token &, SrcMgr::CharacteristicKind) override {
@@ -1810,8 +1819,26 @@ struct IncludeRecorder : PPCallbacks {
     if (auto to = view::shared.find(SM.getFileID(I->getDefinitionLoc())); from != g.items_file && to != view::shared.end())
       view::add(view::number(SM.getFileEntryForID(from)), to->second, SM.getFileOffset(Loc));
   }
-  void Defined(const Token &T, const MacroDefinition &MD, SourceRange) override { guard(T.getLocation(), MD); }
-  void Ifndef(SourceLocation Loc, const Token &, const MacroDefinition &MD) override { guard(Loc, MD); }
+  // What a header asks for, to see whether a file would give the same answer.
+  void test(const Token &T, const MacroDefinition &MD) {
+    if (!view::exact || g.file >= 0 || !T.getIdentifierInfo()) return;
+    const auto [from, at] = SM.getDecomposedExpansionLoc(T.getLocation());
+    auto it = view::shared.find(from);
+    if (it == view::shared.end()) return;
+    const MacroInfo *I = MD.getMacroInfo();
+    if (I && I->isUsedForHeaderGuard()) return;
+    int by = -1;
+    if (I) {
+      auto to = view::shared.find(SM.getFileID(I->getDefinitionLoc()));
+      if (to == view::shared.end() || to->second == it->second) return; // of the options or its own
+      by = to->second;
+    }
+    if (it->second >= view::tests.size()) view::tests.resize(it->second + 64);
+    view::tests[it->second].push_back({at, T.getIdentifierInfo(), by});
+  }
+  void Defined(const Token &T, const MacroDefinition &MD, SourceRange) override { guard(T.getLocation(), MD), test(T, MD); }
+  void Ifdef(SourceLocation, const Token &T, const MacroDefinition &MD) override { test(T, MD); }
+  void Ifndef(SourceLocation Loc, const Token &T, const MacroDefinition &MD) override { guard(Loc, MD), test(T, MD); }
   void write_times() {
     if (!timed) return;
     charge("templates");
@@ -2446,7 +2473,7 @@ struct StepHandler : PragmaHandler {
     PP.markIncluded(*F);
     g.first = PP.getSourceManager().createFileID(*F, L, SrcMgr::C_User);
     view::begin(PP.getSourceManager(), g.first);
-    if (view::exact) PP.setCounterValue(view::count_new(0));
+    if (view::exact) PP.setCounterValue(0), arrive(0);
     IsNotIncluded = view::hides;
     if (share.on) share.size = PP.getSourceManager().getBufferData(g.first).size() + 1, new_bodies.run(), ignore_unused();
     else find_changed_functions(PP.getSourceManager());

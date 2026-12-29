@@ -76,23 +76,41 @@ struct Headers {
 
 // For a compiler
 static clang::SourceManager *manager = nullptr;
+static clang::Preprocessor *names = nullptr;
 static unsigned own = 0; // where its own text begins, behind all shared ones
 static Headers seen;     // so far
 
 static const bool exact = getenv("CWK_ORDER"); // see order.h
 static llvm::DenseMap<unsigned, unsigned> counters; // how often each header uses __COUNTER__
-// For a compiler: how often the header and those that it includes do so, if the file reaches them for the first time.
-inline unsigned count_new(unsigned header) {
+// #ifdef A in a header. The macro is that of another one, or not defined.
+struct Test {
+  unsigned at;
+  const clang::IdentifierInfo *name;
+  int from; // the header, or -1
+};
+static std::vector<std::vector<Test>> tests;
+// For a compiler, when it gets to a header: how often this one and those that it includes use __COUNTER__, if they are new.
+// The first test that has another result in this file is `other`, in header `where`.
+inline unsigned count_new(unsigned header, const Test *&other, unsigned &where) {
   static Headers reached;
-  unsigned sum = 0;
-  std::vector<unsigned> todo = {header};
-  while (!todo.empty()) {
-    header = todo.back(), todo.pop_back();
-    if (!reached.add_alone(header)) continue;
-    sum += counters.lookup(header);
-    if (header < includes.size())
-      for (auto &i : includes[header]) todo.push_back(i.header);
-  }
+  if (!reached.add_alone(header)) return 0;
+  unsigned sum = counters.lookup(header);
+  static const std::vector<Test> none;
+  auto &all = header < tests.size() ? tests[header] : none;
+  auto next = all.begin();
+  auto check = [&](unsigned end) {
+    for (; next != all.end() && next->at < end; ++next) {
+      bool same = next->from < 0 || reached.contains(next->from);
+      if (next->from < 0)
+        for (auto *D = names->getLocalMacroDirectiveHistory(next->name); D && same; D = D->getPrevious())
+          if (auto it = shared.find(manager->getFileID(D->getLocation())); it != shared.end() && it->second != header && D->getMacroInfo() && !D->getMacroInfo()->isUsedForHeaderGuard())
+            same = !reached.contains(it->second);
+      if (!same && !other) other = &*next, where = header;
+    }
+  };
+  if (header < includes.size())
+    for (auto &i : includes[header]) check(i.at), sum += count_new(i.header, other, where);
+  check(~0u);
   return sum;
 }
 
