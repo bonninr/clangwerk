@@ -2,6 +2,7 @@
 //
 //   cwk [-j N] [-o app] [-objdir DIR] [-v] [-once] [-exact] [-fresh] -- <clang flags> a.cc b.cc ... [libraries]
 //   cwk -stop [-objdir DIR]
+//   cwk -identical[=CLANG] [-j N] [-o app] [-objdir DIR] [-v] [-fresh] -- <the same>
 //
 // C files (*.c) share headers with each other and compile whole. In a C++ program, a second server has them.
 //
@@ -28,6 +29,8 @@
 //
 // When a header changes, only the files that mention what changed compile before the answer (names.h).
 // The others that depend on it compile right after. With -exact, all of them compile before it.
+//
+// With -identical, the program has the bytes that plain Clang gives it (identical.h). No server takes part.
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -3839,6 +3842,17 @@ static vector<string> driver() {
   return cmd;
 }
 
+// The arguments of a command that Clang prints with -###.
+static vector<string> arguments(llvm::StringRef line) {
+  vector<string> found;
+  for (size_t at = line.find('"'); at != llvm::StringRef::npos; at = line.find('"', at + 1)) {
+    string arg;
+    for (++at; at < line.size() && line[at] != '"'; ++at) arg += line[line[at] == '\\' && at + 1 < line.size() ? ++at : at];
+    found.push_back(arg);
+  }
+  return found;
+}
+
 // The driver of Clang takes a good part of the time that a small program needs to link. It always runs the linker in the
 // same way, so the server asks once and then runs the linker itself.
 static void learn_linker() {
@@ -3853,9 +3867,7 @@ static void learn_linker() {
   line = line.substr(line.rfind('\n') + 1);
   vector<string> found;
   unsigned objects = 0;
-  for (size_t at = line.find('"'); at != llvm::StringRef::npos; at = line.find('"', at + 1)) {
-    string arg;
-    for (++at; at < line.size() && line[at] != '"'; ++at) arg += line[line[at] == '\\' && at + 1 < line.size() ? ++at : at];
+  for (string arg : arguments(line)) {
     if (arg == some) arg.clear(), ++objects;
     found.push_back(arg);
   }
@@ -5312,9 +5324,12 @@ static int ask(bool stop) {
   return code;
 }
 
+#include "identical.h"
+
 int main(int argc, char **argv) {
   llvm::sys::PrintStackTraceOnErrorSignal(argv[0]);
-  bool stop = false, fresh = false;
+  bool stop = false, fresh = false, identical = false, later = false;
+  string plain; // the Clang to be identical with
   int i = 1;
   for (; i < argc && string(argv[i]) != "--"; ++i) {
     string a = argv[i];
@@ -5329,16 +5344,20 @@ int main(int argc, char **argv) {
     else if (a == "-counts-for") g.counts_for = value(); // see c_part
     else if (a == "-fresh") fresh = true;
     else if (a == "-stop") stop = true;
+    else if (llvm::StringRef name = a; name.consume_front("-identical-later") && (name.empty() || name[0] == '=')) later = true, plain = name.drop_front(!name.empty());
+    else if (llvm::StringRef name = a; name.consume_front("-identical") && (name.empty() || name[0] == '=')) identical = true, plain = name.drop_front(!name.empty());
     else if (a == "-version" || a == "--version") return puts("cwk 0.1.0 with Clang " CLANG_VERSION_STRING), 0;
     else return fprintf(stderr, "cwk: unknown option %s\nusage: cwk [options of cwk] -- [flags of Clang] FILES [libraries]\n", a.c_str()), 2;
   }
   vector<string> c_files, c_flags;
+  vector<string> given_cxx, given_c; // as they were written, for -identical
+  const vector<string> given(argv + std::min(i + 1, argc), argv + argc);
   for (++i; i < argc; ++i) {
     llvm::StringRef a = argv[i];
     bool source = !a.starts_with("-") && (a.ends_with(".cc") || a.ends_with(".cpp") || a.ends_with(".cxx"));
     if (a.starts_with("-l") || a.starts_with("-L") || a.starts_with("-Wl,") ||
         (!a.starts_with("-") && (a.ends_with(".a") || a.ends_with(".so") || a.ends_with(".o")))) {
-      g.libraries.push_back(a.str());
+      g.libraries.push_back(a.str()), given_cxx.push_back(a.str());
       continue;
     }
     bool c_source = !a.starts_with("-") && a.ends_with(".c");
@@ -5347,16 +5366,17 @@ int main(int argc, char **argv) {
       static constexpr const char *counting[] = {"--coverage", "-coverage", "-ftest-coverage", "-fprofile-arcs", "-fprofile-generate", "-fprofile-instr-generate", "-fcs-profile-generate", "-fcoverage-mapping"};
       if (std::any_of(std::begin(counting), std::end(counting), [&](auto *f) { return a == f || a.starts_with(string(f) + "="); })) g.counts = g.exact = g.duplicates = true, g.store_bodies = false;
       bool standard = a.starts_with("-std="), cxx = a.contains("++"); // there can be one for each language
-      if (!standard || cxx) g.flags.push_back(a.str());
-      if (!standard || !cxx) c_flags.push_back(a.str());
+      if (!standard || cxx) g.flags.push_back(a.str()), given_cxx.push_back(a.str());
+      if (!standard || !cxx) c_flags.push_back(a.str()), given_c.push_back(a.str());
       continue;
     }
     char *real = realpath(argv[i], nullptr);
     if (!real) return perror(argv[i]), 1;
-    if (c_source) c_files.push_back(real);
-    else g.files.push_back({real});
+    if (c_source) c_files.push_back(real), given_c.push_back(a.str());
+    else g.files.push_back({real}), given_cxx.push_back(a.str());
     free(real);
   }
+  const unsigned cxx_count = g.files.size(), c_count = c_files.size();
   if (g.files.empty() && !c_files.empty()) {
     g.c = g.exact = true; // names.h knows the rules of C++
     g.flags = c_flags;
@@ -5376,11 +5396,31 @@ int main(int argc, char **argv) {
   g.windows = llvm::Triple(llvm::Triple::normalize(target)).isOSBinFormatCOFF();
   if (g.windows && g.out == "a.out") g.out = "a.exe";
   else if (g.windows && !g.list_only && !llvm::sys::path::has_extension(g.out)) g.out += ".exe";
+  if ((identical || later) && !stop) {
+    if (g.list_only) return fprintf(stderr, "cwk: -identical makes a program, so it does not go with -objects\n"), 2;
+    if (!cxx_count && !c_count) return fprintf(stderr, "cwk: no source files\n"), 2;
+    if (!cxx_count) given_c = given;
+    else if (!c_count) given_cxx = given;
+    if (plain.empty()) plain = own_clang();
+    auto work = [=](bool link, unsigned jobs) { return identical::build(given_cxx, given_c, cxx_count, c_count, plain, link, fresh, jobs); };
+    if (identical) return work(true, g.jobs);
+    std::error_code none;
+    std::filesystem::create_directories(identical::folder(), none);
+    identical::take_over(true);
+    fflush(nullptr);
+    if (pid_t fast = fork()) {
+      if (fast < 0) return perror("cwk"), 1;
+      if (!wait_ok(fast)) return 1;
+      identical::let_go();
+      identical::start_later([=] { return work(false, std::max(1, int(g.jobs) / 2)); });
+      return 0;
+    }
+  }
   // A server fits one command in one directory, and one build of cwk.
   string all = std::to_string(stamp("/proc/self/exe").time);
   if (char *cwd = getcwd(nullptr, 0)) all += cwd, free(cwd);
   for (int k = 1; k < argc; ++k)
-    if (string(argv[k]) != "-v" && string(argv[k]) != "-fresh") all += string("\n") + argv[k];
+    if (llvm::StringRef a = argv[k]; a != "-v" && a != "-fresh" && !a.starts_with("-identical-later")) all += string("\n") + argv[k];
   for (llvm::StringRef f : g.flags) { // a profile, or a list of what a sanitizer leaves out
     const string path = f.split('=').second.str();
     std::error_code none;

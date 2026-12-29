@@ -125,6 +125,8 @@ Options for `cwk` come before the `--`. Everything after it goes to Clang and th
 | `-objdir` | Object directory, `cwk.o` by default |
 | `-j` | Number of jobs |
 | `-exact` | Recompile all dependent files before linking |
+| `-identical` | Make the same program as plain Clang, byte for byte |
+| `-identical-later` | Build fast, then prepare `-identical` in the background |
 | `-fresh` | Ignore earlier builds |
 | `-once` | Exit after one build |
 | `-v` | Print timings |

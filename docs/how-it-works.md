@@ -27,6 +27,34 @@ After an edit, the server compares the new text with the last build and compiles
 
 In a debug build, the new code of an edited function goes into a second object file, with a jump from the old code. A low-priority recompile of all dependent files starts after linking. It replaces these shortcuts, so the object files match a full build again. Until then, line numbers below the edit can be off. `-exact` recompiles everything before linking.
 
+## Identical output
+
+A fast build has the behaviour of a Clang build and other bytes. `-identical` makes a program with the same bytes, for a release or a comparison:
+
+```sh
+cwk -identical -o app -- -std=c++23 -O2 *.cc
+```
+
+Clang prints the commands that it would run for the whole program. Clangwerk runs these commands on all threads and links with the last one. The next build compiles only the files that changed or that include a changed header.
+
+| Option | |
+|---|---|
+| `-identical` | Compares with the Clang in the package |
+| `-identical=/usr/bin/clang++` | Compares with the Clang at that path |
+| `-identical-later` | Builds fast and then compiles the identical objects at low priority |
+
+After `-identical-later`, `-identical` compiles only the files that the background work has not reached. The two kinds of build keep their objects in different folders inside `cwk.o`.
+
+RocksDB has 351 files. These are its times at `-O0` with 32 jobs on an EPYC 7B13:
+
+| | Fast build | `-identical` | Clang |
+|---|---:|---:|---:|
+| Full build | 5.0 s | 49 s | 46 s |
+| Edit of a function in `db_impl_write.cc` | 0.15 s | 9.1 s | |
+| No change | 0.02 s | 3.4 s | |
+
+Files compile again in each build if Clang writes more than the object for them. This applies to `--coverage`, `-gsplit-dwarf` and `-MMD`. With `-save-temps`, Clang does the whole build. Programs that contain `__DATE__` or `__TIME__` differ in each build with any compiler. In a program with C and C++ files, `clang` compiles the C files and their objects come last.
+
 ## Optimised builds
 
 With `-O1` and above, LLVM optimises the code and generates the machine code. This takes most of the time of a build, so Clangwerk avoids repeating it:
