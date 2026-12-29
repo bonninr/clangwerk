@@ -121,6 +121,8 @@ extern bool FoldingSetSparse; // patches/0002
 #include "llvm/Support/SHA1.h"
 #include "llvm/Support/SHA256.h"
 #include "LLVMContextImpl.h"
+#include "CodeGenModule.h"
+#include "clang/AST/Mangle.h"
 #include "stored.h"
 #include "view.h"
 #ifndef CWK_SYSTEM_MALLOC
@@ -799,8 +801,11 @@ struct UsedHeaders : RecursiveASTVisitor<UsedHeaders> {
   }
 };
 
+#include "order.h"
+
 // The steps that Clang takes at the end of a file. Done once for the shared headers.
 static void finish_templates(Sema &S) {
+  llvm::SaveAndRestore finishing(order::finishing, true);
   do {
     S.DefineUsedVTables();
     S.PerformPendingInstantiations();
@@ -2668,7 +2673,7 @@ struct ChangesConsumer : MultiplexConsumer {
   }
   // The virtual tables that the functions of shared headers use. Clang would generate all of them for every file.
   void HandleVTable(CXXRecordDecl *R) override {
-    if (g.file < 0) view::tables.push_back(R);
+    if (g.file < 0 || order::on) view::tables.push_back(R);
     else MultiplexConsumer::HandleVTable(R);
   }
   // int a; in a header of C. Clang defines all of them at the end of a file.
@@ -2677,6 +2682,8 @@ struct ChangesConsumer : MultiplexConsumer {
       MultiplexConsumer::CompleteTentativeDefinition(V);
   }
   bool HandleTopLevelDecl(DeclGroupRef D) override {
+    if (order::on)
+      for (Decl *d : D) order::defined(d);
     if (g.file < 0 && std::any_of(D.begin(), D.end(), view::has_one))
       return std::all_of(D.begin(), D.end(), [&](Decl *d) {
         return view::keep(g.ci->getSourceManager(), d, [&](Decl *d) { return MultiplexConsumer::HandleTopLevelDecl(DeclGroupRef(d)); });
@@ -2693,12 +2700,17 @@ struct ChangesConsumer : MultiplexConsumer {
       bool instance = (F && F->isTemplateInstantiation()) || (V && isTemplateInstantiation(V->getTemplateSpecializationKind()));
       if (!instance && g.ci->getSourceManager().getDecomposedExpansionLoc(first->getLocation()).first == g.first) return true;
     }
+    if (!D.isNull() && D.isSingleDecl() && order::postpone(D.getSingleDecl())) return true;
     return MultiplexConsumer::HandleTopLevelDecl(D);
   }
   void HandleTranslationUnit(ASTContext &C) override {
     release({});
+    if (order::on) generator->GetModule()->setSourceFileName(llvm::sys::path::filename(g.files[g.file].path).str()), generator->GetModule()->setModuleIdentifier(g.files[g.file].path);
+    vector<CXXRecordDecl *> tables;
     for (auto *R : view::tables)
-      if (!view::foreign(R)) MultiplexConsumer::HandleVTable(R);
+      if (!view::foreign(R)) tables.push_back(R);
+    if (order::on) order::hand_on(*generator, tables, [&](auto *R) { MultiplexConsumer::HandleVTable(R); }, [&](Decl *D) { MultiplexConsumer::HandleTopLevelDecl(DeclGroupRef(D)); });
+    else for (auto *R : tables) MultiplexConsumer::HandleVTable(R);
     if (changes.on && !g.ci->getDiagnostics().hasErrorOccurred()) {
       for (size_t i = 0; i < changes.hunks.size(); ++i) { // is there anything but new functions?
         if (changes.found[i]) continue;
@@ -2915,12 +2927,13 @@ static bool same_precompiled() {
   llvm::FoldingSetSparse = true;
   // Clang leaves out an exception guard if it has already generated the called function and saw that it does
   // not throw. The object would then depend on the shared headers and on what other files emit.
-  InferNoThrow = g.optimised;
+  InferNoThrow = g.optimised || g.duplicates;
   if (g.c) g.store_bodies = false; // C has no functions that several files define
   if (!g.c && !g.duplicates) {
     EmittedElsewhere = emitted_elsewhere; // see also share_large_functions
     InstantiateNow = instantiate_now;
   }
+  if (order::on) DefinitionUsed = order::used;
   ParseNow = parse_now;
   BeforeFinalWarnings = [](Sema &S) { new_bodies.parse_rest(), before_final_warnings(S); };
   DelayInlineBodies = g.store_bodies;

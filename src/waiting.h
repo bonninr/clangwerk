@@ -250,7 +250,10 @@ struct Action : EmitObjAction {
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &CI, StringRef File) override {
     auto first = EmitObjAction::CreateASTConsumer(CI, File);
     state.generator = getCodeGenerator();
-    return first;
+    if (!first || !getenv("CWK_ORDER_LOG")) return first;
+    vector<std::unique_ptr<ASTConsumer>> both; // see order.h
+    both.push_back(std::make_unique<order::Log>(CI.getASTContext(), File.str(), state.generator)), both.push_back(std::move(first));
+    return std::make_unique<MultiplexConsumer>(std::move(both));
   }
 };
 

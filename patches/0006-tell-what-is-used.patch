@@ -1,0 +1,71 @@
+--- a/clang/lib/Sema/SemaDeclCXX.cpp
++++ b/clang/lib/Sema/SemaDeclCXX.cpp
+@@ -19202,6 +19202,13 @@ void Sema::LoadExternalVTableUses() {
+   VTableUses.insert(VTableUses.begin(), NewUses.begin(), NewUses.end());
+ }
+ 
++namespace clang {
++/// See Sema::MarkFunctionReferenced.
++extern void (*DefinitionUsed)(Sema &S, SourceLocation Loc, Decl *D);
++/// The class whose virtual members are being marked for its table.
++const CXXRecordDecl *DefiningVTable = nullptr;
++} // namespace clang
++
+ void Sema::MarkVTableUsed(SourceLocation Loc, CXXRecordDecl *Class,
+                           bool DefinitionRequired) {
+   // Ignore any vtable uses in unevaluated operands or for classes that do
+@@ -19219,6 +19226,9 @@ void Sema::MarkVTableUsed(SourceLocation Loc, CXXRecordDecl *Class,
+     return;
+   }
+ 
++  if (DefinitionUsed)
++    DefinitionUsed(*this, Loc, Class);
++
+   // Try to insert this class into the map.
+   LoadExternalVTableUses();
+   Class = Class->getCanonicalDecl();
+@@ -19350,7 +19360,9 @@ bool Sema::DefineUsedVTables() {
+     // that we can build a vtable. Then, tell the AST consumer that a
+     // vtable for this class is required.
+     DefinedAnything = true;
++    DefiningVTable = Class->getCanonicalDecl();
+     MarkVirtualMembersReferenced(Loc, Class);
++    DefiningVTable = nullptr;
+     CXXRecordDecl *Canonical = Class->getCanonicalDecl();
+     // The vtable is assumed to be emitted in an external source only for
+     // classes attached to a named module, which is guaranteed to have an object
+--- a/clang/lib/Sema/SemaExpr.cpp
++++ b/clang/lib/Sema/SemaExpr.cpp
+@@ -18944,6 +18944,12 @@ static bool isImplicitlyDefinableConstexprFunction(FunctionDecl *Func) {
+   return CCD && CCD->getInheritedConstructor();
+ }
+ 
++namespace clang {
++/// If set, called for each use of something that Clang can define when it is
++/// first used. The order of these definitions follows from the first uses.
++void (*DefinitionUsed)(Sema &S, SourceLocation Loc, Decl *D) = nullptr;
++} // namespace clang
++
+ void Sema::MarkFunctionReferenced(SourceLocation Loc, FunctionDecl *Func,
+                                   bool MightBeOdrUse) {
+   assert(Func && "No function?");
+@@ -19024,6 +19030,9 @@ void Sema::MarkFunctionReferenced(SourceLocation Loc, FunctionDecl *Func,
+   if (getLangOpts().CUDA)
+     CUDA().CheckCall(Loc, Func);
+ 
++  if (NeedDefinition && DefinitionUsed)
++    DefinitionUsed(*this, Loc, Func);
++
+   // If we need a definition, try to create one.
+   if (NeedDefinition && !Func->getBody()) {
+     runWithSufficientStackSpace(Loc, [&] {
+@@ -20672,6 +20681,9 @@ static void DoMarkVarDeclReferenced(
+         TSK == TSK_ImplicitInstantiation ||
+         (TSK == TSK_ExplicitInstantiationDeclaration && UsableInConstantExpr);
+ 
++    if (TryInstantiating && DefinitionUsed)
++      DefinitionUsed(SemaRef, Loc, Var);
++
+     if (TryInstantiating) {
+       SourceLocation PointOfInstantiation =
+           MSI ? MSI->getPointOfInstantiation() : Var->getPointOfInstantiation();
