@@ -1591,7 +1591,8 @@ static void end_keeping(bool ok) {
 static bool emit(llvm::Module &M, const string &path) {
   using namespace llvm;
   static bool divided = false;
-  if (g.optimised && !divided) {
+  if (order::on) g.ci->getCodeGenOpts().DisableLLVMPasses = g.optimised && g.passes_disabled; // the module as Clang has it
+  else if (g.optimised && !divided) {
     divided = true;
     if (changes.compact) keep_change();
     else keep_code(M);
@@ -2666,6 +2667,7 @@ struct ChangesConsumer : MultiplexConsumer {
   }
   // A layer cannot keep these back, as nothing says which files need them. So every file depends on the header behind each.
   void HandleCXXStaticMemberVarInstantiation(VarDecl *V) override {
+    if (order::is_member(V)) return order::members.push_back(V);
     if (g.file < 0 && view::computed(V))
       for (SourceLocation at : {V->getLocation(), V->getPointOfInstantiation()})
         if (at.isValid()) g.used.insert(g.ci->getSourceManager().getFileID(g.ci->getSourceManager().getExpansionLoc(at)));
@@ -2709,7 +2711,8 @@ struct ChangesConsumer : MultiplexConsumer {
     vector<CXXRecordDecl *> tables;
     for (auto *R : view::tables)
       if (!view::foreign(R)) tables.push_back(R);
-    if (order::on) order::hand_on(*generator, tables, [&](auto *R) { MultiplexConsumer::HandleVTable(R); }, [&](Decl *D) { MultiplexConsumer::HandleTopLevelDecl(DeclGroupRef(D)); });
+    if (order::on) order::hand_on(*generator, tables, [&](auto *R) { MultiplexConsumer::HandleVTable(R); }, [&](Decl *D) { MultiplexConsumer::HandleTopLevelDecl(DeclGroupRef(D)); },
+                                 [&](VarDecl *V) { MultiplexConsumer::HandleCXXStaticMemberVarInstantiation(V); });
     else for (auto *R : tables) MultiplexConsumer::HandleVTable(R);
     if (changes.on && !g.ci->getDiagnostics().hasErrorOccurred()) {
       for (size_t i = 0; i < changes.hunks.size(); ++i) { // is there anything but new functions?

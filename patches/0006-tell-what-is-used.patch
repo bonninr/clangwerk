@@ -36,9 +36,9 @@
      // classes attached to a named module, which is guaranteed to have an object
 --- a/clang/lib/Sema/SemaExpr.cpp
 +++ b/clang/lib/Sema/SemaExpr.cpp
-@@ -18944,6 +18944,12 @@ static bool isImplicitlyDefinableConstexprFunction(FunctionDecl *Func) {
-   return CCD && CCD->getInheritedConstructor();
- }
+@@ -5764,11 +5764,20 @@ struct EnsureImmediateInvocationInDefaultArgs
+   }
+ };
  
 +namespace clang {
 +/// If set, called for each use of something that Clang can define when it is
@@ -46,10 +46,28 @@
 +void (*DefinitionUsed)(Sema &S, SourceLocation Loc, Decl *D) = nullptr;
 +} // namespace clang
 +
- void Sema::MarkFunctionReferenced(SourceLocation Loc, FunctionDecl *Func,
-                                   bool MightBeOdrUse) {
-   assert(Func && "No function?");
-@@ -19024,6 +19030,9 @@ void Sema::MarkFunctionReferenced(SourceLocation Loc, FunctionDecl *Func,
+ ExprResult Sema::BuildCXXDefaultArgExpr(SourceLocation CallLoc,
+                                         FunctionDecl *FD, ParmVarDecl *Param,
+                                         Expr *Init) {
+   assert(Param->hasDefaultArg() && "can't build nonexistent default arg");
+ 
++  if (DefinitionUsed)
++    DefinitionUsed(*this, CallLoc, Param);
++
+   bool NestedDefaultChecking = isCheckingDefaultArgumentOrInitializer();
+   bool NeedRebuild = needsRebuildOfDefaultArgOrInit();
+   std::optional<ExpressionEvaluationContextRecord::InitializationContext>
+@@ -5861,6 +5870,9 @@ static FieldDecl *FindFieldDeclInstantiationPattern(const ASTContext &Ctx,
+ ExprResult Sema::BuildCXXDefaultInitExpr(SourceLocation Loc, FieldDecl *Field) {
+   assert(Field->hasInClassInitializer());
+ 
++  if (DefinitionUsed)
++    DefinitionUsed(*this, Loc, Field);
++
+   CXXThisScopeRAII This(*this, Field->getParent(), Qualifiers());
+ 
+   auto *ParentRD = cast<CXXRecordDecl>(Field->getParent());
+@@ -19024,6 +19036,9 @@ void Sema::MarkFunctionReferenced(SourceLocation Loc, FunctionDecl *Func,
    if (getLangOpts().CUDA)
      CUDA().CheckCall(Loc, Func);
  
@@ -59,7 +77,7 @@
    // If we need a definition, try to create one.
    if (NeedDefinition && !Func->getBody()) {
      runWithSufficientStackSpace(Loc, [&] {
-@@ -20672,6 +20681,9 @@ static void DoMarkVarDeclReferenced(
+@@ -20672,6 +20687,9 @@ static void DoMarkVarDeclReferenced(
          TSK == TSK_ImplicitInstantiation ||
          (TSK == TSK_ExplicitInstantiationDeclaration && UsableInConstantExpr);
  

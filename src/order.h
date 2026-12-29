@@ -59,6 +59,10 @@ static bool is_instance(const Decl *D) {
   auto *F = function(D);
   return F && F->getTemplateSpecializationKind() == TSK_ExplicitInstantiationDefinition;
 }
+// A static member of a template. Clang generates it only if the file uses it.
+static bool is_member(const VarDecl *V) { return on && V->getTemplateSpecializationKind() == TSK_ImplicitInstantiation; }
+static std::vector<VarDecl *> members;
+
 static bool in_local_class(const Decl *D) {
   auto *R = dyn_cast<CXXRecordDecl>(D->getDeclContext());
   return R && R->isLocalClass();
@@ -77,12 +81,20 @@ static bool has_definition(const Decl *D) {
 }
 // The function that Clang is defining on its own: an instance, or a member that nobody wrote.
 static const Decl *definer(Sema &S) {
+  // Default values of parameters and members of templates are made at their first use, and later uses go through them in
+  // another order.
+  for (auto &c : llvm::reverse(S.CodeSynthesisContexts)) {
+    using Context = Sema::CodeSynthesisContext;
+    if (c.Kind == Context::DefaultFunctionArgumentInstantiation && isa_and_nonnull<ParmVarDecl>(c.Entity)) return c.Entity;
+    if (c.Kind == Context::TemplateInstantiation && isa_and_nonnull<FieldDecl>(c.Entity)) return c.Entity;
+    if (isa_and_nonnull<FunctionDecl>(c.Entity)) break;
+  }
   for (DeclContext *C = S.CurContext; C; C = C->getParent()) {
     auto *F = dyn_cast<FunctionDecl>(C);
     if (!F) continue;
     auto *M = dyn_cast<CXXMethodDecl>(F);
     if (M && M->getParent()->isLambda() && !F->getPrimaryTemplate()) continue;
-    if (F->isTemplateInstantiation() || F->isDefaulted() || F->isImplicit()) return F->getCanonicalDecl();
+    if (F->isTemplateInstantiation() || (F->isDefaulted() && !F->isUserProvided()) || F->isImplicit()) return F->getCanonicalDecl();
   }
   // Or it needs a class, and this one uses something.
   for (auto &c : llvm::reverse(S.CodeSynthesisContexts))
@@ -100,7 +112,7 @@ static const FunctionDecl *writer(Sema &S) {
 static string log_name(ASTContext &C, const Decl *D);
 static void used(Sema &S, SourceLocation Loc, Decl *D) {
   if (auto *F = function(D); F && !F->isImplicitlyInstantiable() && !F->isDefaulted() && !F->isImplicit() && !F->isTemplateInstantiation()) return;
-  D = D->getCanonicalDecl();
+  if (!isa<ParmVarDecl>(D)) D = D->getCanonicalDecl();
   if (static const char *name = getenv("CWK_ORDER_USE"); name && log_name(S.Context, D) == name) {
     std::ofstream out("/root/w/uses.txt", std::ios::app);
     out << "file " << g.file << (finishing ? " at its end" : "") << " at " << Loc.printToString(S.getSourceManager());
@@ -315,7 +327,7 @@ struct Log : ASTConsumer {
 };
 
 // Hands on the virtual tables, and puts the functions into the order that Clang would have them in.
-template <class F, class E> static void hand_on(CodeGenerator &G, llvm::ArrayRef<CXXRecordDecl *> tables, F &&table, E &&generate) {
+template <class F, class E, class M> static void hand_on(CodeGenerator &G, llvm::ArrayRef<CXXRecordDecl *> tables, F &&table, E &&generate, M &&add_member) {
   auto &list = G.CGM().*member(ToEmit{});
   llvm::DenseMap<const Decl *, CXXRecordDecl *> left;
   for (auto *R : tables) left[R->getCanonicalDecl()] = R;
@@ -331,6 +343,8 @@ template <class F, class E> static void hand_on(CodeGenerator &G, llvm::ArrayRef
   llvm::DenseSet<const Decl *> done, late(replay.all.begin(), replay.all.end());
   llvm::MapVector<const Decl *, llvm::SmallVector<GlobalDecl, 2>> waiting;
   std::vector<GlobalDecl> now;
+  llvm::DenseMap<const Decl *, VarDecl *> unused;
+  for (auto *V : members) unused[V->getCanonicalDecl()] = V;
   auto sort = [&] {
     for (auto &D : std::exchange(list, {})) {
       const Decl *C = D.getDecl()->getCanonicalDecl();
@@ -343,8 +357,11 @@ template <class F, class E> static void hand_on(CodeGenerator &G, llvm::ArrayRef
     if (auto it = postponed.find(D); it != postponed.end() && it->second) generate(std::exchange(it->second, nullptr)), sort();
     if (auto it = left.find(D); it != left.end()) table(it->second), left.erase(it), sort();
     done.insert(D);
+    if (auto it = unused.find(D); it != unused.end()) add_member(it->second), unused.erase(it), sort();
     if (auto it = waiting.find(D); it != waiting.end()) now.insert(now.end(), it->second.begin(), it->second.end()), it->second.clear();
   }
+  for (auto *V : members) // the text may still use these
+    if (unused.contains(V->getCanonicalDecl()) && !V->getASTContext().DeclMustBeEmitted(V)) add_member(V), sort();
   size_t unknown = 0;
   for (auto *R : tables)
     if (left.contains(R->getCanonicalDecl())) table(R), sort(), ++unknown;
