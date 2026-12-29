@@ -11,6 +11,8 @@
 [![C++](https://img.shields.io/badge/C%2B%2B-98%20to%2026-00599C?logo=cplusplus&logoColor=white)](https://clang.llvm.org/cxx_status.html)
 [![platform](https://img.shields.io/badge/Linux-x86--64-555?logo=linux&logoColor=white)](docs/platforms.md)
 
+> **For optimized GCC, go to [gccwerk](https://github.com/bonninr/gccwerk).** This repository is the version for Clang.
+
 Clangwerk is an optimized fork of Clang. It adds techniques seen in [FTLC](https://github.com/rysana-os/ftlc) and several improvements of its own, and builds RocksDB, a project of 351 files, **10 times faster** than standard Clang in debug mode and **4 times faster** with `-O3`. After you edit a function the new debug program is ready in **0.14 to 0.34 s**, and the optimised one in **0.23 to 0.57 s**.
 
 It consists of five patches to Clang 23, a server that keeps parsed headers in memory between builds, the [TPDE](https://github.com/tpde2/tpde) code generator and the [mold](https://github.com/rui314/mold) linker. You call it like a compiler, with your flags and all your source files.
