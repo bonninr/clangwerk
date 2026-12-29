@@ -772,6 +772,7 @@ struct SharedHeaderGuard : PPCallbacks {
     const unsigned header = view::number(&F->getFileEntry());
     fresh = view::seen.contains(header) || !g.headers.count(to) ? SourceLocation() : Loc;
     view::arrivals.push_back({Loc, header}), view::seen.add(header);
+    if (auto &PP = g.ci->getPreprocessor(); view::exact) PP.setCounterValue(PP.getCounterValue() + view::count_new(header));
   }
   // A header without a guard is read again here, so only the others can be different from what the file would have.
   void FileSkipped(const FileEntryRef &F, const Token &, SrcMgr::CharacteristicKind) override {
@@ -1797,6 +1798,10 @@ struct IncludeRecorder : PPCallbacks {
   void SourceRangeSkipped(SourceRange R, SourceLocation) override {
     if (g.file < 0) braces.skip(R);
   }
+  void MacroExpands(const Token &T, const MacroDefinition &MD, SourceRange, const MacroArgs *) override {
+    if (const MacroInfo *I = MD.getMacroInfo(); g.file >= 0 || !I || !I->isBuiltinMacro() || T.getIdentifierInfo()->getName() != "__COUNTER__") return;
+    if (auto it = view::shared.find(SM.getFileID(SM.getExpansionLoc(T.getLocation()))); it != view::shared.end()) ++view::counters[it->second];
+  }
   // With #ifndef A_H before #include "a.h", nothing else shows that this header needs the other one.
   void guard(SourceLocation Loc, const MacroDefinition &MD) {
     const MacroInfo *I = g.file < 0 ? MD.getMacroInfo() : nullptr;
@@ -2441,6 +2446,7 @@ struct StepHandler : PragmaHandler {
     PP.markIncluded(*F);
     g.first = PP.getSourceManager().createFileID(*F, L, SrcMgr::C_User);
     view::begin(PP.getSourceManager(), g.first);
+    if (view::exact) PP.setCounterValue(view::count_new(0));
     IsNotIncluded = view::hides;
     if (share.on) share.size = PP.getSourceManager().getBufferData(g.first).size() + 1, new_bodies.run(), ignore_unused();
     else find_changed_functions(PP.getSourceManager());

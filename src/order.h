@@ -60,7 +60,7 @@ static bool is_instance(const Decl *D) {
   return F && F->getTemplateSpecializationKind() == TSK_ExplicitInstantiationDefinition;
 }
 // A static member of a template. Clang generates it only if the file uses it.
-static bool is_member(const VarDecl *V) { return on && V->getTemplateSpecializationKind() == TSK_ImplicitInstantiation; }
+static bool is_member(const VarDecl *V) { return on && is_late(V); }
 static std::vector<VarDecl *> members;
 
 static bool in_local_class(const Decl *D) {

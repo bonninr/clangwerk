@@ -79,6 +79,23 @@ static clang::SourceManager *manager = nullptr;
 static unsigned own = 0; // where its own text begins, behind all shared ones
 static Headers seen;     // so far
 
+static const bool exact = getenv("CWK_ORDER"); // see order.h
+static llvm::DenseMap<unsigned, unsigned> counters; // how often each header uses __COUNTER__
+// For a compiler: how often the header and those that it includes do so, if the file reaches them for the first time.
+inline unsigned count_new(unsigned header) {
+  static Headers reached;
+  unsigned sum = 0;
+  std::vector<unsigned> todo = {header};
+  while (!todo.empty()) {
+    header = todo.back(), todo.pop_back();
+    if (!reached.add_alone(header)) continue;
+    sum += counters.lookup(header);
+    if (header < includes.size())
+      for (auto &i : includes[header]) todo.push_back(i.header);
+  }
+  return sum;
+}
+
 inline bool hides(clang::FileID F) {
   auto it = shared.find(F);
   return it != shared.end() && !seen.contains(it->second);
@@ -143,7 +160,7 @@ inline bool has_one(clang::Decl *D) {
   if (auto *V = dyn_cast<VarDecl>(D))
     return computed(V) || (V->isThisDeclarationADefinition() == VarDecl::Definition && V->isFileVarDecl() && !V->isInvalidDecl() && V->getASTContext().DeclMustBeEmitted(V));
   if (auto *F = dyn_cast<FunctionDecl>(D))
-    return F->doesThisDeclarationHaveABody() && (!F->isInlined() || F->hasAttrs() || explicit_instance(F)) && !F->isInvalidDecl() && F->getASTContext().DeclMustBeEmitted(F);
+    return F->doesThisDeclarationHaveABody() && (!F->isInlined() || F->hasAttrs() || explicit_instance(F) || (exact && F->isOutOfLine() && isa<CXXMethodDecl>(F))) && !F->isInvalidDecl() && F->getASTContext().DeclMustBeEmitted(F);
   if (isa<FileScopeAsmDecl>(D)) return true;
   if (auto *R = dyn_cast<CXXRecordDecl>(D)) {
     if (!R->isThisDeclarationADefinition() || R->isDependentContext()) return false;
