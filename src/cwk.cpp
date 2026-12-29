@@ -114,6 +114,13 @@ extern bool FoldingSetSparse; // patches/0002
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/xxhash.h"
+#include "clang/Basic/DiagnosticFrontend.h"
+#include "clang/Frontend/TextDiagnosticBuffer.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MD5.h"
+#include "llvm/Support/SHA1.h"
+#include "llvm/Support/SHA256.h"
+#include "LLVMContextImpl.h"
 #include "stored.h"
 #include "view.h"
 #ifndef CWK_SYSTEM_MALLOC

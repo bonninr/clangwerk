@@ -35,12 +35,14 @@ A fast build has the behaviour of a Clang build and other bytes. `-identical` ma
 cwk -identical -o app -- -std=c++23 -O2 *.cc
 ```
 
-Clang prints the commands that it would run for the whole program. Clangwerk runs these commands on all threads and links with the last one. The next build compiles only the files that changed or that include a changed header.
+Clang prints the commands that it would run for the whole program. Clangwerk contains the same compiler, gives it these commands on all threads and links with the last one. The next build compiles only the files that changed or that include a changed header.
+
+Most of the compile time of a file goes into its headers. After an edit, a process therefore stays in memory that has read the headers of the edited file. The next edit continues in a copy of it and compiles only the text below the last `#include`. A second process waits closer to the place of the edit. Before a copy continues, it compares the text above that place and the time and size of every header with the disk. The file compiles from the start if anything differs. Processes wait for the four files with the latest edits and end after an hour. For the largest file of RocksDB they need 440 MB.
 
 | Option | |
 |---|---|
 | `-identical` | Compares with the Clang in the package |
-| `-identical=/usr/bin/clang++` | Compares with the Clang at that path |
+| `-identical=/usr/bin/clang++` | Compares with the Clang at that path and runs that Clang for each file |
 | `-identical-later` | Builds fast and then compiles the identical objects at low priority |
 
 After `-identical-later`, `-identical` compiles only the files that the background work has not reached. The two kinds of build keep their objects in different folders inside `cwk.o`.
@@ -49,9 +51,12 @@ RocksDB has 351 files. These are its times at `-O0` with 32 jobs on an EPYC 7B13
 
 | | Fast build | `-identical` | Clang |
 |---|---:|---:|---:|
-| Full build | 5.0 s | 49 s | 46 s |
-| Edit of a function in `db_impl_write.cc` | 0.15 s | 9.1 s | |
-| No change | 0.02 s | 3.4 s | |
+| Full build | 5.0 s | 42 s | 46 s |
+| First edit of `db_impl_write.cc` | 0.15 s | 7.7 s | 8.0 s |
+| Next edits | 0.15 s | 4.0 s | 8.0 s |
+| No change | 0.02 s | 0.09 s | |
+
+The GNU linker takes 2.3 s of each edit. The time for Clang is one compile of the file and the link.
 
 Files compile again in each build if Clang writes more than the object for them. This applies to `--coverage`, `-gsplit-dwarf` and `-MMD`. With `-save-temps`, Clang does the whole build. Programs that contain `__DATE__` or `__TIME__` differ in each build with any compiler. In a program with C and C++ files, `clang` compiles the C files and their objects come last.
 
