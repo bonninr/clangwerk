@@ -1819,8 +1819,12 @@ static IncludeRecorder *include_recorder = nullptr;
 // function bodies has no items, and its messages go to objdir/layers.log.
 struct Messages : TextDiagnosticPrinter {
   using TextDiagnosticPrinter::TextDiagnosticPrinter;
-  bool unknown = false;
+  bool unknown = false, failed = false;
   void HandleDiagnostic(DiagnosticsEngine::Level Level, const Diagnostic &Info) override {
+    // Names of headers that a file does not include are hidden, but Clang does compare them with what the file declares.
+    if (Level != DiagnosticsEngine::Note) failed = Level >= DiagnosticsEngine::Error;
+    else if (failed && g.file >= 0 && g.layer > 0 && Info.hasSourceManager() && Info.getLocation().isValid() && view::hides(Info.getLocation()))
+      without_shared("an error with a header that it does not include", view::shared.lookup(Info.getSourceManager().getDecomposedExpansionLoc(Info.getLocation()).first));
     if (changes.on && Level >= DiagnosticsEngine::Error) {
       bool inside = false;
       if (Info.hasSourceManager())
