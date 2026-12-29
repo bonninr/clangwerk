@@ -114,13 +114,6 @@ static string log_name(ASTContext &C, const Decl *D);
 static void used(Sema &S, SourceLocation Loc, Decl *D) {
   if (auto *F = function(D); F && !F->isImplicitlyInstantiable() && !F->isDefaulted() && !F->isImplicit() && !F->isTemplateInstantiation()) return;
   if (!isa<ParmVarDecl>(D)) D = D->getCanonicalDecl();
-  if (static const char *name = getenv("CWK_ORDER_USE"); name && log_name(S.Context, D) == name) {
-    std::ofstream out("/root/w/uses.txt", std::ios::app);
-    out << "file " << g.file << (finishing ? " at its end" : "") << " at " << Loc.printToString(S.getSourceManager());
-    for (DeclContext *C = S.CurContext; C; C = C->getParent()) if (auto *N = dyn_cast<NamedDecl>(C)) out << " in " << N->getQualifiedNameAsString();
-    for (auto &c : S.CodeSynthesisContexts) out << " / " << int(c.Kind) << " " << c.PointOfInstantiation.printToString(S.getSourceManager());
-    out << "\n";
-  }
   const Decl *by = definer(S);
   if (!by) by = DefiningVTable;
   if (by) {

@@ -110,4 +110,4 @@ The compiler is about 8,000 lines of C++ in ten files, plus the patches:
 | `src/join.h` | Joins the parts of a file |
 | `src/coff.h` | Object files of Windows programs |
 | `src/memory.h` | Allocator |
-| `patches/` | Five patches for Clang and LLVM, two for TPDE |
+| `patches/` | Six patches for Clang and LLVM, two for TPDE |
