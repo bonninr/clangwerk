@@ -309,6 +309,7 @@ static struct {
   vector<string> libraries;      // what the linker gets after the objects
   vector<string> linker;         // how the driver of Clang runs the linker. An empty argument stands for the objects
   bool verbose = false, once = false, exact = false, optimised = false, passes_disabled = false;
+  bool tpde = true;   // -backend: TPDE writes the machine code of builds without optimization, and LLVM what TPDE cannot
   bool counts = false;           // the program counts how often its code runs, so each file has the same code and line numbers as with Clang
   bool duplicates = getenv("CWK_DUPLICATES"); // every file has its own copy of the functions that several have
   string counts_for;             // the program that gives the files with the counts their names
@@ -1620,7 +1621,7 @@ static bool emit(llvm::Module &M, const string &path) {
   vector<uint8_t> buf;
   static const bool comparable = getenv("CWK_COMPARABLE"); // the same back end for all, to compare builds
   const bool debug = g.ci->getCodeGenOpts().getDebugInfo() != llvm::codegenoptions::NoDebugInfo; // TPDE writes none
-  if (auto C = tpde_llvm::LLVMCompiler::create(M.getTargetTriple()); !comparable && !debug && !g.windows && !g.optimised && C && C->compile_to_elf(M, buf))
+  if (auto C = tpde_llvm::LLVMCompiler::create(M.getTargetTriple()); g.tpde && !comparable && !debug && !g.windows && !g.optimised && C && C->compile_to_elf(M, buf))
     return write_file(path, reinterpret_cast<char *>(buf.data()), buf.size());
   // The way of Clang itself, so that every code generation option is the one Clang would use.
   auto OS = std::make_unique<raw_fd_ostream>(path, *new std::error_code);
@@ -5334,6 +5335,11 @@ int main(int argc, char **argv) {
     else if (a == "-v") g.verbose = true;
     else if (a == "-once") g.once = true;
     else if (a == "-exact") g.exact = true;
+    else if (a == "-backend") {
+      const string name = value();
+      if (name != "tpde" && name != "llvm") return fprintf(stderr, "cwk: -backend needs tpde or llvm\n"), 2;
+      g.tpde = name == "tpde";
+    }
     else if (a == "-objects") g.list_only = true;
     else if (a == "-counts-for") g.counts_for = value(); // see c_part
     else if (a == "-fresh") fresh = true;
@@ -5373,6 +5379,7 @@ int main(int argc, char **argv) {
   } else if (!c_files.empty()) {
     g.c_part = {"/proc/self/exe", "-objects", "-objdir", g.objdir + "/c", "-o", c_objects(), "-j", std::to_string(g.jobs)};
     if (g.once) g.c_part.push_back("-once");
+    if (!g.tpde) g.c_part.push_back("-backend"), g.c_part.push_back("llvm");
     if (g.counts && !g.list_only) g.c_part.push_back("-counts-for"), g.c_part.push_back(g.out);
     g.c_part.push_back("--");
     g.c_part.insert(g.c_part.end(), c_flags.begin(), c_flags.end());

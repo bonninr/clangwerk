@@ -40,7 +40,7 @@ With `-O1` and above, LLVM optimises the code and generates the machine code. Th
 
 ## Code generation
 
-In a debug build, TPDE generates machine code in a single pass and handles most files. LLVM does the rest, including builds with `-g`, because TPDE writes no debug information. mold links the program.
+In a debug build, TPDE generates machine code in a single pass and handles most files. LLVM does the rest, including builds with `-g`, because TPDE writes no debug information. With `-backend llvm`, LLVM generates the code of all files. A change of this option starts a full build. mold links the program.
 
 ## Memory
 
@@ -77,4 +77,4 @@ The compiler is about 8,000 lines of C++ in ten files, plus the patches:
 | `src/join.h` | Joins the parts of a file |
 | `src/coff.h` | Object files of Windows programs |
 | `src/memory.h` | Allocator |
-| `patches/` | Five patches for Clang and LLVM, two for TPDE |
+| `patches/` | Five patches for Clang and LLVM, four for TPDE |

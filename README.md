@@ -126,6 +126,7 @@ Options for `cwk` come before the `--`. Everything after it goes to Clang and th
 | `-o` | Output file |
 | `-objdir` | Object directory, `cwk.o` by default |
 | `-j` | Number of jobs |
+| `-backend` | Code generator of builds with `-O0`: `tpde` by default, or `llvm` |
 | `-exact` | Recompile all dependent files before linking |
 | `-fresh` | Ignore earlier builds |
 | `-once` | Exit after one build |
