@@ -6,6 +6,8 @@
 # --pgo     1.4 times faster profile-guided build
 # --prefix  Install folder (~/.local)
 # --work    Build folder (./work)
+#
+# READY_CLANG=DIR  Unpacked LLVM package of the same version, in place of the first of the three builds of --pgo
 set -euo pipefail
 llvm_tag=llvmorg-23.1.8
 tpde_rev=0f48fc63dad71364ad91c10c6de69cd56e7fc6da
@@ -16,7 +18,7 @@ while [ $# -gt 0 ]; do
     --prefix) prefix=$2; shift 2 ;;
     --work) work=$2; shift 2 ;;
     -j) jobs=$2; shift 2 ;;
-    *) sed -n 2,8p "$0"; exit 2 ;;
+    *) sed -n 2,10p "$0"; exit 2 ;;
   esac
 done
 say() { printf '\n== %s\n' "$*"; }
@@ -77,10 +79,15 @@ if [ -z "$pgo" ]; then
   build clang "${parts[@]}"
   final=$work/clang CC=$work/clang/bin/clang CXX=$work/clang/bin/clang++ # GCC 13 does not compile TPDE
 else
-  say "Clang 1 of 3: the one that builds the others"
-  configure first -DLLVM_ENABLE_PROJECTS="clang;lld" -DLLVM_ENABLE_RUNTIMES=compiler-rt -DCOMPILER_RT_BUILD_SANITIZERS=OFF -DCOMPILER_RT_BUILD_XRAY=OFF \
-    -DCOMPILER_RT_BUILD_LIBFUZZER=OFF -DCOMPILER_RT_BUILD_MEMPROF=OFF -DCOMPILER_RT_BUILD_ORC=OFF -DCOMPILER_RT_BUILD_CTX_PROFILE=OFF "${host[@]}"
-  build first clang lld llvm-ar llvm-ranlib llvm-profdata runtimes
+  if [ -n "${READY_CLANG:-}" ]; then
+    say "Clang 1 of 3: $READY_CLANG"
+    ln -sfn "$READY_CLANG" "$work/first"
+  else
+    say "Clang 1 of 3: the one that builds the others"
+    configure first -DLLVM_ENABLE_PROJECTS="clang;lld" -DLLVM_ENABLE_RUNTIMES=compiler-rt -DCOMPILER_RT_BUILD_SANITIZERS=OFF -DCOMPILER_RT_BUILD_XRAY=OFF \
+      -DCOMPILER_RT_BUILD_LIBFUZZER=OFF -DCOMPILER_RT_BUILD_MEMPROF=OFF -DCOMPILER_RT_BUILD_ORC=OFF -DCOMPILER_RT_BUILD_CTX_PROFILE=OFF "${host[@]}"
+    build first clang lld llvm-ar llvm-ranlib llvm-profdata runtimes
+  fi
   b=$work/first/bin; own=(-DCMAKE_C_COMPILER="$b/clang" -DCMAKE_CXX_COMPILER="$b/clang++" -DLLVM_USE_LINKER=lld)
   if [ "$(cat "$work/profiled" 2> /dev/null)" != "$sum" ]; then
     say "Clang 2 of 3: records a profile"
