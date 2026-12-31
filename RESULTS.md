@@ -124,6 +124,23 @@ The same runs with `-O0`.
 | Bullet, header that all files use | 1.58 s | 0.52 s | **0.07 s** |
 | Bullet, full build | 1.57 s | **0.54 s** | 0.79 s |
 
+## Full builds from `main`
+
+With `-O1` and above, a full build of Clangwerk 0.1.1 compiles the functions that the program can reach from `main`. FTLC works the same way. `-keep-all` compiles everything, as Clang does.
+
+The table shows full builds with `-O3` of a library together with one program that uses it. Each time is the middle of three runs on an Intel Core i7-14700K. Every build had 8 threads on 8 performance cores.
+
+| Library and program | Files | Clangwerk `-keep-all` | Clangwerk | FTLC 0.5.9 |
+|---|---:|---:|---:|---:|
+| Bullet, `HelloWorld` | 174 | 2.58 s | 1.25 s | **0.56 s** |
+| Jolt Physics, `HelloWorld` | 159 | 3.04 s | 2.38 s | **0.97 s** |
+| Jolt Physics, `UnitTests` | 248 | 6.55 s | 6.45 s | **3.62 s** |
+| RocksDB, `simple_example` | 349 | 13.08 s | 10.96 s | **3.00 s** |
+
+The gain depends on the program. `HelloWorld` reaches 30% of the functions of Bullet, and `UnitTests` reaches 94% of Jolt Physics.
+
+An edit of `DBImpl::Close` in RocksDB gives the new program in **0.19 s** on the same machine. Directly after a full build it takes 0.36 s, because the complete files still compile in the background. Both are the middle of three edits.
+
 ## The Android runtime
 
 `dex2oat` compiles apps on an Android phone. The program contains the runtime of Android 17 with its compilers for five processors, and has 613 C and C++ files. We built it for x86-64 Linux with the options of Android and the C++ library of Clang.

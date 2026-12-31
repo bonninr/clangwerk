@@ -60,7 +60,6 @@ Measurements on RocksDB ruled out these ideas:
 | Idea | Result |
 |---|---|
 | AVX2 in the lexer | Lexing takes only 2.4 % of the time |
-| Compiling only reachable functions | 76 % of the code is reachable |
 | Splitting large files in full builds | 13 % slower, since all threads are already busy |
 
 ## Source
