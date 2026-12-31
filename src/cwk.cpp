@@ -3537,7 +3537,8 @@ static void drop_layers(int from) {
   for (int i = g.layers.size() - 1; i >= from; --i) {
     Layer &l = g.layers[i];
     kill(l.pid, SIGKILL);
-    close(l.pidfd);
+    pollfd p{l.pidfd, POLLIN, 0};
+    if (l.pidfd >= 0) poll(&p, 1, 1000), close(l.pidfd); // until then it can still write an answer, which the next layer would seem to give
     for (auto &h : l.headers) g.graph.erase(h);
     char rubbish[256];
     while (recv(g.pipes[i][0], rubbish, sizeof rubbish, MSG_DONTWAIT) > 0) {}
@@ -3557,7 +3558,15 @@ static void end_processes() {
 
 static void finish_compiling(int layer) {
   if (!std::exchange(g.layers[layer].compiling, false)) return;
-  if (answer(layer) != 'D') fprintf(stderr, "cwk: a layer ended early\n"), _exit(1);
+  if (answer(layer) == 'D') return;
+  fprintf(stderr, "%scwk: a layer ended early\n", read_file(g.objdir + "/layers.log").c_str());
+  // The next server must not meet compilers of this one.
+  g.shared->cancel = true;
+  for (auto &l : g.shared->running)
+    for (auto &r : l)
+      if (const pid_t p = r) kill(p, SIGKILL);
+  end_processes();
+  _exit(1);
 }
 
 // Whether this layer reads the headers of the options.
