@@ -1846,6 +1846,16 @@ static void wait_while(std::atomic<unsigned> &word, unsigned value) {
   while (word == value) syscall(SYS_futex, reinterpret_cast<unsigned *>(&word), FUTEX_WAIT, value, nullptr, nullptr, 0);
 }
 
+// Another compiler goes on in the meantime.
+static void wait_for_others() {
+  fflush(nullptr);
+  --g.shared->busy;
+  if (waits >= 0) void(::write(waits, "w", 1)), close(waits), waits = -1;
+  if (has_slot) sem_post(&g.shared->slots);
+  wait_while(g.shared->mapping, Shared::Collecting);
+  if (has_slot) take_slot();
+}
+
 static bool takes_part() { return g.shared->mapping != Shared::Off && !g.shared->background && !share.on && !changes.on; }
 static void keep_reached(llvm::Module &M) {
   vector<uint64_t> own = list(M);
@@ -1862,16 +1872,11 @@ static void keep_reached(llvm::Module &M) {
   vector<uint64_t> reached;
   if (told == Nothing && g.shared->mapping == Shared::Collecting) {
     told = Wrote, ++g.shared->told;
-    fflush(nullptr);
-    --g.shared->busy;
-    if (waits >= 0) void(::write(waits, "w", 1)), close(waits), waits = -1;
-    if (has_slot) sem_post(&g.shared->slots);
-    wait_while(g.shared->mapping, Shared::Collecting);
-    if (has_slot) take_slot();
+    wait_for_others();
     reached = read_keys(found_file());
   } else {
-    if (waits >= 0) close(waits), waits = -1;
-    wait_while(g.shared->mapping, Shared::Collecting);
+    if (waits >= 0) wait_for_others(); // its first try was late
+    else wait_while(g.shared->mapping, Shared::Collecting);
     reached = follow_files();
   }
   if (reached.empty() || !std::binary_search(reached.begin(), reached.end(), key("main"))) { // no main, or it is not one of these files
