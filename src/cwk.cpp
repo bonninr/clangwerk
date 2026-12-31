@@ -47,6 +47,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <semaphore.h>
+#include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <dlfcn.h>
 #include <linux/futex.h>
@@ -462,6 +464,7 @@ static struct {
   pid_t next_layer = -1;
   double step_began = now();
   bool collapsed = false; // the memory is on large pages
+  bool late_base = false; // layer 0 starts when a file needs it, see library.h
   FileID items_file;
   bool in_bodies = false;
   bool parse_bodies = false; // this layer parses the function bodies that the ones below have only stored
@@ -2833,6 +2836,11 @@ static void find_changed_functions(SourceManager &SM) {
   ignore_unused();
 }
 
+namespace library { // library.h
+static string path;
+static void park();
+}
+
 // #pragma cwk step: the end of a layer. Returns in a process that has something to parse next.
 struct StepHandler : PragmaHandler {
   StepHandler() : PragmaHandler("step") {}
@@ -2841,8 +2849,10 @@ struct StepHandler : PragmaHandler {
     if (g.file >= 0) return; // a compiler at the end of its file
     SourceLocation L = Tok.getLocation();
     ++g.layer;
-    int fd = g.pipes[g.layer][1];
-    finish(PP, fd);
+    if (!library::path.empty() && g.layer == 0) return enter_items(PP, Tok, L);
+    finish(PP, g.pipes[g.layer][1]);
+    if (!library::path.empty()) library::park();
+    const int fd = g.pipes[g.layer][1];
     for (;;) {
       char command;
       if (!receive(fd, &command, 1)) _exit(0);
@@ -2855,9 +2865,7 @@ struct StepHandler : PragmaHandler {
           start_process();
           profile::start();
           g.next_layer = -1, g.collapsed = false;
-          auto text = llvm::MemoryBuffer::getFile(g.objdir + "/items");
-          g.items_file = PP.getSourceManager().createFileID(std::move(*text), SrcMgr::C_User, 0, 0, L);
-          return enter(PP, Tok, g.items_file, L);
+          return enter_items(PP, Tok, L);
         }
         g.next_layer = p;
         send(fd, &p, sizeof p);
@@ -2874,6 +2882,11 @@ struct StepHandler : PragmaHandler {
     }
   }
 
+  static void enter_items(Preprocessor &PP, Token &Tok, SourceLocation L) {
+    auto text = llvm::MemoryBuffer::getFile(g.objdir + "/items");
+    g.items_file = PP.getSourceManager().createFileID(std::move(*text), SrcMgr::C_User, 0, 0, L);
+    enter(PP, Tok, g.items_file, L);
+  }
   static void enter(Preprocessor &PP, Token &Tok, FileID ID, SourceLocation L) {
     if (Tok.isNot(tok::eod)) PP.DiscardUntilEndOfDirective();
     PP.EnterSourceFile(ID, nullptr, L);
@@ -2898,6 +2911,7 @@ struct StepHandler : PragmaHandler {
     step("templates");
     if (Diags.hasErrorOccurred() || g.bad_item >= 0) {
       send(fd, "F", 1), send(fd, &g.bad_item, sizeof g.bad_item);
+      if (!library::path.empty()) _exit(1);
       pause();
     }
     SourceManager &SM = PP.getSourceManager();
@@ -2906,7 +2920,8 @@ struct StepHandler : PragmaHandler {
     step("files");
     for (auto &e : PP.getIdentifierTable()) g.names.insert(e.getValue());
     step("names");
-    write_file(g.objdir + "/layer", g.edges.data(), g.edges.size());
+    if (!library::path.empty()) return void(send(fd, "R", 1)); // park() keeps them
+    if (g.layer || !g.late_base) write_file(g.objdir + "/layer", g.edges.data(), g.edges.size());
     g.edges.clear();
     include_recorder->write_times();
     step("notes for the server");
@@ -3400,8 +3415,15 @@ static bool same_precompiled() {
   return true;
 }
 
+// A process that comes from library::park has read headers. Layer 0 is one that has not.
+static void forget_layers() {
+  view::includes.assign(1, {}), view::shared.clear(), view::texts.clear(), view::ends.clear(), view::kept.clear(), view::tables.clear(), view::places.clear();
+  g.layer = -1, g.headers.clear(), g.new_headers.clear(), g.names.clear(), g.edges.clear(), g.items_file = {}, g.collapsed = false;
+  start_process();
+}
+
 [[noreturn]] static void run_clang() {
-  use_large_pages_for_code();
+  if (!g.late_base) use_large_pages_for_code();
   profile::start();
   // Layers keep the large hash tables of Clang half as full as usual. A table that grows rewrites every node
   // in it, and in a compiler each rewritten page is a page to copy, so compilers should find room.
@@ -3565,9 +3587,11 @@ static void finish_updating() {
 static void drop_layers(int from) {
   for (int i = g.layers.size() - 1; i >= from; --i) {
     Layer &l = g.layers[i];
-    kill(l.pid, SIGKILL);
-    pollfd p{l.pidfd, POLLIN, 0};
-    if (l.pidfd >= 0) poll(&p, 1, 1000), close(l.pidfd); // until then it can still write an answer, which the next layer would seem to give
+    if (l.pid > 0) {
+      kill(l.pid, SIGKILL);
+      pollfd p{l.pidfd, POLLIN, 0};
+      if (l.pidfd >= 0) poll(&p, 1, 1000), close(l.pidfd); // until then it can still write an answer, which the next layer would seem to give
+    }
     for (auto &h : l.headers) g.graph.erase(h);
     char rubbish[256];
     while (recv(g.pipes[i][0], rubbish, sizeof rubbish, MSG_DONTWAIT) > 0) {}
@@ -3578,11 +3602,36 @@ static void drop_layers(int from) {
 // Before the answer to -stop: nothing writes to objdir any more.
 static void end_processes() {
   finish_updating();
-  for (auto &l : g.layers) kill(l.pid, SIGKILL);
+  for (auto &l : g.layers)
+    if (l.pid > 0) kill(l.pid, SIGKILL);
   for (auto &l : g.layers) {
     pollfd p{l.pidfd, POLLIN, 0};
     if (l.pidfd >= 0) poll(&p, 1, 1000);
   }
+}
+
+static void into_background(const char *log, int how) {
+  const int in = open("/dev/null", O_RDONLY), out = open((g.objdir + log).c_str(), O_CREAT | O_WRONLY | O_APPEND | how, 0644);
+  dup2(in, 0), dup2(out, 1), dup2(out, 2), close(in), close(out);
+}
+[[noreturn]] static void run_clang();
+static void forget_layers();
+// Starts layer 0. Every other layer and every compiler is a fork of it, except after library::adopt.
+static pid_t start_base() {
+  fflush(nullptr);
+  const pid_t p = fork();
+  if (p) return p;
+  prctl(PR_SET_PDEATHSIG, SIGKILL);
+  // Layers outlive the call that started them, so they must not hold its output open.
+  into_background("/layers.log", O_TRUNC);
+  if (g.late_base) forget_layers();
+  run_clang();
+}
+static void need_base() {
+  Layer &base = g.layers[0];
+  if (base.pid > 0) return;
+  base.pid = start_base(), base.pidfd = open_pidfd(base.pid);
+  if (answer(0) != 'R') fprintf(stderr, "%scwk: Clang does not start with these flags\n", read_file(g.objdir + "/layers.log").c_str()), _exit(1);
 }
 
 static void finish_compiling(int layer) {
@@ -3629,6 +3678,7 @@ static void load_next() {
     write_file(g.objdir + "/items", text.data(), text.size());
     int below = g.layers.size() - 1;
     if (g.layers[below].compiling) g.shared->gate[below] = 0, finish_compiling(below);
+    if (!below) need_base();
     l.began = clock_ns();
     send(g.pipes[below][0], "X", 1);
     if (!receive(g.pipes[below][0], &l.pid, sizeof l.pid)) return;
@@ -4169,6 +4219,7 @@ static void start_compiling(const Work &work, bool background, const std::set<un
   g.shared->background = background, g.shared->cancel = false;
   for (auto &[layer, todo] : work) {
     if (todo.empty()) continue;
+    if (!layer) need_base();
     g.shared->next[layer] = 0;
     g.shared->sent += todo.size();
     for (unsigned i : todo) g.shared->state[i] = layer > 0 && parts.count(i) ? Asked : Unknown;
@@ -4244,7 +4295,7 @@ static std::map<int, vector<unsigned>> compile_while_loading(vector<unsigned> &r
       for (unsigned i : rest) {
         const File &f = g.files[file_of(i)];
         auto comes = [&](auto &x) { return coming.count(x); };
-        bool fits = f.avoid.empty() && unsigned(std::count_if(f.items.begin(), f.items.end(), comes) + std::count_if(f.waits.begin(), f.waits.end(), comes)) <= may_miss;
+        bool fits = f.avoid.empty() && unsigned(std::count_if(f.items.begin(), f.items.end(), comes) + std::count_if(f.waits.begin(), f.waits.end(), comes)) <= (g.late_base && layer == 1 ? 0 : may_miss); // the library alone saves little
         int l = last ? layer_for(f) : fits ? layer : -1;
         if (last && started.count(l) && f.avoid.empty()) l = layer;
         const bool alone = many && f.redefines && weight(i) < 64 << 10; // it would only have to start again
@@ -4380,8 +4431,7 @@ static vector<string> driver() {
 
 // The driver of Clang takes a good part of the time that a small program needs to link. It always runs the linker in the
 // same way, so the server asks once and then runs the linker itself.
-static void learn_linker() {
-  if (!g.linker.empty() || !g.linked || g.windows || g.list_only || g.once || getenv("CWK_DRIVER")) return;
+static void ask_driver() {
   vector<string> cmd = driver();
   const string some = object(0), log = g.objdir + "/linker";
   cmd.insert(cmd.begin() + 1, "-###"), cmd.push_back(some);
@@ -4399,6 +4449,9 @@ static void learn_linker() {
     found.push_back(arg);
   }
   if (objects == 1 && std::count(found.begin(), found.end(), "") == 1 && found.size() > 4 && llvm::StringRef(found[0]).ends_with("mold")) g.linker = found;
+}
+static void learn_linker() {
+  if (g.linker.empty() && g.linked && !g.windows && !g.list_only && !g.once && !getenv("CWK_DRIVER")) ask_driver();
 }
 
 // mold takes about 0.2 ms to look at each argument, which is most of the time that a small program needs to link. So it gets
@@ -5788,6 +5841,9 @@ static bool next_call() {
   }
 }
 
+static int command(int argc, char **argv);
+#include "library.h"
+
 [[noreturn]] static void serve() {
   g.start = now();
   profile::init();
@@ -5802,7 +5858,7 @@ static bool next_call() {
   g.mapped = static_cast<std::atomic<char> *>(mmap(nullptr, g.files.size() + max_units, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
   live::ranks = static_cast<unsigned *>(mmap(nullptr, g.files.size() * sizeof(unsigned), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
   g.claims.init(g.files.size());
-  find_forced_headers();
+  if (!library::parked) find_forced_headers(); // there are none
   restore();
   load_state();
   if (any_reached()) g.shared->mapping = Shared::Known;
@@ -5810,25 +5866,18 @@ static bool next_call() {
     if (!g.stamps.count(f.path)) g.stamps[f.path] = source_stamp(f.path);
   Layer base;
   base.popular = true, base.began = clock_ns();
-  fflush(nullptr);
-  base.pid = fork();
-  if (base.pid == 0) {
-    prctl(PR_SET_PDEATHSIG, SIGKILL);
-    // Layers outlive the call that started them, so they must not hold its output open.
-    int in = open("/dev/null", O_RDONLY), log = open((g.objdir + "/layers.log").c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, 0644);
-    dup2(in, 0), dup2(log, 1), dup2(log, 2), close(in), close(log);
-    run_clang();
-  }
-  base.pidfd = open_pidfd(base.pid);
+  g.late_base = library::parked;
+  if (!g.late_base) base.pid = start_base(), base.pidfd = open_pidfd(base.pid);
   g.layers.push_back(base);
   choose_headers();
-  if (answer(0) != 'R') {
+  if (g.late_base) library::adopt();
+  else if (answer(0) != 'R') {
     fprintf(stderr, "%scwk: Clang does not start with these flags\n", read_file(g.objdir + "/layers.log").c_str());
     reply(1);
     _exit(1);
   }
   g.layers[0].ready = true;
-  read_notes(g.layers[0]); // the headers of -imacros
+  if (!g.late_base) read_notes(g.layers[0]); // the headers of -imacros
   std::erase_if(g.layers[0].headers, [](auto &h) { return h.find("/cwk-main.c") != string::npos; });
   for (auto &h : g.layers[0].headers) g.first_read[h] = g.stamps[h];
   int code;
@@ -5839,6 +5888,7 @@ static bool next_call() {
     g.idle = true;
     update_kept_code();
     if (!g.once) load_next();
+    library::offer();
     learn_dependencies();
     if (g.unsaved) save_state(), back_up();
   } while (!g.once && next_call());
@@ -5889,8 +5939,10 @@ static int ask(bool stop) {
   return code;
 }
 
-int main(int argc, char **argv) {
-  llvm::sys::PrintStackTraceOnErrorSignal(argv[0]);
+// Runs a command, also in a server that comes from library::park. There g.client is set.
+static int command(int argc, char **argv) {
+  string library_list;
+  const bool parked = library::parked;
   bool stop = false, fresh = false;
   int i = 1;
   for (; i < argc && string(argv[i]) != "--"; ++i) {
@@ -5910,6 +5962,7 @@ int main(int argc, char **argv) {
     }
     else if (a == "-objects") g.list_only = true;
     else if (a == "-counts-for") g.counts_for = value(); // see c_part
+    else if (a == "-library") library_list = value(); // see library.h
     else if (a == "-fresh") fresh = true;
     else if (a == "-stop") stop = true;
     else if (a == "-version" || a == "--version") return puts("cwk 0.1.1 with Clang " CLANG_VERSION_STRING), 0;
@@ -5960,6 +6013,7 @@ int main(int argc, char **argv) {
   g.windows = llvm::Triple(llvm::Triple::normalize(target)).isOSBinFormatCOFF();
   if (g.windows && g.out == "a.out") g.out = "a.exe";
   else if (g.windows && !g.list_only && !llvm::sys::path::has_extension(g.out)) g.out += ".exe";
+  if (!library_list.empty()) library::read_all(library_list);
   // A server fits one command in one directory, and one build of cwk.
   string all = std::to_string(stamp("/proc/self/exe").time);
   if (char *cwd = getcwd(nullptr, 0)) all += cwd, free(cwd);
@@ -5973,19 +6027,19 @@ int main(int argc, char **argv) {
     all += "\n" + std::to_string(s.time) + " " + std::to_string(s.size);
   }
   g.key = std::hash<string>()(all);
-  if (!g.c_part.empty() && (stop || fresh)) {
+  if (!parked && !g.c_part.empty() && (stop || fresh)) {
     mkdir(g.objdir.c_str(), 0755);
     vector<string> cmd = g.c_part;
     cmd.insert(cmd.begin() + 1, stop ? "-stop" : "-fresh");
     if (!wait_ok(run(cmd)) && !stop) return 1;
   }
-  if (fresh) { // nothing from earlier builds
+  if (fresh && !parked) { // nothing from earlier builds
     ask(true);
     unlink(state_file().c_str());
     if (string b = backup_folder(); !b.empty()) unlink((b + "/state").c_str());
   }
 
-  if (!g.once) {
+  if (!g.once && !parked) {
     int code = ask(stop);
     if (stop || code != restart) fflush(nullptr), _exit(code); // nothing to clean up
   }
@@ -5999,12 +6053,15 @@ int main(int argc, char **argv) {
 #endif
   mkdir(g.objdir.c_str(), 0755);
   if (std::error_code none; !std::filesystem::is_directory(g.objdir, none)) return fprintf(stderr, "cwk: %s has to be a folder, for the objects (-objdir)\n", g.objdir.c_str()), 1;
-  if (g.once) serve();
+  if (!parked)
+    if (const int code = library::ask(argc, argv); code != restart) fflush(nullptr), _exit(code);
+  if (g.once) library::end_with_caller(), serve();
 
   sockaddr_un a = address();
   unlink(a.sun_path);
   g.listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (bind(g.listener, reinterpret_cast<sockaddr *>(&a), sizeof a) || listen(g.listener, 8)) return perror("cwk: socket"), 1;
+  if (parked) serve();
   int ends[2];
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) return perror("cwk"), 1;
   if (fork() == 0) {
@@ -6021,4 +6078,9 @@ int main(int argc, char **argv) {
   int code = 1;
   if (!receive(ends[0], &code, sizeof code)) fprintf(stderr, "cwk: the server ended early\n");
   return code;
+}
+
+int main(int argc, char **argv) {
+  llvm::sys::PrintStackTraceOnErrorSignal(argv[0]);
+  return command(argc, argv);
 }

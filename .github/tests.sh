@@ -25,6 +25,7 @@ reached() { CLANG=$clangxx DIR=$dir/reached python3 "$bench/62-reached.py" "$CWK
 separate() { DIR=$dir/separate bash "$bench/60-separate-objects.sh" "$CWK" "$clangxx"; }
 vectors() { DIR=$dir/vectors bash "$bench/63-vectors.sh" "$CWK" "$clangxx"; }
 late() { DIR=$dir/late bash "$bench/64-late-files.sh" "$CWK"; }
+library() { CLANG=$clangxx DIR=$dir/library python3 "$bench/65-library.py" "$CWK"; }
 bodies() { CLANG=$clangxx bash "$bench/33-late-bodies.sh"; }
 c() { CLANG=$clangxx bash "$bench/31-c.sh"; }
 edits() { CWK_CASES=$dir/cases python3 "$bench/26-part-cases.py" "$CWK"; }

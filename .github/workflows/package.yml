@@ -114,4 +114,4 @@ jobs:
       - name: Tests
         run: |
           cd "$HOME/apps"/clangwerk-*; export CWK=$PWD/bin/cwk CLANG=$PWD/lib/cwk/bin/clang CLANGXX=$PWD/lib/cwk/bin/clang++; cd "$GITHUB_WORKSPACE"
-          bash .github/tests.sh bodies order variables once options new errors moments replaced reached own separate vectors late edits headers sqlite
+          bash .github/tests.sh bodies order variables once options new errors moments replaced reached own separate vectors late library edits headers sqlite

@@ -53,6 +53,10 @@ A fork is cheap until its process writes to inherited pages. The allocator there
 
 Clangwerk keeps hard links to the last good build in `~/.cache/cwk`. A rebuild after `make clean` or a server restart starts from there. Set `CWK_CACHE=` to turn this off.
 
+## Library process
+
+The headers of the C++ library take most of the time of a small build. After the first build of a program, a background process reads these headers once and waits. The next first build with the same options starts as a fork of that process, also in another folder. Up to three such processes exist, one for each set of options. Each one ends after an hour without use, or when one of its headers changes. `CWK_LIBRARY=0` turns this off, and `CWK_LIBRARY=DIR` chooses the folder for the sockets. The default folder is `~/.cache/cwk/library`.
+
 ## Tried and dropped
 
 Measurements on RocksDB ruled out these ideas:
@@ -64,7 +68,7 @@ Measurements on RocksDB ruled out these ideas:
 
 ## Source
 
-The compiler is about 8,000 lines of C++ in ten files, plus the patches:
+The compiler is about 10,000 lines of C++ in thirteen files, plus the patches:
 
 | File | Purpose |
 |---|---|
@@ -78,5 +82,6 @@ The compiler is about 8,000 lines of C++ in ten files, plus the patches:
 | `src/keep.h` | Functions taken from the last object file |
 | `src/join.h` | Joins the parts of a file |
 | `src/coff.h` | Object files of Windows programs |
+| `src/library.h` | Library process |
 | `src/memory.h` | Allocator |
-| `patches/` | Five patches for Clang and LLVM, four for TPDE |
+| `patches/` | Five patches for Clang and LLVM, five for TPDE |
