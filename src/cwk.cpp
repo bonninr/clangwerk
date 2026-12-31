@@ -694,6 +694,16 @@ static string path_of(const FileEntry &F) { return F.tryGetRealPathName().str();
   _exit(0);
 }
 
+// Clang knows a file by its inode. A file that has replaced another can have one that a shared header had before.
+static bool mistaken(FileEntryRef F) {
+  static llvm::DenseMap<const FileEntry *, bool> known;
+  const string first = path_of(F.getFileEntry()), now = F.getName().str();
+  if (first.empty() || first == now) return false;
+  auto [it, fresh] = known.try_emplace(&F.getFileEntry(), false);
+  if (fresh) it->second = !same_file(first, now);
+  return it->second;
+}
+
 // Whether a header gives its functions the linkage of C by itself, so that it is the same inside of extern "C" { }.
 static bool knows_linkage(SourceManager &SM, FileEntryRef F) {
   static const string own = [] {
@@ -791,8 +801,9 @@ struct SharedHeaderGuard : PPCallbacks {
                           StringRef, StringRef, const Module *, bool, SrcMgr::CharacteristicKind) override {
     if (!F) return;
     string to = path_of(F->getFileEntry());
-    g.included.insert(to);
     const unsigned header = view::number(&F->getFileEntry());
+    if (g.headers.count(to) && mistaken(*F)) without_shared("a header has taken the place of another file: " + F->getName().str(), header);
+    g.included.insert(to);
     fresh = view::seen.contains(header) || !g.headers.count(to) ? SourceLocation() : Loc;
     view::arrivals.push_back({Loc, header}), view::seen.add(header);
   }
@@ -2241,6 +2252,7 @@ struct IncludeRecorder : PPCallbacks {
     if (!F || g.file >= 0) return;
     FileID from = SM.getFileID(Loc);
     string to = path_of(F->getFileEntry());
+    if (g.headers.count(to) && mistaken(*F) && g.bad_item < 0) g.bad_item = item_at(SM, Loc);
     if (from != g.items_file || (g.layer == 0 && !g.forced.empty())) view::add(view::number(SM.getFileEntryForID(from)), view::number(&F->getFileEntry()), SM.getFileOffset(Loc));
     const unsigned header = view::number(&F->getFileEntry());
     if (from == g.items_file) of_item.have.clear();
@@ -2894,6 +2906,7 @@ struct StepHandler : PragmaHandler {
       fflush(nullptr);
       _exit(1);
     }
+    if (g.layer && mistaken(*F)) without_shared("the file has taken the place of another: " + path_of(F->getFileEntry()), view::number(&F->getFileEntry()));
     // Quoted includes look up the file that contains them in this table.
     PP.getHeaderSearchInfo().getFileInfo(*F);
     PP.markIncluded(*F);
