@@ -60,7 +60,7 @@ inline int C::k(int x) { Log l; for (int i = 0; i < x; ++i) l.s << i * n << " ";
         **{f'f{i}.cc': '#include <vector>\n#include <cstdio>\n' + ('#include "gram.h"\n' if i % 2 else '') + f'int f{i}() {{ ' + (f'Gram<Vec> g; g.add({i}); g.add(4); return g.solve();' if i % 2 else f'std::vector<int> v({i + 1}, {i}); return v.back() + int(v.size());') + ' }\n' for i in range(8)},
         'main.cc': '#include <cstdio>\n' + USERS},
 }
-ONLY_IN = {'an explicit instance': (' Gram<Vec>::unused()', 4)} # at most so many objects have this function
+ONLY_IN = {'an explicit instance': (' Gram<Vec>::unused()', 4)} # at most so many files have this function
 MAY_REPEAT = {'a macro with another value'}
 ONE_BY_ONE = {'functions of two base classes'}
 def check(level, name, jobs):
@@ -79,7 +79,8 @@ def check(level, name, jobs):
         if started > len(sources): twice.append(f'{started} compilers for {len(sources)} files')
         if name in ONLY_IN and not r.returncode:
             text, most = ONLY_IN[name]; have = sorted(os.path.basename(o) for o in glob.glob(os.path.join(d, 'o', '*.o')) if '.old.' not in o and '.was.' not in o and text in run('nm', '-C', '--defined-only', o).stdout)
-            if not 0 < len(have) <= most: twice.append(f'{len(have)} objects have{text}: {" ".join(have)}')
+            if not 0 < len({o.split('.')[0] for o in have}) <= most: # a file can have a complete object and that of an edit
+                twice.append(f'{len(have)} objects have{text}: {" ".join(have)}')
         if got != want or r.returncode or twice: wrong += 1; print(f'WRONG {level} {name}, {jobs} jobs, {step}: {got.strip()[-600:]} instead of {want.strip()[-200:]}', *twice[:2], sep='\n   ', flush=True)
     run(cwk, '-stop', '-objdir', 'o'); return checks, wrong
 with ThreadPoolExecutor(8) as pool: all = [f.result() for f in [pool.submit(check, level, name, jobs) for level in levels for name in CASES for jobs in (['1'] if name in ONE_BY_ONE else os.environ.get('JOBS', '4 32').split())]]
