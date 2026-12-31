@@ -26,6 +26,7 @@ separate() { DIR=$dir/separate bash "$bench/60-separate-objects.sh" "$CWK" "$cla
 vectors() { DIR=$dir/vectors bash "$bench/63-vectors.sh" "$CWK" "$clangxx"; }
 late() { DIR=$dir/late bash "$bench/64-late-files.sh" "$CWK"; }
 library() { CLANG=$clangxx DIR=$dir/library python3 "$bench/65-library.py" "$CWK"; }
+live() { [ "$(uname -m)" = x86_64 ] || { echo 'x86-64 only'; return 0; }; DIR=$dir/live python3 "$bench/66-live.py" "$CWK"; }
 bodies() { CLANG=$clangxx bash "$bench/33-late-bodies.sh"; }
 c() { CLANG=$clangxx bash "$bench/31-c.sh"; }
 edits() { CWK_CASES=$dir/cases python3 "$bench/26-part-cases.py" "$CWK"; }

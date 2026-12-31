@@ -57,6 +57,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/inotify.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -338,6 +339,7 @@ static struct {
   string counts_for;             // the program that gives the files with the counts their names
   bool c = false;                // the files are C
   bool keep_all = getenv("CWK_KEEP_ALL"); // -keep-all: also compile what the program cannot reach, see namespace live
+  bool live = false;             // -live: the running program gets the new code, see live.h
   bool list_only = false;        // instead of a program, write the list of its objects to `out`
   vector<string> c_part;         // the command for the C files of a C++ program: a server of their own compiles them
   uint64_t key = 0;
@@ -2093,6 +2095,56 @@ static bool emit(llvm::Module &M, const string &path) {
   return !g.ci->getDiagnostics().hasErrorOccurred();
 }
 
+// What a running program relies on, for live.h: each line has a hash and what it is about. `C` is null for a part of a file.
+static void write_layout(const llvm::Module &M, ASTContext *C, const string &path) {
+  string text;
+  auto line = [&](const char *kind, const string &name, const string &what) { text += llvm::utohexstr(llvm::xxh3_64bits(what)) + " " + kind + " " + name + "\n"; };
+  for (auto &V : M.globals()) {
+    if (V.isDeclaration() || !V.hasName() || V.hasPrivateLinkage() || V.getName().starts_with("llvm.") || V.getName().contains("$_") || V.getName().starts_with("_ZT")) continue;
+    string type, plain;
+    llvm::raw_string_ostream(type) << *V.getValueType();
+    for (size_t i = 0; i < type.size(); ++i) { // Clang adds a number to the name of a type that is there twice
+      size_t end = i + 1;
+      while (type[i] == '.' && end < type.size() && llvm::isDigit(type[end])) ++end;
+      if (end > i + 1) i = end - 1;
+      else plain += type[i];
+    }
+    line("variable", V.getName().str(), plain);
+  }
+  if (C) {
+    PrintingPolicy names(C->getLangOpts());
+    names.FullyQualifiedName = names.SuppressTagKeyword = true;
+    names.AnonymousTagNameStyle = unsigned(PrintingPolicy::AnonymousTagMode::Plain); // without the line
+    auto &SM = C->getSourceManager();
+    const auto types = vector<Type *>(C->getTypes().begin(), C->getTypes().end()); // a layout can add some
+    llvm::DenseSet<const Decl *> seen;
+    for (const Type *T : types) {
+      if (auto *E = dyn_cast<EnumType>(T)) {
+        const EnumDecl *D = E->getDecl()->getDefinition();
+        if (!D || D->isInvalidDecl() || D->isDependentType() || SM.isInSystemHeader(D->getLocation()) || !seen.insert(D).second) continue;
+        for (auto *value : D->enumerators()) line("value", value->getQualifiedNameAsString(), llvm::toString(value->getInitVal(), 10));
+        continue;
+      }
+      auto *R = dyn_cast<RecordType>(T);
+      const RecordDecl *D = R ? R->getDecl()->getDefinition() : nullptr;
+      if (!D || D->isInvalidDecl() || D->isDependentType() || !D->isCompleteDefinition() || SM.isInSystemHeader(D->getLocation()) || !seen.insert(D).second) continue;
+      if (D->isLambda() || D->getParentFunctionOrMethod() || (!D->getIdentifier() && !D->getTypedefNameForAnonDecl())) continue; // only one function knows it, or it has no name
+      const ASTRecordLayout &L = C->getASTRecordLayout(D);
+      string what = std::to_string(L.getSize().getQuantity()) + " " + std::to_string(L.getAlignment().getQuantity());
+      if (auto *X = dyn_cast<CXXRecordDecl>(D)) {
+        for (auto &B : X->bases()) what += "\nbase " + B.getType().getCanonicalType().getAsString(names) + (B.isVirtual() ? " virtual" : "");
+        for (auto *M : X->methods())
+          if (M->isVirtual() && !M->isImplicit()) what += isa<CXXDestructorDecl>(M) ? "\nvirtual ~" : "\nvirtual " + M->getNameAsString() + " " + M->getType().getCanonicalType().getAsString(names); // Clang finds out late whether a destructor can throw
+      }
+      unsigned k = 0;
+      for (auto *F : D->fields()) what += "\n" + std::to_string(L.getFieldOffset(k++)) + " " + F->getNameAsString() + " " + F->getType().getCanonicalType().getAsString(names);
+      line("class", QualType(C->getCanonicalTagType(D)).getAsString(names), what);
+    }
+  }
+  const string made = path + ".new";
+  if (write_file(made, text.data(), text.size())) rename(made.c_str(), path.c_str());
+}
+
 // The first line of the notes tells which object and which kept code they are about.
 static string notes_key(const string &object, uint64_t code) { return std::to_string(llvm::xxh3_64bits(object)) + " " + std::to_string(code); }
 static void finish_notes(const string &made) {
@@ -3453,6 +3505,12 @@ static void forget_layers() {
   inv->getFrontendOpts().DisableFree = true;
   inv->getFrontendOpts().SkipFunctionBodies = true; // ChangesConsumer has the last word
   inv->getCodeGenOpts().DisableFree = true;
+  if (g.live) { // room for a jump at the start of each function, and references by name
+    inv->getCodeGenOpts().PatchableFunctionEntryCount = 5;
+    inv->getCodeGenOpts().CFProtectionBranch = inv->getCodeGenOpts().CFProtectionReturn = 0;
+    inv->getCodeGenOpts().FunctionSections = true;
+    inv->getCodeGenOpts().setRelocSectionSym(llvm::RelocSectionSymType::None);
+  }
   inv->getCodeGenOpts().ClearASTBeforeBackend = false;
   CompilerInstance CI(inv);
   g.ci = &CI;
@@ -3490,6 +3548,8 @@ static void forget_layers() {
     std::unique_ptr<llvm::Module> M = act.takeModule();
     if (!ok || !M) whole_file("an error elsewhere");
     write_inlined(object(g.file, ".in"), true);
+    if (g.live && llvm::any_of(*M, [](auto &F) { return !F.isDeclaration() && F.getName().contains("$_"); })) whole_file("a lambda, for the running program"); // only the whole file shows its number
+    if (g.live) unlink(object(g.file, ".old.o").c_str()), unlink(object(g.file, ".part.o").c_str()), write_layout(*M, nullptr, object(g.file, ".part.layout")); // live.h keeps the last ones
     part::Fit fit{*M, changes.old, std::to_string(g.file), changes.names, changes.twins};
     if (!fit.run()) whole_file(fit.why);
     string &old = changes.old.write();
@@ -3516,6 +3576,7 @@ static void forget_layers() {
     if (M && !g.optimised) write_inlined(object(g.file, ".new.in"));
     ok = M && emit(*M, made) && (changes.on || write_deps(CI.getSourceManager()));
     if (g.optimised && ok) finish_notes(made);
+    if (g.live && ok) write_layout(*M, g.ast ? g.ast : &CI.getASTContext(), object(g.file, ".layout"));
     if (g.optimised) end_keeping(ok);
     if (pass_times) pass_times->write();
     M.release();
@@ -4131,7 +4192,7 @@ static void divide(vector<unsigned> &todo, unsigned &spare, const std::set<unsig
   auto heavier = [](unsigned a, unsigned b) { return weight(a) > weight(b); };
   std::stable_sort(todo.begin(), todo.end(), heavier);
   for (unsigned i : todo) {
-    unsigned n = i < g.files.size() && !parts.count(i) ? shares_of(i, spare) : 1;
+    unsigned n = !g.live && i < g.files.size() && !parts.count(i) ? shares_of(i, spare) : 1;
     if (n < 2 || g.units + n > max_units || g.splits == max_splits) {
       all.push_back(i);
       continue;
@@ -4472,10 +4533,14 @@ static void in_one_file(vector<string> &cmd, size_t first) {
   g.few_threads = size < (32 << 20); // starting more takes longer than what they have to do
 }
 
-static bool link_program() {
+static bool put(const string &from, const string &to);
+#include "live.h"
+
+static bool link_files() {
   const string made = new_program();
   vector<string> cmd = driver();
   const size_t first = cmd.size();
+  if (g.live && !g.list_only) cmd.push_back(update::agent_object());
   for (unsigned i = 0; i < g.files.size(); ++i)
     if (g.files[i].part == File::Made) cmd.push_back(object(i, ".old.o")), cmd.push_back(object(i, ".part.o"));
     else if (g.files[i].part == File::Shares) for (unsigned k = 0; k < g.files[i].shares; ++k) cmd.push_back(object(i, share_ext(k, ".o").c_str()));
@@ -4506,6 +4571,16 @@ static bool link_program() {
   cmd.insert(cmd.end(), g.libraries.begin(), g.libraries.end());
   // If a program with parts of files does not link, whole files follow, and only their messages count.
   return wait_ok(run(cmd, any_part() || !g.kept.empty() ? g.objdir + "/link.log" : "")) && !rename(made.c_str(), g.out.c_str());
+}
+
+static bool link_program() {
+  if (!g.live || g.list_only) return link_files();
+  if (!update::make_agent()) return fprintf(stderr, "cwk: the runtime for -live does not compile\n"), false;
+  const update::Build build = update::now_built();
+  update::run(build); // a process does not have to wait for the linker
+  if (!link_files()) return false;
+  update::linked(build);
+  return true;
 }
 
 // The state on disk says what each object was made from, so that a new server compiles only what
@@ -5800,7 +5875,7 @@ static bool next_call() {
     for (int l : layers) p.push_back({g.pipes[l][0], POLLIN, 0});
     int n = poll(p.data(), p.size(), 60 * 1000);
     // An hour without work, no objdir any more, or little memory
-    if (n == 0 && (++minutes == 60 || access(address().sun_path, F_OK) || (minutes >= 2 && memory_is_short()))) return false;
+    if (n == 0 && (access(address().sun_path, F_OK) || ((++minutes >= 60 || (minutes >= 2 && memory_is_short())) && !(g.live && update::is_used())))) return false;
     if (n == 0) continue;
     if (n < 0) continue;
     if (!(p[0].revents & POLLIN)) {
@@ -5880,6 +5955,7 @@ static int command(int argc, char **argv);
   if (!g.late_base) read_notes(g.layers[0]); // the headers of -imacros
   std::erase_if(g.layers[0].headers, [](auto &h) { return h.find("/cwk-main.c") != string::npos; });
   for (auto &h : g.layers[0].headers) g.first_read[h] = g.stamps[h];
+  if (g.live && g.linked && !g.list_only && stamp(g.out) == g.program && update::make_agent()) update::linked(update::now_built());
   int code;
   do {
     code = build();
@@ -5955,6 +6031,7 @@ static int command(int argc, char **argv) {
     else if (a == "-once") g.once = true;
     else if (a == "-exact") g.exact = true;
     else if (a == "-keep-all") g.keep_all = true;
+    else if (a == "-live") g.live = true;
     else if (a == "-backend") {
       const string name = value();
       if (name != "tpde" && name != "llvm") return fprintf(stderr, "cwk: -backend needs tpde or llvm\n"), 2;
@@ -6000,6 +6077,7 @@ static int command(int argc, char **argv) {
   } else if (!c_files.empty()) {
     g.c_part = {"/proc/self/exe", "-objects", "-objdir", g.objdir + "/c", "-o", c_objects(), "-j", std::to_string(g.jobs)};
     if (g.once) g.c_part.push_back("-once");
+    if (g.live) g.c_part.push_back("-live");
     if (!g.tpde) g.c_part.push_back("-backend"), g.c_part.push_back("llvm");
     if (g.counts && !g.list_only) g.c_part.push_back("-counts-for"), g.c_part.push_back(g.out);
     g.c_part.push_back("--");
@@ -6013,6 +6091,14 @@ static int command(int argc, char **argv) {
   g.windows = llvm::Triple(llvm::Triple::normalize(target)).isOSBinFormatCOFF();
   if (g.windows && g.out == "a.out") g.out = "a.exe";
   else if (g.windows && !g.list_only && !llvm::sys::path::has_extension(g.out)) g.out += ".exe";
+  if (g.live) {
+    if (g.optimised) return fprintf(stderr, "cwk: -live needs -O0\n"), 2;
+    if (g.windows || llvm::Triple(target).getArch() != llvm::Triple::x86_64) return fprintf(stderr, "cwk: -live needs Linux on x86-64\n"), 2;
+    for (auto *list : {&g.flags, &g.libraries})
+      for (llvm::StringRef f : *list)
+        if (f == "-shared" || f == "-static" || f == "-static-pie" || f == "-r" || f == "-s" || f == "-Wl,-s" || f.starts_with("-fsanitize") || g.counts) return fprintf(stderr, "cwk: -live does not work with %s\n", f.str().c_str()), 2;
+    if (!g.list_only) g.libraries.push_back("-ldl");
+  }
   if (!library_list.empty()) library::read_all(library_list);
   // A server fits one command in one directory, and one build of cwk.
   string all = std::to_string(stamp("/proc/self/exe").time);
@@ -6080,7 +6166,58 @@ static int command(int argc, char **argv) {
   return code;
 }
 
+// -watch: runs the command, and again each time that one of the files changes that the program is made from.
+[[noreturn]] static void watch(int argc, char **argv, int option) {
+  vector<string> cmd = {"/proc/self/exe"};
+  string state = "cwk.o/state";
+  Paths files; // the sources, and later the headers too
+  bool sources = false;
+  for (int i = 1; i < argc; ++i) {
+    if (i == option) continue;
+    cmd.push_back(argv[i]);
+    if (!sources && !strcmp(argv[i], "-objdir") && i + 1 < argc) state = argv[i + 1] + string("/state");
+    if (char *real = sources && argv[i][0] != '-' ? realpath(argv[i], nullptr) : nullptr) files.insert(real), free(real);
+    sources |= !strcmp(argv[i], "--");
+  }
+  const int events = inotify_init1(IN_CLOEXEC);
+  std::map<int, string> folders;
+  auto listen = [&] {
+    const string text = read_file(state); // it has a line for each file: P time size hash path
+    for (llvm::StringRef rest = text, line; !rest.empty();) {
+      std::tie(line, rest) = rest.split('\n');
+      if (!line.consume_front("P ")) continue;
+      for (int k = 0; k < 3; ++k) line = line.split(' ').second;
+      if (!line.starts_with("/usr/")) files.insert(line.str());
+    }
+    for (auto &f : files)
+      if (const string folder = f.substr(0, f.rfind('/') + 1); std::none_of(folders.begin(), folders.end(), [&](auto &x) { return x.second == folder; }))
+        if (const int w = inotify_add_watch(events, folder.c_str(), IN_CLOSE_WRITE | IN_MOVED_TO); w >= 0) folders[w] = folder;
+  };
+  for (;;) {
+    listen(); // before the build, so that no change is lost
+    wait_ok(run(cmd));
+    for (bool changed = false; !changed;) {
+      pollfd p{events, POLLIN, 0};
+      if (poll(&p, 1, 200) <= 0) { // the server writes the state a little after its answer
+        listen();
+        continue;
+      }
+      alignas(inotify_event) char text[1 << 16];
+      do {
+        const ssize_t n = ::read(events, text, sizeof text);
+        for (ssize_t at = 0; at < n;) {
+          auto *e = reinterpret_cast<inotify_event *>(text + at);
+          if (e->len) changed |= files.count(folders[e->wd] + e->name) > 0;
+          at += sizeof *e + e->len;
+        }
+      } while (poll(&p, 1, 3) > 0); // an editor can write several files at once
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   llvm::sys::PrintStackTraceOnErrorSignal(argv[0]);
+  for (int i = 1; i < argc && strcmp(argv[i], "--"); ++i)
+    if (!strcmp(argv[i], "-watch")) watch(argc, argv, i);
   return command(argc, argv);
 }

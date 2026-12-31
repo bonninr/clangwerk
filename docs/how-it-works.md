@@ -57,6 +57,18 @@ Clangwerk keeps hard links to the last good build in `~/.cache/cwk`. A rebuild a
 
 The headers of the C++ library take most of the time of a small build. After the first build of a program, a background process reads these headers once and waits. The next first build with the same options starts as a fork of that process, also in another folder. Up to three such processes exist, one for each set of options. Each one ends after an hour without use, or when one of its headers changes. `CWK_LIBRARY=0` turns this off, and `CWK_LIBRARY=DIR` chooses the folder for the sockets. The default folder is `~/.cache/cwk/library`.
 
+## Live update
+
+With `-live`, each function starts with an empty instruction of five bytes (TPDE patch 0006). A small runtime in the program waits on a socket for new code.
+
+After an edit, `cwk` compares each function of the changed files with the one that the process has. It writes the changed functions into free memory near the program and resolves their references. Existing functions and variables keep their addresses, so pointers to them stay valid. A single write then turns the empty instruction of each old function into a jump to the new one, and no thread has to stop. This happens before the linker runs.
+
+New global variables get their memory and their start-up code in the same step. Exceptions pass through new functions, because the runtime registers their unwind tables.
+
+For each file, `cwk` also notes the layout of its classes, the values of its enumerators and the types of its variables. If one of these changes, it asks for a restart. The comparison is always with the code in the process, so undoing the edit is enough to go on.
+
+`cwk` identifies the build of a process by its program file. It keeps hard links to the object files of each build that still runs.
+
 ## Tried and dropped
 
 Measurements on RocksDB ruled out these ideas:
@@ -68,7 +80,7 @@ Measurements on RocksDB ruled out these ideas:
 
 ## Source
 
-The compiler is about 10,000 lines of C++ in thirteen files, plus the patches:
+The compiler is about 11,700 lines of C++ in fifteen files, plus the patches:
 
 | File | Purpose |
 |---|---|
@@ -83,5 +95,7 @@ The compiler is about 10,000 lines of C++ in thirteen files, plus the patches:
 | `src/join.h` | Joins the parts of a file |
 | `src/coff.h` | Object files of Windows programs |
 | `src/library.h` | Library process |
+| `src/live.h` | Live update |
+| `src/live-agent.h` | Runtime in the program for live update |
 | `src/memory.h` | Allocator |
-| `patches/` | Five patches for Clang and LLVM, five for TPDE |
+| `patches/` | Five patches for Clang and LLVM, six for TPDE |

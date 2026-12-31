@@ -1,0 +1,94 @@
+diff --git a/tpde-llvm/src/LLVMAdaptor.hpp b/tpde-llvm/src/LLVMAdaptor.hpp
+index a655170..54287d4 100644
+--- a/tpde-llvm/src/LLVMAdaptor.hpp
++++ b/tpde-llvm/src/LLVMAdaptor.hpp
+@@ -270,6 +270,13 @@ struct LLVMAdaptor {
+ 
+   [[nodiscard]] bool cur_is_vararg() const { return cur_func->isVarArg(); }
+ 
++  /// Whether the function starts with a 5-byte no-op, as with
++  /// -fpatchable-function-entry=5.
++  [[nodiscard]] bool cur_has_patchable_entry() const {
++    return cur_func->getFnAttribute("patchable-function-entry")
++               .getValueAsString() == "5";
++  }
++
+   [[nodiscard]] u32 cur_highest_val_idx() const {
+     return values.size() + global_list.size();
+   }
+diff --git a/tpde/include/tpde/x64/CompilerX64.hpp b/tpde/include/tpde/x64/CompilerX64.hpp
+index ff1c03a..93e6e42 100644
+--- a/tpde/include/tpde/x64/CompilerX64.hpp
++++ b/tpde/include/tpde/x64/CompilerX64.hpp
+@@ -330,6 +330,8 @@ struct CompilerX64 : BaseTy<Adaptor, Derived, Config> {
+   u64 fixed_assignment_nonallocatable_mask =
+       create_bitmask({AsmReg::AX, AsmReg::DX, AsmReg::CX});
+   u32 func_start_off = 0u, func_prologue_alloc = 0u;
++  /// Size of the single no-op instruction before the prologue: 0 or 5 bytes.
++  u32 func_entry_size = 0u;
+   /// For vararg functions only: number of scalar and xmm registers used.
+   // TODO: this information should be obtained from the CCAssigner.
+   u32 scalar_arg_count = 0xFFFF'FFFF, vec_arg_count = 0xFFFF'FFFF;
+@@ -584,8 +586,15 @@ void CompilerX64<Adaptor, Derived, BaseTy, Config>::prologue_begin(
+   this->stack.frame_size = 8 * (csr_logp + csr_higp);
+   max_callee_stack_arg_size = 0;
+ 
++  // Functions are 16-byte aligned, so a program that replaces its functions can
++  // turn this no-op into a jump with one aligned 8-byte store.
++  func_entry_size = 0;
++  if constexpr (requires { this->adaptor->cur_has_patchable_entry(); }) {
++    func_entry_size = this->adaptor->cur_has_patchable_entry() ? 5 : 0;
++  }
++
+   // 11 bytes for push rbp/mov rbp, rsp/sub rsp
+-  func_prologue_alloc = reg_save_size + 11;
++  func_prologue_alloc = func_entry_size + reg_save_size + 11;
+   this->text_writer.ensure_space(func_prologue_alloc);
+   this->text_writer.cur_ptr() += func_prologue_alloc;
+ 
+@@ -700,7 +709,11 @@ void CompilerX64<Adaptor, Derived, BaseTy, Config>::finish_func(u32 func_idx) {
+                            this->stack.generated_call ||
+                            this->stack.has_dynamic_alloca || saved_regs != 0;
+ 
+-  u32 prologue_size = 0;
++  u32 prologue_size = func_entry_size;
++  if (func_entry_size) {
++    static const u8 nop5[] = {0x0f, 0x1f, 0x44, 0x00, 0x00};
++    std::memcpy(this->text_writer.begin_ptr() + func_start_off, nop5, 5);
++  }
+   u32 num_saved_regs = 0;
+   u32 rsp_adjustment = 0;
+   u32 eh_prologue_adjust = 0;
+@@ -713,7 +726,8 @@ void CompilerX64<Adaptor, Derived, BaseTy, Config>::finish_func(u32 func_idx) {
+       this->text_writer.eh_write_inst(dwarf::DW_CFA_remember_state);
+     }
+     // push rbp
+-    this->text_writer.eh_write_inst(dwarf::DW_CFA_advance_loc, 1);
++    this->text_writer.eh_write_inst(dwarf::DW_CFA_advance_loc,
++                                    func_entry_size + 1);
+     this->text_writer.eh_write_inst(dwarf::DW_CFA_def_cfa_offset, 16);
+     this->text_writer.eh_write_inst(
+         dwarf::DW_CFA_offset, dwarf::x64::DW_reg_rbp, 2);
+@@ -728,7 +742,8 @@ void CompilerX64<Adaptor, Derived, BaseTy, Config>::finish_func(u32 func_idx) {
+       this->text_writer.eh_write_inst(dwarf::DW_CFA_advance_loc, 0);
+     }
+ 
+-    auto *write_ptr = this->text_writer.begin_ptr() + func_start_off;
++    auto *write_ptr =
++        this->text_writer.begin_ptr() + func_start_off + func_entry_size;
+     write_ptr += fe64_PUSHr(write_ptr, 0, FE_BP);
+     write_ptr += fe64_MOV64rr(write_ptr, 0, FE_BP, FE_SP);
+     for (auto reg : util::BitSetIterator{saved_regs}) {
+@@ -787,10 +802,10 @@ void CompilerX64<Adaptor, Derived, BaseTy, Config>::finish_func(u32 func_idx) {
+     if (saved_regs != 0) {
+       assert(prologue_size < 0x44 && "cannot encode too large prologue in CFI");
+       this->text_writer.eh_writer.data()[fde_prologue_adv_off] =
+-          dwarf::DW_CFA_advance_loc | (prologue_size - 4);
++          dwarf::DW_CFA_advance_loc | (prologue_size - func_entry_size - 4);
+     } else {
+       // Some part of the prologue is moved to the advance_loc to the epilogue.
+-      eh_prologue_adjust = prologue_size - 4;
++      eh_prologue_adjust = prologue_size - func_entry_size - 4;
+     }
+   }
+ 

@@ -38,6 +38,7 @@ static string key() {
   if (g.c || g.windows || g.counts || g.duplicates || getenv("CWK_PROFILE")) return "";
   const Stamp self = stamp("/proc/self/exe");
   string all = std::to_string(self.time) + " " + std::to_string(self.size);
+  if (g.live) all += " live";
   bool here = false; // it depends on the current folder
   for (size_t i = 0; i < g.flags.size(); ++i) {
     llvm::StringRef f = g.flags[i];
@@ -165,6 +166,7 @@ static void offer() {
   const string list = at + "/" + name + "." + std::to_string(getpid());
   if (!write_file(list, text.data(), text.size())) return;
   vector<string> cmd = {"/proc/self/exe", "-library", list, "-backend", g.tpde ? "tpde" : "llvm", "--"};
+  if (g.live) cmd.insert(cmd.begin() + 1, "-live");
   cmd.insert(cmd.end(), g.flags.begin(), g.flags.end());
   if (const pid_t p = fork(); p > 0) return void(waitpid(p, nullptr, 0));
   setsid();

@@ -128,6 +128,26 @@ git clone https://github.com/bonninr/clangwerk && cd clangwerk
 ./build.sh --pgo --prefix ~/.local
 ```
 
+## Live update
+
+With `-live`, an edited function goes into the program while it runs. Variables, objects and open files stay as they are, so you see the effect of an edit without a restart.
+
+```sh
+cwk -live -watch -o app -- -std=c++20 -Iinclude src/*.cpp
+```
+
+Start `./app` in another terminal and edit a function. `-watch` repeats the build each time you save a file. Without it, you repeat the command yourself.
+
+```
+cwk: 1 function updated in process 4711 (2.2 ms)
+```
+
+The program runs the new code the next time it calls the function. A call that is still active finishes with the old code. You can edit functions, add new ones, and add global variables, which keep their values from then on.
+
+A new member in a class needs a restart, because the objects in memory have the old layout. `cwk` names such a reason, and the program goes on with the code it has. It takes edits again as soon as you undo that change or start the new program.
+
+Live update works on Linux x86-64 in builds with `-O0`.
+
 ## Options
 
 Options for `cwk` come before the `--`. Everything after it goes to Clang and the linker.
@@ -139,6 +159,8 @@ Options for `cwk` come before the `--`. Everything after it goes to Clang and th
 | `-j` | Number of jobs |
 | `-backend` | Code generator of builds with `-O0`: `tpde` by default, or `llvm` |
 | `-keep-all` | With `-O1` and above, also compile functions that the program cannot reach |
+| `-live` | Load edited functions into the running program |
+| `-watch` | Build again each time a file changes |
 | `-exact` | Recompile all dependent files before linking |
 | `-fresh` | Ignore earlier builds |
 | `-once` | Exit after one build |
@@ -204,7 +226,7 @@ Profiling Clang on RocksDB showed where the rest of the time went, which led to 
 
 ## Tests
 
-The scripts in `bench/` make random edits to RocksDB and compare the result with a full build. Another set edits code with statics, lambdas, exceptions, threads and virtual functions. Random edits of a generated program and of Bullet run with `-O0` and `-O3`, and each program must print what the one from Clang prints. C programs and SQLite have tests of their own.
+The scripts in `bench/` make random edits to RocksDB and compare the result with a full build. Another set edits code with statics, lambdas, exceptions, threads and virtual functions. Random edits of a generated program and of Bullet run with `-O0` and `-O3`, and each program must print what the one from Clang prints. C programs and SQLite have tests of their own. For live update, a Bullet simulation runs while its functions change, and its results must stay equal to those of a program without edits.
 
 ## Limits
 
@@ -215,6 +237,7 @@ Clangwerk is for the edit and test cycle. Use Clang for release builds.
 - It runs on Linux. For Windows, `--target=x86_64-w64-mingw32` builds the program there or in WSL2.
 - An edited file of a Windows program compiles as a whole.
 - All files share one set of flags.
+- A child process that a live program forks gets no updates.
 - An error in an unused header function goes to `layers.log` and does not stop the build.
 
 ## Licence
