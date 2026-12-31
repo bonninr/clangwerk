@@ -180,6 +180,22 @@ Edits with Clangwerk 0.1.2, two of each kind:
 | Header that few files use | 0.03 s | 0.07 s | 0.04 s |
 | Header that all files use | 0.03 s | 0.37 to 0.41 s | 0.80 to 0.98 s |
 
+## Live update
+
+Date: 31 December 2026. Clangwerk: branch `live`, commit 17abd4c. Machine: AMD EPYC 7C13, 128 threads, rented. Project: Bullet 3.24 with a simulation of 60 bodies, 154 files, `-O0`. Each edit adds code to a random function of a source file or a header while the simulation runs. Script: `bench/67-live-project.py`.
+
+| | Median | Longest |
+|---|---|---|
+| Edit until the command ends, 30 updates | 117 ms | 250 ms |
+| Update of the process alone | 2.0 ms | 30.8 ms |
+
+| Full build, median of 5 | |
+|---|---|
+| Without `-live` | 0.77 s |
+| With `-live` | 1.00 s |
+
+Four longer runs at the same time gave 696 updates with 1,275 functions. They used TPDE twice, `-backend llvm` and `-g`. After every update, the positions of all bodies were equal to those of the program without edits. 400 lines of input took 2.00 to 2.09 s without `-live` and 2.04 to 2.06 s with it.
+
 ## The Android runtime
 
 `dex2oat` compiles apps on an Android phone. The program contains the runtime of Android 17 with its compilers for five processors, and has 613 C and C++ files. We built it for x86-64 Linux with the options of Android and the C++ library of Clang.
