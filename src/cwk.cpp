@@ -1825,6 +1825,17 @@ static vector<uint64_t> drop(llvm::Module &M, const vector<uint64_t> &reached) {
     if (G->use_empty()) { G->eraseFromParent(); continue; }
     G->replaceAllUsesWith(PoisonValue::get(G->getType())), G->eraseFromParent(); // only from what is gone too
   }
+  // What only these used would not reach the object either. The kept code has to agree with that.
+  for (bool more = true; more;) {
+    more = false;
+    auto clean = [&](GlobalObject &G) {
+      G.removeDeadConstantUsers();
+      if (G.isDeclaration() || !G.hasLinkOnceLinkage() || !G.use_empty() || G.getName().starts_with("llvm.")) return;
+      G.eraseFromParent(), more = true;
+    };
+    for (auto &V : make_early_inc_range(M.globals())) clean(V);
+    for (auto &F : make_early_inc_range(M)) clean(F);
+  }
   if (g.verbose) fprintf(stderr, "cwk: %zu of %zu functions left out\n", functions, all);
   std::sort(left.begin(), left.end());
   return left;
@@ -2735,9 +2746,18 @@ static void find_changed_functions(SourceManager &SM) {
     if (stored::Merge merge{changes.code, last.names, last.twins, last.needed, last.wanted}; pending && !merge.run(last.code)) return give_up("the last edit");
     static const bool whole = getenv("CWK_WHOLE_CODE");
     changes.compact = !pending && !whole && changes.code.index.read(kept.index, *changes.code.M);
-    if (const auto touched = stored::Touched::read(read_file(g.objdir + "/touched")); !touched.empty())
+    if (const auto touched = stored::Touched::read(read_file(g.objdir + "/touched")); !touched.empty()) {
+      auto match = [&](llvm::StringRef name) { return llvm::any_of(touched, [&](auto &t) { return t.matches(name); }); };
       for (auto &F : *changes.code.M)
-        if (!F.isDeclaration() && llvm::any_of(touched, [&](auto &t) { return t.matches(F.getName()); })) changes.touched.push_back(F.getName().str());
+        if (!F.isDeclaration() && match(F.getName())) changes.touched.push_back(F.getName().str());
+      // A function that nothing here uses leaves the kept code, but stays in the object for others, with what it inlined.
+      const string notes = read_file(object(g.file, ".why"));
+      for (llvm::StringRef rest = notes, line; !rest.empty();) {
+        std::tie(line, rest) = rest.split('\n');
+        const llvm::StringRef name = line.rsplit(' ').second;
+        if (!name.empty() && match(name) && !changes.code.has(name)) return give_up("a changed function that only the object has");
+      }
+    }
     const string wanted = read_file(object(g.file, ".want"));
     for (llvm::StringRef rest = wanted, name; !rest.empty();) {
       std::tie(name, rest) = rest.split('\n');
