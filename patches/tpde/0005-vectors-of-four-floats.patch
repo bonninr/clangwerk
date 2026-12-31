@@ -1,0 +1,414 @@
+diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
+index 1987848..191eb45 100644
+--- a/tpde-llvm/src/LLVMCompilerBase.hpp
++++ b/tpde-llvm/src/LLVMCompilerBase.hpp
+@@ -2757,6 +2757,13 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_int_to_float(
+   const llvm::Value *src_val = inst->getOperand(0);
+   auto *dst_ty = inst->getType();
+   if (dst_ty->isVectorTy()) {
++    if constexpr (requires { &Derived::convert_v4i32_to_v4f32; }) {
++      if (sign && val_info.type == LLVMBasicValType::v4f32 &&
++          src_val->getType()->getScalarSizeInBits() == 32) {
++        derived()->convert_v4i32_to_v4f32(inst);
++        return true;
++      }
++    }
+     return false;
+   }
+ 
+@@ -4449,6 +4456,150 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_fcmp(
+   const auto *cmp = llvm::cast<llvm::FCmpInst>(inst);
+   auto *cmp_ty = cmp->getOperand(0)->getType();
+   if (cmp_ty->isVectorTy()) {
++    if constexpr (requires(Derived &d, GenericValuePart &a, GenericValuePart &b, ValuePart &r) {
++                    d.encode_fcmp_oeqv4f32(std::move(a), std::move(b), std::move(r));
++                  }) {
++    const auto ty = this->adaptor->lower_type(cmp->getOperand(0)).first;
++    const bool wide = ty == LLVMBasicValType::v2f64;
++    if (!wide && ty != LLVMBasicValType::v4f32) {
++      return false;
++    }
++    // A sign extension to the width of the operands is the mask itself.
++    const llvm::Instruction *fuse_ext = nullptr;
++    if (cmp->hasNUses(1) && *cmp->user_begin() == cmp->getNextNode()) {
++      const auto *next = cmp->getNextNode();
++      if (llvm::isa<llvm::SExtInst>(next) &&
++          next->getType()->getScalarSizeInBits() == (wide ? 64 : 32)) {
++        fuse_ext = next;
++      }
++    }
++    const bool mask = fuse_ext != nullptr;
++    using EncodeFnTy = bool (Derived::*)(
++        GenericValuePart &&, GenericValuePart &&, ValuePart &&);
++    EncodeFnTy fn = nullptr;
++    switch (cmp->getPredicate()) {
++    case llvm::CmpInst::FCMP_OEQ: {
++      static constexpr EncodeFnTy fns[] = {&Derived::encode_fcmp_oeqv4f32,
++                                           &Derived::encode_fcmpmask_oeqv4f32,
++                                           &Derived::encode_fcmp_oeqv2f64,
++                                           &Derived::encode_fcmpmask_oeqv2f64};
++      fn = fns[wide * 2 + mask];
++      break;
++    }
++    case llvm::CmpInst::FCMP_OGT: {
++      static constexpr EncodeFnTy fns[] = {&Derived::encode_fcmp_ogtv4f32,
++                                           &Derived::encode_fcmpmask_ogtv4f32,
++                                           &Derived::encode_fcmp_ogtv2f64,
++                                           &Derived::encode_fcmpmask_ogtv2f64};
++      fn = fns[wide * 2 + mask];
++      break;
++    }
++    case llvm::CmpInst::FCMP_OGE: {
++      static constexpr EncodeFnTy fns[] = {&Derived::encode_fcmp_ogev4f32,
++                                           &Derived::encode_fcmpmask_ogev4f32,
++                                           &Derived::encode_fcmp_ogev2f64,
++                                           &Derived::encode_fcmpmask_ogev2f64};
++      fn = fns[wide * 2 + mask];
++      break;
++    }
++    case llvm::CmpInst::FCMP_OLT: {
++      static constexpr EncodeFnTy fns[] = {&Derived::encode_fcmp_oltv4f32,
++                                           &Derived::encode_fcmpmask_oltv4f32,
++                                           &Derived::encode_fcmp_oltv2f64,
++                                           &Derived::encode_fcmpmask_oltv2f64};
++      fn = fns[wide * 2 + mask];
++      break;
++    }
++    case llvm::CmpInst::FCMP_OLE: {
++      static constexpr EncodeFnTy fns[] = {&Derived::encode_fcmp_olev4f32,
++                                           &Derived::encode_fcmpmask_olev4f32,
++                                           &Derived::encode_fcmp_olev2f64,
++                                           &Derived::encode_fcmpmask_olev2f64};
++      fn = fns[wide * 2 + mask];
++      break;
++    }
++    case llvm::CmpInst::FCMP_ONE: {
++      static constexpr EncodeFnTy fns[] = {&Derived::encode_fcmp_onev4f32,
++                                           &Derived::encode_fcmpmask_onev4f32,
++                                           &Derived::encode_fcmp_onev2f64,
++                                           &Derived::encode_fcmpmask_onev2f64};
++      fn = fns[wide * 2 + mask];
++      break;
++    }
++    case llvm::CmpInst::FCMP_ORD: {
++      static constexpr EncodeFnTy fns[] = {&Derived::encode_fcmp_ordv4f32,
++                                           &Derived::encode_fcmpmask_ordv4f32,
++                                           &Derived::encode_fcmp_ordv2f64,
++                                           &Derived::encode_fcmpmask_ordv2f64};
++      fn = fns[wide * 2 + mask];
++      break;
++    }
++    case llvm::CmpInst::FCMP_UEQ: {
++      static constexpr EncodeFnTy fns[] = {&Derived::encode_fcmp_ueqv4f32,
++                                           &Derived::encode_fcmpmask_ueqv4f32,
++                                           &Derived::encode_fcmp_ueqv2f64,
++                                           &Derived::encode_fcmpmask_ueqv2f64};
++      fn = fns[wide * 2 + mask];
++      break;
++    }
++    case llvm::CmpInst::FCMP_UGT: {
++      static constexpr EncodeFnTy fns[] = {&Derived::encode_fcmp_ugtv4f32,
++                                           &Derived::encode_fcmpmask_ugtv4f32,
++                                           &Derived::encode_fcmp_ugtv2f64,
++                                           &Derived::encode_fcmpmask_ugtv2f64};
++      fn = fns[wide * 2 + mask];
++      break;
++    }
++    case llvm::CmpInst::FCMP_UGE: {
++      static constexpr EncodeFnTy fns[] = {&Derived::encode_fcmp_ugev4f32,
++                                           &Derived::encode_fcmpmask_ugev4f32,
++                                           &Derived::encode_fcmp_ugev2f64,
++                                           &Derived::encode_fcmpmask_ugev2f64};
++      fn = fns[wide * 2 + mask];
++      break;
++    }
++    case llvm::CmpInst::FCMP_ULT: {
++      static constexpr EncodeFnTy fns[] = {&Derived::encode_fcmp_ultv4f32,
++                                           &Derived::encode_fcmpmask_ultv4f32,
++                                           &Derived::encode_fcmp_ultv2f64,
++                                           &Derived::encode_fcmpmask_ultv2f64};
++      fn = fns[wide * 2 + mask];
++      break;
++    }
++    case llvm::CmpInst::FCMP_ULE: {
++      static constexpr EncodeFnTy fns[] = {&Derived::encode_fcmp_ulev4f32,
++                                           &Derived::encode_fcmpmask_ulev4f32,
++                                           &Derived::encode_fcmp_ulev2f64,
++                                           &Derived::encode_fcmpmask_ulev2f64};
++      fn = fns[wide * 2 + mask];
++      break;
++    }
++    case llvm::CmpInst::FCMP_UNE: {
++      static constexpr EncodeFnTy fns[] = {&Derived::encode_fcmp_unev4f32,
++                                           &Derived::encode_fcmpmask_unev4f32,
++                                           &Derived::encode_fcmp_unev2f64,
++                                           &Derived::encode_fcmpmask_unev2f64};
++      fn = fns[wide * 2 + mask];
++      break;
++    }
++    case llvm::CmpInst::FCMP_UNO: {
++      static constexpr EncodeFnTy fns[] = {&Derived::encode_fcmp_unov4f32,
++                                           &Derived::encode_fcmpmask_unov4f32,
++                                           &Derived::encode_fcmp_unov2f64,
++                                           &Derived::encode_fcmpmask_unov2f64};
++      fn = fns[wide * 2 + mask];
++      break;
++    }
++    default: return false;
++    }
++    if (fuse_ext) {
++      this->adaptor->inst_set_fused(fuse_ext, true);
++    }
++    auto lhs = this->val_ref(cmp->getOperand(0));
++    auto rhs = this->val_ref(cmp->getOperand(1));
++    auto res = this->result_ref(fuse_ext ? fuse_ext : inst);
++    return (derived()->*fn)(lhs.part(0), rhs.part(0), res.part(0));
++    }
+     return false;
+   }
+ 
+@@ -4807,6 +4958,12 @@ template <typename Adaptor, typename Derived, typename Config>
+ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
+     const llvm::IntrinsicInst *inst, const ValInfo &info) {
+   const auto intrin_id = inst->getIntrinsicID();
++  if (inst->getType()->isVectorTy() &&
++      (intrin_id == llvm::Intrinsic::fma || intrin_id == llvm::Intrinsic::umin ||
++       intrin_id == llvm::Intrinsic::umax || intrin_id == llvm::Intrinsic::smin ||
++       intrin_id == llvm::Intrinsic::smax)) {
++    return derived()->handle_intrin(inst);
++  }
+ 
+   switch (intrin_id) {
+   case llvm::Intrinsic::donothing:
+@@ -5166,6 +5323,17 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
+       derived()->encode_sqrtf64(this->val_ref(val).part(0), res_ref);
+     } else if (ty->isFloatTy()) {
+       derived()->encode_sqrtf32(this->val_ref(val).part(0), res_ref);
++    } else if (info.type == LLVMBasicValType::v4f32 ||
++               info.type == LLVMBasicValType::v2f64) {
++      if constexpr (requires(Derived &d, GenericValuePart &a, ValuePart &r) {
++                      d.encode_sqrtv4f32(std::move(a), std::move(r));
++                    }) {
++        if (info.type == LLVMBasicValType::v4f32) {
++          return derived()->encode_sqrtv4f32(this->val_ref(val).part(0), res_ref);
++        }
++        return derived()->encode_sqrtv2f64(this->val_ref(val).part(0), res_ref);
++      }
++      return false;
+     } else {
+       return false;
+     }
+diff --git a/tpde-llvm/src/encode_template.c b/tpde-llvm/src/encode_template.c
+index 998d035..ebb3013 100644
+--- a/tpde-llvm/src/encode_template.c
++++ b/tpde-llvm/src/encode_template.c
+@@ -475,6 +475,34 @@ ICMP_ALL(ICMP_VEC, u8, 8, 16)
+ ICMP_ALL(ICMP_VEC, u8, 4, 32)
+ ICMP_ALL(ICMP_VEC, u8, 2, 64)
+ 
++#if defined(__x86_64__)
++// The result is a vector of i1 for icmp_, and a mask of the operand width for icmpmask_.
++#define FCMP_VEC(pred, expr, ty, ity, nelem, bits)                             \
++    ity TARGET_V1 fcmpmask_##pred##ty(ty a, ty b) { return (ity)(expr); }      \
++    u8 TARGET_V1 fcmp_##pred##ty(ty a, ty b) { return trunc_v##nelem##i##bits##_1((ity)(expr)); }
++#define FCMP_ALL(...)                                                          \
++    FCMP_VEC(oeq, a == b, __VA_ARGS__)                                         \
++    FCMP_VEC(ogt, a > b, __VA_ARGS__)                                          \
++    FCMP_VEC(oge, a >= b, __VA_ARGS__)                                         \
++    FCMP_VEC(olt, a < b, __VA_ARGS__)                                          \
++    FCMP_VEC(ole, a <= b, __VA_ARGS__)                                         \
++    FCMP_VEC(one, (a < b) | (a > b), __VA_ARGS__)                              \
++    FCMP_VEC(ord, (a == a) & (b == b), __VA_ARGS__)                            \
++    FCMP_VEC(ueq, ~((a < b) | (a > b)), __VA_ARGS__)                           \
++    FCMP_VEC(ugt, ~(a <= b), __VA_ARGS__)                                      \
++    FCMP_VEC(uge, ~(a < b), __VA_ARGS__)                                       \
++    FCMP_VEC(ult, ~(a >= b), __VA_ARGS__)                                      \
++    FCMP_VEC(ule, ~(a > b), __VA_ARGS__)                                       \
++    FCMP_VEC(une, a != b, __VA_ARGS__)                                         \
++    FCMP_VEC(uno, (a != a) | (b != b), __VA_ARGS__)
++
++FCMP_ALL(v4f32, v4i32, 4, 32)
++FCMP_ALL(v2f64, v2i64, 2, 64)
++
++v4f32 TARGET_V1 sqrtv4f32(v4f32 a) { return __builtin_elementwise_sqrt(a); }
++v2f64 TARGET_V1 sqrtv2f64(v2f64 a) { return __builtin_elementwise_sqrt(a); }
++#endif
++
+ u64 TARGET_V1 insert_vi1(u64 v, unsigned n, u64 e) { return v & ~((u64)1 << n) | ((u64)(e & 1) << n); }
+ 
+ // --------------------------
+diff --git a/tpde-llvm/src/x64/LLVMCompilerX64.cpp b/tpde-llvm/src/x64/LLVMCompilerX64.cpp
+index 03158ae..85d1179 100644
+--- a/tpde-llvm/src/x64/LLVMCompilerX64.cpp
++++ b/tpde-llvm/src/x64/LLVMCompilerX64.cpp
+@@ -94,6 +94,11 @@ struct LLVMCompilerX64 : tpde::x64::CompilerX64<LLVMAdaptor,
+                           SymRef sym);
+ 
+   bool handle_intrin(const llvm::IntrinsicInst *);
++  void convert_v4i32_to_v4f32(const llvm::Instruction *inst) {
++    auto res = this->val_ref(inst->getOperand(0)).part(0).into_temporary();
++    ASM(SSE_CVTDQ2PSrr, res.cur_reg(), res.cur_reg());
++    this->result_ref(inst).part(0).set_value(std::move(res));
++  }
+ 
+   // x86_fp80 support.
+ 
+@@ -317,6 +322,20 @@ bool LLVMCompilerX64::compile_inline_asm(const llvm::CallBase *call) {
+     return true;
+   }
+ 
++  if (inline_asm->getAsmString() == "int $$0x3" && call->arg_size() == 0 &&
++      call->getType()->isVoidTy()) {
++    ASM(INT3);
++    return true;
++  }
++  if (inline_asm->getAsmString() == "vcvtph2ps $1, $0" &&
++      inline_asm->getConstraintString() == "=x,x") {
++    // Four half precision numbers. The vector of them is no type of its own.
++    auto res = this->val_ref(call->getArgOperand(0)).part(0).into_temporary();
++    ASM(VCVTPH2PS128rr, res.cur_reg(), res.cur_reg());
++    this->result_ref(call).part(0).set_value(std::move(res));
++    return true;
++  }
++
+   if (inline_asm->isAlignStack() || !call->getType()->isVoidTy() ||
+       call->arg_size() != 0) {
+     return false;
+@@ -594,7 +613,137 @@ void LLVMCompilerX64::create_helper_call(std::span<IRValueRef> args,
+ 
+ bool LLVMCompilerX64::handle_intrin(const llvm::IntrinsicInst *inst) {
+   const auto intrin_id = inst->getIntrinsicID();
++  // The first operand is also the result.
++  auto binary = [&](auto emit) {
++    auto [rhs_vr, rhs_ref] = this->val_ref_single(inst->getArgOperand(1));
++    auto res = this->val_ref(inst->getArgOperand(0)).part(0).into_temporary();
++    emit(res.cur_reg(), rhs_ref.load_to_reg());
++    this->result_ref(inst).part(0).set_value(std::move(res));
++    return true;
++  };
++  auto unary = [&](auto emit) {
++    auto res = this->val_ref(inst->getArgOperand(0)).part(0).into_temporary();
++    emit(res.cur_reg());
++    this->result_ref(inst).part(0).set_value(std::move(res));
++    return true;
++  };
++  auto shift = [&](auto emit, auto emit_by_reg) {
++    const auto *by = llvm::dyn_cast<llvm::ConstantInt>(inst->getArgOperand(1));
++    if (!by) {
++      auto [by_vr, by_ref] = this->val_ref_single(inst->getArgOperand(1));
++      ScratchReg count{this};
++      const auto count_reg = count.alloc(CompilerConfig::FP_BANK);
++      ASM(SSE_MOVD_G2Xrr, count_reg, by_ref.load_to_reg());
++      return unary([&](auto reg) { emit_by_reg(reg, count_reg); });
++    }
++    const auto bits = static_cast<u8>(by->getValue().getLimitedValue(255));
++    return unary([&](auto reg) { emit(reg, bits); });
++  };
++  auto has = [&](llvm::StringRef feature) {
++    return inst->getFunction()
++        ->getFnAttribute("target-features")
++        .getValueAsString()
++        .contains(feature);
++  };
++  auto is_v4i32 = [&] {
++    auto *ty = llvm::dyn_cast<llvm::FixedVectorType>(inst->getType());
++    return ty && ty->getNumElements() == 4 &&
++           ty->getElementType()->isIntegerTy(32) && has("+sse4.1");
++  };
+   switch (intrin_id) {
++  case llvm::Intrinsic::x86_sse_max_ps:
++    return binary([this](auto dst, auto src) { ASM(SSE_MAXPSrr, dst, src); });
++  case llvm::Intrinsic::x86_sse_min_ps:
++    return binary([this](auto dst, auto src) { ASM(SSE_MINPSrr, dst, src); });
++  case llvm::Intrinsic::x86_sse2_max_pd:
++    return binary([this](auto dst, auto src) { ASM(SSE_MAXPDrr, dst, src); });
++  case llvm::Intrinsic::x86_sse2_min_pd:
++    return binary([this](auto dst, auto src) { ASM(SSE_MINPDrr, dst, src); });
++  case llvm::Intrinsic::x86_ssse3_pshuf_b_128:
++    return binary([this](auto dst, auto src) { ASM(SSE_PSHUFBrr, dst, src); });
++  case llvm::Intrinsic::umin:
++    return is_v4i32() && binary([this](auto dst, auto src) {
++      ASM(SSE_PMINUDrr, dst, src);
++    });
++  case llvm::Intrinsic::umax:
++    return is_v4i32() && binary([this](auto dst, auto src) {
++      ASM(SSE_PMAXUDrr, dst, src);
++    });
++  case llvm::Intrinsic::smin:
++    return is_v4i32() && binary([this](auto dst, auto src) {
++      ASM(SSE_PMINSDrr, dst, src);
++    });
++  case llvm::Intrinsic::smax:
++    return is_v4i32() && binary([this](auto dst, auto src) {
++      ASM(SSE_PMAXSDrr, dst, src);
++    });
++  case llvm::Intrinsic::x86_sse41_insertps: {
++    const auto imm = llvm::cast<llvm::ConstantInt>(inst->getArgOperand(2))
++                         ->getZExtValue();
++    return binary([&](auto dst, auto src) {
++      ASM(SSE_INSERTPSrri, dst, src, static_cast<i8>(imm));
++    });
++  }
++  case llvm::Intrinsic::x86_sse2_pslli_d:
++    return shift([this](auto reg, u8 n) { ASM(SSE_PSLLDri, reg, n); },
++                 [this](auto reg, auto by) { ASM(SSE_PSLLDrr, reg, by); });
++  case llvm::Intrinsic::x86_sse2_psrli_d:
++    return shift([this](auto reg, u8 n) { ASM(SSE_PSRLDri, reg, n); },
++                 [this](auto reg, auto by) { ASM(SSE_PSRLDrr, reg, by); });
++  case llvm::Intrinsic::x86_sse2_psrai_d:
++    return shift([this](auto reg, u8 n) { ASM(SSE_PSRADri, reg, n); },
++                 [this](auto reg, auto by) { ASM(SSE_PSRADrr, reg, by); });
++  case llvm::Intrinsic::x86_sse2_cvttps2dq:
++    return unary([this](auto reg) { ASM(SSE_CVTTPS2DQrr, reg, reg); });
++  case llvm::Intrinsic::x86_sse_rsqrt_ss:
++    return unary([this](auto reg) { ASM(SSE_RSQRTSSrr, reg, reg); });
++  case llvm::Intrinsic::x86_sse_movmsk_ps: {
++    auto [src, lanes] = this->val_ref_single(inst->getArgOperand(0));
++    ValuePartRef mask{this, CompilerConfig::GP_BANK};
++    ASM(SSE_MOVMSKPSrr, mask.alloc_reg(), lanes.load_to_reg());
++    this->result_ref(inst).part(0).set_value(std::move(mask));
++    return true;
++  }
++  case llvm::Intrinsic::fma: {
++    auto *ty = llvm::dyn_cast<llvm::FixedVectorType>(inst->getType());
++    if (!ty || !has("+fma")) {
++      return false;
++    }
++    const bool f32 = ty->getElementType()->isFloatTy() && ty->getNumElements() == 4;
++    const bool f64 = ty->getElementType()->isDoubleTy() && ty->getNumElements() == 2;
++    if (!f32 && !f64) {
++      return false;
++    }
++    auto [b_vr, b] = this->val_ref_single(inst->getArgOperand(1));
++    auto [c_vr, c] = this->val_ref_single(inst->getArgOperand(2));
++    auto res = this->val_ref(inst->getArgOperand(0)).part(0).into_temporary();
++    if (f32) {
++      ASM(VFMADD213PS128rrr, res.cur_reg(), b.load_to_reg(), c.load_to_reg());
++    } else {
++      ASM(VFMADD213PD128rrr, res.cur_reg(), b.load_to_reg(), c.load_to_reg());
++    }
++    this->result_ref(inst).part(0).set_value(std::move(res));
++    return true;
++  }
++  case llvm::Intrinsic::x86_sse41_blendvps: {
++    if (!has("+avx")) {
++      return false; // the mask would have to be in xmm0
++    }
++    auto [b_vr, b] = this->val_ref_single(inst->getArgOperand(1));
++    auto [mask_vr, mask] = this->val_ref_single(inst->getArgOperand(2));
++    auto res = this->val_ref(inst->getArgOperand(0)).part(0).into_temporary();
++    ASM(VBLENDVPS128rrrr, res.cur_reg(), res.cur_reg(), b.load_to_reg(),
++        mask.load_to_reg());
++    this->result_ref(inst).part(0).set_value(std::move(res));
++    return true;
++  }
++  case llvm::Intrinsic::x86_vcvtps2ph_128: {
++    const auto imm = llvm::cast<llvm::ConstantInt>(inst->getArgOperand(1))
++                         ->getZExtValue();
++    return unary([&](auto reg) {
++      ASM(VCVTPS2PH128rri, reg, reg, static_cast<i8>(imm));
++    });
++  }
+   case llvm::Intrinsic::vastart: {
+     auto [_, list_ref] = this->val_ref_single(inst->getOperand(0));
+     ScratchReg scratch1{this};

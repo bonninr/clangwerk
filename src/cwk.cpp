@@ -97,6 +97,8 @@
 #include "llvm/IR/Module.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Transforms/IPO/GlobalDCE.h"
 #include "llvm/Support/Path.h"
@@ -1977,6 +1979,28 @@ static unsigned use_whole() {
 }
 } // namespace live
 
+// TPDE has no vectors of half precision numbers. _mm_cvtph_ps makes one, but only for its operand.
+static void lower_halves(llvm::Module &M) {
+  using namespace llvm;
+  if (!Triple(M.getTargetTriple()).isX86()) return;
+  for (auto &F : M) {
+    if (F.isDeclaration() || !F.getFnAttribute("target-features").getValueAsString().contains("+f16c")) continue;
+    for (auto &I : make_early_inc_range(instructions(F))) {
+      auto *X = dyn_cast<FPExtInst>(&I);
+      auto *from = X ? dyn_cast<BitCastInst>(X->getOperand(0)) : nullptr;
+      if (!from || X->getType() != FixedVectorType::get(llvm::Type::getFloatTy(M.getContext()), 4) || !from->getSrcTy()->isIntOrIntVectorTy(16) ||
+          !from->getType()->getScalarType()->isHalfTy()) continue;
+      IRBuilder<> B(X);
+      auto *whole = FixedVectorType::get(B.getInt16Ty(), 8);
+      Value *bits = B.CreateShuffleVector(from->getOperand(0), ArrayRef<int>{0, 1, 2, 3, 0, 1, 2, 3});
+      auto *code = InlineAsm::get(llvm::FunctionType::get(X->getType(), {whole}, false), "vcvtph2ps $1, $0", "=x,x", false);
+      X->replaceAllUsesWith(B.CreateCall(code, {bits}));
+      X->eraseFromParent();
+      if (from->use_empty()) from->eraseFromParent();
+    }
+  }
+}
+
 static bool emit(llvm::Module &M, const string &path) {
   using namespace llvm;
   static bool divided = false;
@@ -2018,6 +2042,7 @@ static bool emit(llvm::Module &M, const string &path) {
   vector<uint8_t> buf;
   static const bool comparable = getenv("CWK_COMPARABLE"); // the same back end for all, to compare builds
   const bool debug = g.ci->getCodeGenOpts().getDebugInfo() != llvm::codegenoptions::NoDebugInfo; // TPDE writes none
+  if (g.tpde && !g.optimised) lower_halves(M);
   if (auto C = tpde_llvm::LLVMCompiler::create(M.getTargetTriple()); g.tpde && !comparable && !debug && !g.windows && !g.optimised && C && C->compile_to_elf(M, buf))
     return write_file(path, reinterpret_cast<char *>(buf.data()), buf.size());
   // The way of Clang itself, so that every code generation option is the one Clang would use.
@@ -3356,7 +3381,7 @@ static bool same_precompiled() {
   ParseNow = parse_now;
   BeforeFinalWarnings = [](Sema &S) { new_bodies.parse_rest(), before_final_warnings(S); };
   DelayInlineBodies = g.store_bodies;
-  spdlog::set_level(spdlog::level::off); // TPDE reports what it hands back to LLVM
+  spdlog::set_level(getenv("CWK_TPDE_LOG") ? spdlog::level::err : spdlog::level::off); // TPDE reports what it hands back to LLVM
   // All that LLVM was built with, as --target may name another one.
   llvm::InitializeAllTargetInfos();
   llvm::InitializeAllTargets();
