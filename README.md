@@ -29,59 +29,57 @@ The times run from the command to the linked program.
 
 We timed RocksDB 10.10.1 with `-O0`.
 
-| | Clang 23 | FTLC 0.4.28\* | Clangwerk |
-|---|---:|---:|---:|
-| Function edit | 0.67 to 3.85 s | 2.09 s | **0.14 to 0.34 s** |
-| Large-file edit | 3.83 s | 2.09 s | **0.39 to 0.58 s** |
-| Header edit | 4.2 to 31.8 s | 2.09 s | 0.02 to 4.5 s |
-| After `make clean` | 31.8 s | 2.05 s | **0.24 s** |
-| Full build | 31.8 s | 2.05 s | 3.07 s |
+| | Clang 23 | Clangwerk |
+|---|---:|---:|
+| Function edit | 0.67 to 3.85 s | **0.14 to 0.34 s** |
+| Large-file edit | 3.83 s | **0.39 to 0.58 s** |
+| Header edit | 4.2 to 31.8 s | **0.02 to 4.5 s** |
+| After `make clean` | 31.8 s | **0.24 s** |
+| Full build | 31.8 s | **3.07 s** |
 
-\* For 350 of the 351 files. FTLC 0.4.28 stops with an error in `backup_engine.cc`.
+Smaller projects show the same pattern. The function edit is in the largest file.
 
-Smaller projects show the same pattern. The function edit is in the largest file. A dash means that the program did not build.
-
-| | Files | Full build: Clang 23 | FTLC 0.4.28 | Clangwerk | Function edit: Clang 23 | FTLC 0.4.28 | Clangwerk |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| ninja | 33 | 0.69 s | **0.10 s** | 0.45 s | 0.51 s | 0.10 s | **0.04 s** |
-| flatbuffers | 37 | 1.98 s | – | **0.97 s** | 0.99 s | – | **0.06 s** |
-| leveldb | 42 | 0.39 s | **0.06 s** | 0.27 s | 0.29 s | 0.06 s | **0.03 s** |
-| cppcheck | 87 | 2.93 s | – | **2.80 s** | 1.92 s | – | **0.12 s** |
+| | Files | Full build: Clang 23 | Clangwerk | Function edit: Clang 23 | Clangwerk |
+|---|---:|---:|---:|---:|---:|
+| ninja | 33 | 0.69 s | **0.45 s** | 0.51 s | **0.04 s** |
+| flatbuffers | 37 | 1.98 s | **0.97 s** | 0.99 s | **0.06 s** |
+| leveldb | 42 | 0.39 s | **0.27 s** | 0.29 s | **0.03 s** |
+| cppcheck | 87 | 2.93 s | **2.80 s** | 1.92 s | **0.12 s** |
 
 ### Optimised builds
 
 With `-O3`, Clangwerk uses the LLVM optimiser and code generator, as Clang does. We timed RocksDB (351 files), Jolt Physics (244 files) and Bullet (174 files) on one machine.
 
-![Build times with -O3 for RocksDB, Jolt Physics and Bullet with Clangwerk, FTLC 0.5.3 and Clang](docs/img/comparison-O3.png)
+![Build times with -O3 for RocksDB, Jolt Physics and Bullet with Clangwerk and Clang](docs/img/comparison-O3.png)
 
 The table adds the smallest and the largest edits.
 
-| | Clang 23 | FTLC 0.5.3 | Clangwerk |
-|---|---:|---:|---:|
-| RocksDB, function edit | 0.65 to 9.68 s | 4.38 s | **0.13 to 0.48 s** |
-| RocksDB, header edit | 12.52 to 24.67 s | 4.38 s | **0.22 to 1.63 s** |
-| RocksDB, full build | 30.48 s | **4.38 s** | 6.57 s |
-| Jolt Physics, function edit | 1.99 s | 4.67 s | **0.13 s** |
-| Jolt Physics, header edit | 4.05 to 10.51 s | 4.78 to 5.38 s | **0.18 to 1.15 s** |
-| Jolt Physics, full build | 10.49 s | 4.60 s | **3.53 s** |
-| Bullet, function edit | 0.72 s | 0.73 s | **0.08 s** |
-| Bullet, header edit | 1.12 to 4.16 s | 0.72 to 0.75 s | **0.17 to 0.37 s** |
-| Bullet, full build | 4.20 s | **0.70 s** | 1.85 s |
+| | Clang 23 | Clangwerk |
+|---|---:|---:|
+| RocksDB, function edit | 0.65 to 9.68 s | **0.13 to 0.48 s** |
+| RocksDB, header edit | 12.52 to 24.67 s | **0.22 to 1.63 s** |
+| RocksDB, full build | 30.48 s | **6.57 s** |
+| Jolt Physics, function edit | 1.99 s | **0.13 s** |
+| Jolt Physics, header edit | 4.05 to 10.51 s | **0.18 to 1.15 s** |
+| Jolt Physics, full build | 10.49 s | **3.53 s** |
+| Bullet, function edit | 0.72 s | **0.08 s** |
+| Bullet, header edit | 1.12 to 4.16 s | **0.17 to 0.37 s** |
+| Bullet, full build | 4.20 s | **1.85 s** |
 
 Header edits take longer when more files use what changed.
 
 ### First builds
 
-After the first build, a background process keeps the headers of the C++ library in memory. New builds with the same options start from it. The table shows full builds of two libraries, each with its `HelloWorld` program.
+After the first build, a background process keeps the headers of the C++ library in memory. New builds with the same options start from it. The table shows full builds of small programs.
 
-| | Files | FTLC 0.5.9 | Clangwerk 0.1.1 | Clangwerk 0.1.2 |
-|---|---:|---:|---:|---:|
-| Bullet, `-O0` | 174 | **0.36 s** | 0.54 s | 0.39 s |
-| Bullet, `-O3` | 174 | **0.46 s** | 1.00 s | 0.87 s |
-| Jolt Physics, `-O0` | 159 | **0.72 s** | 1.39 s | 0.96 s |
-| Jolt Physics, `-O3` | 159 | **0.83 s** | 2.07 s | 1.98 s |
+| | Clang 23 | Clangwerk 0.1.2 |
+|---|---:|---:|
+| One file with `<iostream>`, `-O0` | 0.143 s | **0.026 s** |
+| One file with `<iostream>`, `-O3` | 0.144 s | **0.028 s** |
+| Two files, `-O0` | 0.341 s | **0.066 s** |
+| Two files, `-O3` | 0.435 s | **0.135 s** |
 
-These builds had 8 threads on an AMD Ryzen 9 5950X. [RESULTS.md](RESULTS.md) lists every measurement.
+These builds had 8 threads on an AMD Ryzen 9 5950X. Clang ran as one command, which compiles the files one after the other. [RESULTS.md](RESULTS.md) lists every measurement.
 
 ### The Android runtime
 
@@ -99,7 +97,7 @@ The debug and the optimised builds ran on two machines:
 | Memory | 128 GB | 125 GB |
 | System | Ubuntu 24.04.5 in a container, Linux 7.0 | The same |
 | Libraries | libstdc++ 14.2, glibc 2.39 | The same |
-| Compilers | Clang 23.1.8 (official release), FTLC 0.4.28, Clangwerk built with `--pgo` | The same with FTLC 0.5.3 |
+| Compilers | Clang 23.1.8 (official release), Clangwerk built with `--pgo` | The same |
 | Linker | mold 2.30 | The same |
 
 ## Quick start
@@ -151,21 +149,21 @@ Options for `cwk` come before the `--`. Everything after it goes to Clang and th
 
 Clangwerk compiles any C++ version that Clang 23 does, because Clang still reads every line. The patches change when Clang does its work and leave the language rules alone.
 
-| | Clang 23 | Clangwerk | FTLC 0.5.3 |
-|---|---|---|---|
-| C++ versions | C++98 to C++26 | C++98 to C++26 | C++23, parts of C++26 |
-| C | Yes | Yes | Yes |
-| Standard library | System | System | Own |
-| Prebuilt libraries | Yes | Yes | No |
-| Optimised builds | Yes | Yes | Yes |
-| Builds shared libraries | Yes | Yes | No |
-| Runs on x86-64 Linux | Yes | Yes | Yes |
-| Runs on arm64 Linux | Yes | Experimental | Experimental |
-| Runs on Windows | Yes | In WSL2 | Experimental |
-| Runs on macOS | Yes | No | Experimental |
-| Builds Windows programs | Yes | Experimental | Experimental |
-| Builds WebAssembly | Yes | No | Yes |
-| Popular projects that compile completely\* | 20 of 20 | **20 of 20** | 10 of 20 |
+| | Clang 23 | Clangwerk |
+|---|---|---|
+| C++ versions | C++98 to C++26 | C++98 to C++26 |
+| C | Yes | Yes |
+| Standard library | System | System |
+| Prebuilt libraries | Yes | Yes |
+| Optimised builds | Yes | Yes |
+| Builds shared libraries | Yes | Yes |
+| Runs on x86-64 Linux | Yes | Yes |
+| Runs on arm64 Linux | Yes | Experimental |
+| Runs on Windows | Yes | In WSL2 |
+| Runs on macOS | Yes | No |
+| Builds Windows programs | Yes | Experimental |
+| Builds WebAssembly | Yes | No |
+| Popular projects that compile completely\* | 20 of 20 | **20 of 20** |
 
 C files can be in the same command as C++ files, with one `-std=` for each language. SQLite builds and passes the same tests as with Clang. DuckDB, with 2,186 files, builds and runs SQL queries.
 

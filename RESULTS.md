@@ -126,16 +126,20 @@ The same runs with `-O0`.
 
 ## Full builds from `main`
 
-With `-O1` and above, a full build of Clangwerk 0.1.1 compiles the functions that the program can reach from `main`. FTLC works the same way. `-keep-all` compiles everything, as Clang does.
+With `-O1` and above, a full build of Clangwerk 0.1.1 compiles the functions that the program can reach from `main`. `-keep-all` compiles everything, as Clang does.
 
 The table shows full builds with `-O3` of a library together with one program that uses it. Each time is the middle of three runs on an Intel Core i7-14700K. Every build had 8 threads on 8 performance cores.
 
-| Library and program | Files | Clangwerk `-keep-all` | Clangwerk | FTLC 0.5.9 |
+| Library and program | Files | Clang 23 | Clangwerk `-keep-all` | Clangwerk |
 |---|---:|---:|---:|---:|
-| Bullet, `HelloWorld` | 174 | 2.58 s | 1.25 s | **0.56 s** |
-| Jolt Physics, `HelloWorld` | 159 | 3.04 s | 2.38 s | **0.97 s** |
-| Jolt Physics, `UnitTests` | 248 | 6.55 s | 6.45 s | **3.62 s** |
-| RocksDB, `simple_example` | 349 | 13.08 s | 10.96 s | **3.00 s** |
+| Bullet, `HelloWorld` | 174 | 6.33 s | 2.58 s | **1.25 s** |
+| Jolt Physics, `HelloWorld` | 159 | 12.87 s | 3.04 s | **2.38 s** |
+| Jolt Physics, `UnitTests` | 248 | 23.80 s | 6.55 s | **6.45 s** |
+| RocksDB, `simple_example` | 349 | 75.48 s\* | 13.08 s | **10.96 s** |
+
+Clang ran once and compiled every file.
+
+\* With another small program in place of `simple_example`.
 
 The gain depends on the program. `HelloWorld` reaches 30% of the functions of Bullet, and `UnitTests` reaches 94% of Jolt Physics.
 
@@ -147,26 +151,26 @@ Date: 31 December 2026. Machine: AMD Ryzen 9 5950X, rented, Ubuntu 24.04 in a co
 
 Full builds of a library together with one program that uses it:
 
-| Library and program | Files | Clangwerk 0.1.1 | Clangwerk 0.1.2 | FTLC 0.5.9 |
-|---|---:|---:|---:|---:|
-| Bullet, `HelloWorld`, `-O0` | 174 | 0.54 s | 0.39 s | **0.36 s** |
-| Bullet, `HelloWorld`, `-O3` | 174 | 1.00 s | 0.87 s | **0.46 s** |
-| Jolt Physics, `HelloWorld`, `-O0` | 159 | 1.39 s | 0.96 s | **0.72 s** |
-| Jolt Physics, `HelloWorld`, `-O3` | 159 | 2.07 s | 1.98 s | **0.83 s** |
-| RocksDB, small program, `-O0` | 349 | 4.74 s | 4.59 s | **2.18 s** |
+| Library and program | Files | Clangwerk 0.1.1 | Clangwerk 0.1.2 |
+|---|---:|---:|---:|
+| Bullet, `HelloWorld`, `-O0` | 174 | 0.54 s | **0.39 s** |
+| Bullet, `HelloWorld`, `-O3` | 174 | 1.00 s | **0.87 s** |
+| Jolt Physics, `HelloWorld`, `-O0` | 159 | 1.39 s | **0.96 s** |
+| Jolt Physics, `HelloWorld`, `-O3` | 159 | 2.07 s | **1.98 s** |
+| RocksDB, small program, `-O0` | 349 | 4.74 s | **4.59 s** |
 
 The times of 0.1.2 are the middle of five runs, the others the middle of three. The first of the five runs starts without the library process. It took 0.50 s for Bullet with `-O0` and 1.09 s for Jolt Physics with `-O0`.
 
 Small programs, the middle of seven runs:
 
-| Program | Clang 23 | Clangwerk without the process | Clangwerk with the process | FTLC 0.5.9 |
-|---|---:|---:|---:|---:|
-| One file with `<iostream>`, `-O0` | 0.143 s | 0.129 s | 0.026 s | **0.006 s** |
-| Two files, `-O0` | 0.341 s | 0.189 s | 0.066 s | **0.015 s** |
-| One file with `<iostream>`, `-O3` | 0.144 s | 0.133 s | 0.028 s | **0.007 s** |
-| Two files, `-O3` | 0.435 s | 0.268 s | 0.135 s | **0.018 s** |
+| Program | Clang 23 | Clangwerk without the process | Clangwerk with the process |
+|---|---:|---:|---:|
+| One file with `<iostream>`, `-O0` | 0.143 s | 0.129 s | **0.026 s** |
+| Two files, `-O0` | 0.341 s | 0.189 s | **0.066 s** |
+| One file with `<iostream>`, `-O3` | 0.144 s | 0.133 s | **0.028 s** |
+| Two files, `-O3` | 0.435 s | 0.268 s | **0.135 s** |
 
-The column without the process has the times with `-once`.
+The column without the process has the times with `-once`. Clang ran as one command, which compiles the files one after the other.
 
 Edits with Clangwerk 0.1.2, two of each kind:
 
