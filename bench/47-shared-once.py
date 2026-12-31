@@ -4,7 +4,7 @@
 import glob, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 cwk = sys.argv[1] if len(sys.argv) > 1 else 'cwk'; clang = os.environ.get('CLANG', 'clang++'); top = os.environ.get('DIR') or tempfile.mkdtemp(); levels = os.environ.get('LEVELS', '-O0 -O3').split()
-os.environ.update(CWK_CACHE='', CWK_PASS_TIMES='1') # each compiler leaves a file with its times
+os.environ.update(CWK_CACHE='', CWK_PASS_TIMES='1', CWK_KEEP_ALL='1') # the objects need all functions, and each compiler leaves a file with its times
 USERS = '\n'.join('extern int f%d();' % i for i in range(8)) + '\nint main() { int r = 0; ' + ' '.join('r = r * 7 + f%d();' % i for i in range(8)) + ' printf("%d\\n", r); }\n'
 CASES = {
     # A member template has its body in one file only, and others use the copy there

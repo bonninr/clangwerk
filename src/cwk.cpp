@@ -137,7 +137,13 @@ using Paths = std::set<string>;
 static double now() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-static int64_t clock_ns() { return std::chrono::system_clock::now().time_since_epoch() / std::chrono::nanoseconds(1); }
+// The clock of the times that files get. It is up to some milliseconds behind the exact one, so with that one, a file written
+// just after a moment can seem to be older.
+static int64_t clock_ns() {
+  timespec t{};
+  clock_gettime(CLOCK_REALTIME_COARSE, &t);
+  return t.tv_sec * 1000000000ll + t.tv_nsec;
+}
 
 struct Stamp {
   int64_t time = -1, size = -1;
@@ -5090,7 +5096,7 @@ static void learn_names() {
   Paths seen;
   for (unsigned i : g.learn) {
     File &f = g.files[i];
-    if (f.built != Yes) continue;
+    if (f.built != Yes && f.part != File::Reached) continue;
     if (current(f.path, text)) g.names_of.set_file(i, text);
     for (auto &p : f.deps) {
       if (!seen.insert(p).second || p == f.path || g.names_of.knows(p) || g.library.count(p)) continue;
