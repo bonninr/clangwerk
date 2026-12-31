@@ -1825,17 +1825,6 @@ static vector<uint64_t> drop(llvm::Module &M, const vector<uint64_t> &reached) {
     if (G->use_empty()) { G->eraseFromParent(); continue; }
     G->replaceAllUsesWith(PoisonValue::get(G->getType())), G->eraseFromParent(); // only from what is gone too
   }
-  // What only these used would not reach the object either. The kept code has to agree with that.
-  for (bool more = true; more;) {
-    more = false;
-    auto clean = [&](GlobalObject &G) {
-      G.removeDeadConstantUsers();
-      if (G.isDeclaration() || !G.hasLinkOnceLinkage() || !G.use_empty() || G.getName().starts_with("llvm.")) return;
-      G.eraseFromParent(), more = true;
-    };
-    for (auto &V : make_early_inc_range(M.globals())) clean(V);
-    for (auto &F : make_early_inc_range(M)) clean(F);
-  }
   if (g.verbose) fprintf(stderr, "cwk: %zu of %zu functions left out\n", functions, all);
   std::sort(left.begin(), left.end());
   return left;

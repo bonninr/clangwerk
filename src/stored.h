@@ -475,6 +475,7 @@ struct Merge {
   DenseMap<Function *, Function *> before{};
   DenseMap<Value *, Constant *> values{}; // the last ones of variables
   SmallPtrSet<const Value *, 8> altered{};
+  SmallPtrSet<const GlobalValue *, 8> spare{}; // for other files: nothing used them before this change either
 
   bool fail(const char *reason) { return why = reason, false; }
 
@@ -600,7 +601,7 @@ struct Merge {
       more = false;
       auto drop = [&](GlobalValue &V) {
         V.removeDeadConstantUsers();
-        if (!V.use_empty() || V.getName().starts_with("llvm.") || !(V.isDeclaration() || V.hasLocalLinkage() || V.hasLinkOnceLinkage())) return;
+        if (spare.contains(&V) || !V.use_empty() || V.getName().starts_with("llvm.") || !(V.isDeclaration() || V.hasLocalLinkage() || V.hasLinkOnceLinkage())) return;
         V.eraseFromParent(), more = true;
       };
       for (auto &V : make_early_inc_range(S->globals())) drop(V);
@@ -614,6 +615,9 @@ struct Merge {
     const bool all = !old.index.on();
     if (all)
       if (auto e = S->materializeAll()) return consumeError(std::move(e)), fail("the kept code");
+    if (all)
+      for (auto &F : *S)
+        if (F.removeDeadConstantUsers(); !F.isDeclaration() && F.hasLinkOnceLinkage() && F.use_empty()) spare.insert(&F);
     auto got = parseBitcodeFile(MemoryBufferRef(fresh, "new"), *old.context);
     if (!got) return consumeError(got.takeError()), fail("the new code");
     std::unique_ptr<Module> hold = std::move(*got);
