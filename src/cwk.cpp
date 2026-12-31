@@ -5965,7 +5965,7 @@ static int command(int argc, char **argv) {
     else if (a == "-library") library_list = value(); // see library.h
     else if (a == "-fresh") fresh = true;
     else if (a == "-stop") stop = true;
-    else if (a == "-version" || a == "--version") return puts("cwk 0.1.1 with Clang " CLANG_VERSION_STRING), 0;
+    else if (a == "-version" || a == "--version") return puts("cwk 0.1.2 with Clang " CLANG_VERSION_STRING), 0;
     else return fprintf(stderr, "cwk: unknown option %s\nusage: cwk [options of cwk] -- [flags of Clang] FILES [libraries]\n", a.c_str()), 2;
   }
   vector<string> c_files, c_flags;

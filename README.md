@@ -68,7 +68,20 @@ The table adds the smallest and the largest edits.
 | Bullet, header edit | 1.12 to 4.16 s | 0.72 to 0.75 s | **0.17 to 0.37 s** |
 | Bullet, full build | 4.20 s | **0.70 s** | 1.85 s |
 
-Header edits take longer when more files use what changed. [RESULTS.md](RESULTS.md) lists every measurement.
+Header edits take longer when more files use what changed.
+
+### First builds
+
+After the first build, a background process keeps the headers of the C++ library in memory. New builds with the same options start from it. The table shows full builds of two libraries, each with its `HelloWorld` program.
+
+| | Files | FTLC 0.5.9 | Clangwerk 0.1.1 | Clangwerk 0.1.2 |
+|---|---:|---:|---:|---:|
+| Bullet, `-O0` | 174 | **0.36 s** | 0.54 s | 0.39 s |
+| Bullet, `-O3` | 174 | **0.46 s** | 1.00 s | 0.87 s |
+| Jolt Physics, `-O0` | 159 | **0.72 s** | 1.39 s | 0.96 s |
+| Jolt Physics, `-O3` | 159 | **0.83 s** | 2.07 s | 1.98 s |
+
+These builds had 8 threads on an AMD Ryzen 9 5950X. [RESULTS.md](RESULTS.md) lists every measurement.
 
 ### The Android runtime
 
@@ -94,8 +107,8 @@ The debug and the optimised builds ran on two machines:
 The [release](https://github.com/bonninr/clangwerk/releases) has packages for Linux on x86-64 and arm64. They contain the compiler, its headers and the linker. The C++ standard library comes from your system, on Ubuntu with the package `g++`.
 
 ```sh
-name=clangwerk-0.1.1-$(uname -m)-linux
-curl -L https://github.com/bonninr/clangwerk/releases/download/v0.1.1/$name.tar.xz | tar -xJ
+name=clangwerk-0.1.2-$(uname -m)-linux
+curl -L https://github.com/bonninr/clangwerk/releases/download/v0.1.2/$name.tar.xz | tar -xJ
 export PATH=$PWD/$name/bin:$PATH
 ```
 
@@ -187,6 +200,7 @@ Profiling Clang on RocksDB showed where the rest of the time went, which led to 
 - In an optimised build, each file keeps its code from before the optimiser, so an edit replaces one function in it.
 - Several processes optimise one large file. Parts without changes keep their machine code.
 - After a header edit, the files that mention the changed names compile first.
+- A background process keeps the headers of the C++ library for the next first build.
 - The memory allocator avoids page copies after a fork.
 - `cwk` compares files by content, so a new time stamp alone triggers no work.
 
