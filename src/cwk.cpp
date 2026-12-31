@@ -378,6 +378,8 @@ static struct {
     bool fresh, base, cut;
   };
   std::map<unsigned, LastObject> last_objects;         // files with a .was.o
+  std::map<unsigned, Paths> avoided; // what each file avoided before this build
+  std::set<unsigned> replaced; // files with a new object after the answer. The last ones stay until no function is missing
   std::unordered_map<string, string> inlined_in_kept;  // the same for the objects in `kept`
   Paths swapped;          // headers with new function bodies that the layers do not have yet
   std::set<unsigned> reading; // files that read these headers themselves
@@ -4251,10 +4253,12 @@ static std::map<int, vector<unsigned>> compile_while_loading(vector<unsigned> &r
         unsigned i = file_of(files[k]);
         const bool share = files[k] >= g.files.size();
         const char s = g.shared->state[files[k]];
-        if (s < Unsafe || whole.count(i)) continue;
+        const bool failed = s == Failed && !share && layer; // perhaps the shared headers are to blame, see compile_rest
+        if ((s < Unsafe && !failed) || whole.count(i)) continue;
         File &f = g.files[i];
+        if (failed) g.avoided.try_emplace(i, f.avoid);
         if (share && !std::all_of(&g.shared->state[f.first_unit], &g.shared->state[f.first_unit + f.shares], [](auto &s) { return s >= Unsafe; })) continue;
-        for (int l = s > Unsafe ? std::min(s - Unsafe, layer) : layer; l <= layer; ++l) f.avoid.insert(g.layers[l].items.begin(), g.layers[l].items.end());
+        for (int l = failed ? 1 : s > Unsafe ? std::min(s - Unsafe, layer) : layer; l <= layer; ++l) f.avoid.insert(g.layers[l].items.begin(), g.layers[l].items.end());
         int l = layer_for(f);
         if (l >= layer || g.layers[l].compiling) continue;
         if (g.verbose) {
@@ -4739,12 +4743,14 @@ static void save_last_objects(const vector<unsigned> &files) {
     }
 }
 static void drop_last_objects() {
+  g.replaced.clear();
   for (auto &l : std::exchange(g.last_objects, {}))
     for (auto [kind, was] : last_kinds) unlink(object(l.first, was).c_str());
 }
 // A compiler that was stopped may have claimed functions that files which did finish rely on, or a file has left a function
 // to it. These files get their last objects back, which are as right as before, until every function has a file again.
-static unsigned take_back(std::set<unsigned> finished) {
+static unsigned take_back() {
+  auto &finished = g.replaced;
   const size_t had = finished.size();
   for (bool more = true; more;) {
     more = false;
@@ -4756,6 +4762,7 @@ static unsigned take_back(std::set<unsigned> finished) {
       for (unsigned i : was != g.lost.end() && finished.count(was->second) ? last : users) {
         if (!finished.erase(i)) continue;
         auto &l = g.last_objects[i];
+        if (l.part == File::Reached && g.files[i].part != File::Reached) continue; // the others left theirs to it
         if (rename(object(i, ".was.o").c_str(), object(i).c_str())) continue;
         unlink(object(i, ".add").c_str());
         for (auto [kind, was] : last_kinds) // the code and the notes go with the object
@@ -4807,7 +4814,7 @@ static void keep_lost() {
   for (auto &name : g.orphans) {
     auto was = g.lost.find(name);
     auto it = g.symbols.find(name);
-    if (was == g.lost.end() || it == g.symbols.end() || !it->second.files.empty()) continue;
+    if (was == g.lost.end() || !g.last_objects.count(was->second) || it == g.symbols.end() || !it->second.files.empty()) continue;
     auto *owner = g.claims.find(Claims::key(name), false);
     if (!owner || !(*owner & Claims::common)) continue;
     if (g.blunt || g.reach.contains(it->second.names)) { // it may have changed
@@ -5322,7 +5329,7 @@ static int build() {
   // Files of which nothing but functions changed, perhaps.
   static const bool parts = !getenv("CWK_WHOLE") && !g.c && !g.windows && !g.counts; // part.h changes ELF objects of C++
   auto &trying = g.trying;
-  trying.clear();
+  trying.clear(), g.avoided.clear();
   if (parts && (g.optimised || (!any_unconfirmed() && rest.size() <= 8)))
     for (unsigned i : rest)
       if (!g.checking.count(i) && (g.optimised || (g.files[i].base && layer_for(g.files[i]) > 0)) && !access(object(i, ".text").c_str(), R_OK) && !access(object(i, g.optimised ? ".bc" : ".o").c_str(), R_OK)) trying.insert(i);
@@ -5345,7 +5352,7 @@ static int build() {
       if (std::find(todo.begin(), todo.end(), i) == todo.end()) todo.push_back(i);
     }
   };
-  std::map<unsigned, Paths> avoided; // what each file avoided before this build
+  auto &avoided = g.avoided;
   auto compile_rest = [&] {
     for (int round = 0; !rest.empty() || !first.empty(); ++round) {
       std::map<int, vector<unsigned>> by_layer = std::exchange(first, {});
@@ -5553,14 +5560,15 @@ static void start_confirming() {
   vector<unsigned> all;
   for (auto &w : by_layer) all.insert(all.end(), w.second.begin(), w.second.end());
   new_round(all, false), g.shared->part_size = largest_part;
-  g.lost.clear();
+  if (g.needed.empty()) g.lost.clear();
   for (auto &w : by_layer) save_last_objects(w.second);
+  save_last_objects({g.whole.begin(), g.whole.end()}); // they take over with the last of these
   start_compiling(g.confirming, true);
 }
 
 static void end_confirming(bool link) {
   unsigned confirmed = 0, differ = 0, cut = 0, back = 0;
-  std::set<unsigned> finished; // those that can have their last object back
+  auto &finished = g.replaced; // those that can have their last object back
   for (auto &[layer, files] : g.confirming)
     for (unsigned i : files) {
       File &f = g.files[i];
@@ -5590,8 +5598,7 @@ static void end_confirming(bool link) {
   confirmed += live::use_whole();
   if (any_reached()) g.shared->mapping = Shared::Known;
   learn_dependencies();
-  if (!link) confirmed -= back = take_back(finished);
-  drop_last_objects();
+  if (!link) find_orphans(), back = take_back(), confirmed -= std::min(confirmed, back), find_orphans(), keep_lost();
   std::ofstream log(g.objdir + "/confirm.log", std::ios::app);
   if (getenv("CWK_WHY"))
     for (auto &name : g.orphans)
@@ -5602,8 +5609,10 @@ static void end_confirming(bool link) {
           for (unsigned i : it->second.users) log << " " << i;
           log << "\n";
         }
+  if (link) g.needed.clear();
   if (link)
     for (unsigned i : replace_missing()) g.files[i].built = Unconfirmed, g.needed.insert(i); // compiles right after this
+  if (!link || g.needed.empty()) drop_last_objects();
   unsigned left = std::count_if(g.files.begin(), g.files.end(), [](auto &f) { return f.built == Unconfirmed; });
   bool all = std::all_of(g.files.begin(), g.files.end(), [](auto &f) { return f.built == Yes; });
   bool failed = false;
@@ -5633,9 +5642,17 @@ static void cancel_confirming() {
     }
     g.confirming_layers.clear();
     end_confirming(false);
+  } else if (!g.needed.empty()) {
+    find_orphans(), take_back(), find_orphans(), keep_lost(), drop_last_objects();
   }
-  for (unsigned i : std::exchange(g.needed, {})) // the next program does not link without these
-    if (g.files[i].built == Unconfirmed) g.files[i].built = No;
+  for (unsigned i : std::exchange(g.needed, {})) { // the next program does not link without these, unless the last objects have it all
+    auto missing = [](auto &name) {
+      auto it = g.symbols.find(name);
+      return it != g.symbols.end() && it->second.files.empty() && !it->second.users.empty();
+    };
+    auto it = asked_to_have.find(i);
+    if (g.files[i].built == Unconfirmed && (it == asked_to_have.end() || std::any_of(it->second.begin(), it->second.end(), missing))) g.files[i].built = No;
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
