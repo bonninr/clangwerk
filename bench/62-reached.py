@@ -44,4 +44,21 @@ for n in range(count):
     elif rnd.random() < .1: subprocess.run([cwk, '-stop', '-objdir', 'o'], capture_output=True); shutil.rmtree('o')
     time.sleep(pause)
 subprocess.run([cwk, '-stop', '-objdir', 'o'], capture_output=True); times.sort()
-print(f'{count} edits, {wrong} wrong, median {times[len(times) // 2]:.2f} s'); sys.exit(wrong > 0)
+# After a full build, the server compiles the complete files, in a folder of their own. The next build comes when it has just
+# compiled an edited file and not yet the others: the program has to have the edit
+os.makedirs('m'); os.chdir('m'); N, turns = 24, int(os.environ.get('TURNS', 10)); hit = old = 0; sources = [f'm{i}.cc' for i in range(N)] + ['main.cc']
+def one(i, n): put(f'm{i}.cc', f'#include <string>\n#include <vector>\n#include <map>\nstatic const int value = {n};\nint m{i}() {{ return value * {i + 1}; }}\n')
+put('main.cc', '#include <cstdio>\n' + ''.join(f'int m{i}();\n' for i in range(N)) + 'int spare() { return 1; }\nint main() { printf("%d\\n", ' + ' + '.join(f'm{i}()' for i in range(N)) + '); }\n')
+def again(): return subprocess.run([cwk, '-j', '3', '-objdir', 'o', '-o', 'app', '--', *flags, *sources], capture_output=True, text=True, timeout=60)
+for turn in range(turns):
+    shutil.rmtree('o', ignore_errors=True); v = [turn + 1] * N
+    for i in range(N): one(i, v[i])
+    again(); k = turn * 7 % N; time_of = lambda: os.stat(f'o/{k}.o').st_mtime_ns; before = time_of(); v[k] += 1; one(k, v[k]); end = time.time() + 5
+    while time.time() < end:
+        if os.path.exists(f'o/whole/{k}.text'): hit += 1; break
+        if time_of() != before: break
+        time.sleep(.0005)
+    time.sleep(.002); r = again(); got = subprocess.run(['./app'], capture_output=True, text=True).stdout.strip(); want = str(sum(x * (i + 1) for i, x in enumerate(v)))
+    if r.returncode or got != want: old += 1; print(f'WRONG: turn {turn}: {got}, expected {want}', flush=True)
+    subprocess.run([cwk, '-stop', '-objdir', 'o'], capture_output=True)
+print(f'{count} edits, {wrong} wrong, median {times[len(times) // 2]:.2f} s, and {turns} edits while the complete files compile, {hit} at the right moment, {old} wrong'); sys.exit(wrong + old > 0)

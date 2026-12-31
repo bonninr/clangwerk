@@ -1955,7 +1955,15 @@ static unsigned use_whole() {
   const string from = g.objdir + "/whole";
   for (unsigned i : g.whole)
     for (const char *kind : {".add", ".want"}) unlink(::object(i, kind).c_str());
-  for (auto &f : std::filesystem::directory_iterator(from, e)) rename(f.path().c_str(), (g.objdir + "/" + f.path().filename().string()).c_str());
+  for (auto &f : std::filesystem::directory_iterator(from, e)) {
+    const string path = f.path().string();
+    if (StringRef(path).ends_with(".parts")) { // it has the paths of the parts
+      string text = read_file(path);
+      for (size_t at = 0; (at = text.find(from + "/", at)) != string::npos;) text.replace(at, from.size(), g.objdir);
+      write_file(path, text.data(), text.size());
+    }
+    rename(path.c_str(), (g.objdir + "/" + f.path().filename().string()).c_str());
+  }
   std::filesystem::remove(from, e);
   for (unsigned i : g.whole) {
     File &f = g.files[i];
@@ -2316,7 +2324,7 @@ static bool compile(const vector<unsigned> &todo) {
     if (p == 0) {
       start_process();
       if (waits[0] >= 0) close(waits[0]), live::waits = waits[1], live::has_slot = queue;
-      if (g.shared->background && g.files[file_of(i)].part == File::Reached) into = "/whole";
+      if (g.shared->background && i < g.files.size() && g.mapped[i] == live::Dropped) into = "/whole"; // `files` is that of the server
       g.unit = i, g.file = file_of(i), g.bodies_before = g.ci->getSema().LateParsedTemplateMap.size();
       if (getenv("CWK_PASS_TIMES")) pass_times = new PassTimes, pass_times->start = PassTimes::cpu(), prctl(PR_SET_NAME, "cwk-front");
       if (g.unit != g.file) share.on = true, share.unit = g.shared->units[i - g.files.size()];
@@ -3479,6 +3487,11 @@ static bool answers(int i, int wait) {
   return poll(p, 2, wait) > 0;
 }
 
+static void finish_updating() {
+  if (const pid_t p = std::exchange(g.updating, 0); p > 0)
+    while (waitpid(p, nullptr, 0) < 0 && errno == EINTR) {}
+}
+
 static void drop_layers(int from) {
   for (int i = g.layers.size() - 1; i >= from; --i) {
     Layer &l = g.layers[i];
@@ -3488,6 +3501,16 @@ static void drop_layers(int from) {
     char rubbish[256];
     while (recv(g.pipes[i][0], rubbish, sizeof rubbish, MSG_DONTWAIT) > 0) {}
     g.layers.pop_back();
+  }
+}
+
+// Before the answer to -stop: nothing writes to objdir any more.
+static void end_processes() {
+  finish_updating();
+  for (auto &l : g.layers) kill(l.pid, SIGKILL);
+  for (auto &l : g.layers) {
+    pollfd p{l.pidfd, POLLIN, 0};
+    if (l.pidfd >= 0) poll(&p, 1, 1000);
   }
 }
 
@@ -5218,11 +5241,6 @@ static void new_round(const vector<unsigned> &units, bool spare) {
   for (unsigned i : units) g.shared->bytes += g.stamps[g.files[file_of(i)].path].size;
 }
 
-static void finish_updating() {
-  if (const pid_t p = std::exchange(g.updating, 0); p > 0)
-    while (waitpid(p, nullptr, 0) < 0 && errno == EINTR) {}
-}
-
 static int build() {
   finish_updating();
   g.idle = false;
@@ -5670,6 +5688,7 @@ static bool next_call() {
     g.verbose = r.verbose;
     if (!r.stop && r.key == g.key && std::all_of(g.first_read.begin(), g.first_read.end(), [](auto &x) { return source_stamp(x.first) == x.second; }) && same_precompiled()) return true;
     unlink(address().sun_path);
+    end_processes();
     reply(r.stop ? 0 : restart);
     return false;
   }
@@ -5799,7 +5818,7 @@ int main(int argc, char **argv) {
     else if (a == "-counts-for") g.counts_for = value(); // see c_part
     else if (a == "-fresh") fresh = true;
     else if (a == "-stop") stop = true;
-    else if (a == "-version" || a == "--version") return puts("cwk 0.1.0 with Clang " CLANG_VERSION_STRING), 0;
+    else if (a == "-version" || a == "--version") return puts("cwk 0.1.1 with Clang " CLANG_VERSION_STRING), 0;
     else return fprintf(stderr, "cwk: unknown option %s\nusage: cwk [options of cwk] -- [flags of Clang] FILES [libraries]\n", a.c_str()), 2;
   }
   vector<string> c_files, c_flags;
