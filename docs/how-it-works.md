@@ -31,12 +31,15 @@ In a debug build, the new code of an edited function goes into a second object f
 
 With `-O1` and above, LLVM optimises the code and generates the machine code. This takes most of the time of a build, so Clangwerk avoids repeating it:
 
+- A full build compiles only functions that the program can reach. After parsing, each compiler lists what the functions of its file use. Clangwerk follows these lists from `main`, from start-up code and from functions that a library can call. The compilers then leave out the rest. After linking, a low-priority compile of the complete files prepares later edits.
 - One file compiles each function that is too large for inlining. Smaller ones stay in every file that uses them until the inliner has run. Then one file keeps the copy that remains.
 - Several processes share a large file. Each one optimises some of its functions and can inline the others. Clangwerk keeps the machine code of each part under a hash of its input. Parts without changes need no work.
 - Each file keeps its code from before the optimiser. After an edit of a function body, Clang compiles that function alone and puts it into the kept code.
 - The optimiser reports which functions it inlined and what it assumed about others. Clangwerk stores this next to each object file. After an edit, LLVM optimises only the changed function and the functions that contain or rely on it. Their machine code replaces the old one in the object file.
 - An edited function body in a header goes to every file that inlines the function. The parsed headers stay in memory for the answer and load again after it.
 - A file that compiles again can lack a function that other files need. Clangwerk then takes it from the last object file.
+
+Shared libraries, `-rdynamic` and builds that link other object files or static libraries keep all functions. `-keep-all` does this for any build. A function that the program looks up by name with `dlsym` needs one of these options.
 
 ## Code generation
 

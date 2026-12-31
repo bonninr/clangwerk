@@ -94,8 +94,8 @@ The debug and the optimised builds ran on two machines:
 The [release](https://github.com/bonninr/clangwerk/releases) has packages for Linux on x86-64 and arm64. They contain the compiler, its headers and the linker. The C++ standard library comes from your system, on Ubuntu with the package `g++`.
 
 ```sh
-name=clangwerk-0.1.0-$(uname -m)-linux
-curl -L https://github.com/bonninr/clangwerk/releases/download/v0.1.0/$name.tar.xz | tar -xJ
+name=clangwerk-0.1.1-$(uname -m)-linux
+curl -L https://github.com/bonninr/clangwerk/releases/download/v0.1.1/$name.tar.xz | tar -xJ
 export PATH=$PWD/$name/bin:$PATH
 ```
 
@@ -127,6 +127,7 @@ Options for `cwk` come before the `--`. Everything after it goes to Clang and th
 | `-objdir` | Object directory, `cwk.o` by default |
 | `-j` | Number of jobs |
 | `-backend` | Code generator of builds with `-O0`: `tpde` by default, or `llvm` |
+| `-keep-all` | With `-O1` and above, also compile functions that the program cannot reach |
 | `-exact` | Recompile all dependent files before linking |
 | `-fresh` | Ignore earlier builds |
 | `-once` | Exit after one build |
