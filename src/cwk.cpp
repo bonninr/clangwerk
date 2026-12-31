@@ -720,6 +720,22 @@ static bool misplaced(view::Place here, SourceManager &SM, FileEntryRef F) {
   return there != view::places.end() && (here == view::Inside || (here != there->second && !knows_linkage(SM, F)));
 }
 
+// #ifndef assert, #include <assert.h>: skipped here, as a shared header has defined it. Whether the macro is from what would
+// have been included.
+static bool stands_for_include(SourceManager &SM, SourceLocation at, const MacroInfo *I) {
+  auto header = SM.getFileEntryRefForID(SM.getFileID(I->getDefinitionLoc()));
+  if (at.isMacroID() || !header) return false;
+  auto [F, offset] = SM.getDecomposedLoc(at);
+  llvm::StringRef line = SM.getBufferData(F).drop_front(offset).split('\n').second.ltrim();
+  if (!line.consume_front("#")) return false;
+  if (line = line.ltrim(); !line.consume_front("include")) return false;
+  line = line.ltrim();
+  const char close = line.starts_with("<") ? '>' : '"';
+  if (line.empty() || (line[0] != '<' && line[0] != '"')) return false;
+  const llvm::StringRef name = line.drop_front().split(close).first;
+  return !name.empty() && llvm::StringRef(path_of(header->getFileEntry())).ends_with(("/" + name).str());
+}
+
 // The shared headers were read before this file. That is only right if the file does not define a
 // macro that they mention before it includes one of them. Such a file goes to layer 0.
 struct SharedHeaderGuard : PPCallbacks {
@@ -769,7 +785,7 @@ struct SharedHeaderGuard : PPCallbacks {
     g.used.insert(F);
     if (!view::hides(F) || same(I, MD.getLocalDirective())) return;
     // #ifndef A_H before #include "a.h", and what the headers of the system do for each type that several of them have
-    if (guard && (I->isUsedForHeaderGuard() || SM.isInSystemHeader(Name.getLocation()))) view::seen.add(view::shared[F]);
+    if (guard && (I->isUsedForHeaderGuard() || SM.isInSystemHeader(Name.getLocation()) || stands_for_include(SM, Name.getLocation(), I))) view::seen.add(view::shared[F]);
     else if (guard && defines_same(Name, I)) agreed.insert(I);
     else without_shared("it uses the name of a macro of a header that it does not include: " + Name.getIdentifierInfo()->getName().str(), view::shared[F]);
   }
@@ -2232,7 +2248,7 @@ struct IncludeRecorder : PPCallbacks {
   // With #ifndef A_H before #include "a.h", nothing else shows that this header needs the other one.
   void guard(SourceLocation Loc, const MacroDefinition &MD) {
     const MacroInfo *I = g.file < 0 ? MD.getMacroInfo() : nullptr;
-    if (!I || !I->isUsedForHeaderGuard()) return;
+    if (!I || !(I->isUsedForHeaderGuard() || stands_for_include(SM, Loc, I))) return;
     FileID from = SM.getFileID(Loc);
     if (auto to = view::shared.find(SM.getFileID(I->getDefinitionLoc())); from != g.items_file && to != view::shared.end())
       view::add(view::number(SM.getFileEntryForID(from)), to->second, SM.getFileOffset(Loc));
